@@ -1,0 +1,86 @@
+namespace services
+
+priv const ETH: str = "/org/freedesktop/NetworkManager/Devices/2"
+priv const WLAN: str = "/org/freedesktop/NetworkManager/Devices/3"
+priv const AP: str = "/org/freedesktop/NetworkManager/AccessPoint/7"
+
+priv fn device(kind: u32, state: u32) -> dbus.Value { dbus.Value.props([("DeviceType", .U32(kind)), ("State", .U32(state)), ("Interface", dbus.Value.str("x"))]) }
+
+priv fn point(ssid: str, strength: u8, rsn: u32) -> dbus.Value {
+    dbus.Value.props([("Ssid", .Bytes(std.bytes.of_str(ssid))), ("Strength", .Byte(strength)), ("Flags", .U32(0)), ("WpaFlags", .U32(0)), ("RsnFlags", .U32(rsn))])
+}
+
+/// A system on wifi network "home", its cable unplugged.
+priv fn online() -> System needs { std.test.Asserts } {
+    let (s, calls) = system()
+    s.receive(reply(call_to(calls, "GetAll", NM_PATH), ":1.3", [dbus.Value.props([("WirelessEnabled", .Bool(true)), ("Devices", paths([ETH, WLAN]))])]))
+    let asked = sent(mut s.bus)
+    s.receive(reply(call_to(asked, "GetAll", ETH), ":1.3", [device(1, 20)]))
+    s.receive(reply(call_to(asked, "GetAll", WLAN), ":1.3", [device(2, 100)]))
+    s.receive(reply(call_to(sent(mut s.bus), "GetAll", WLAN), ":1.3", [dbus.Value.props([("ActiveAccessPoint", dbus.Value.path(AP))])]))
+    let next = sent(mut s.bus)
+    assert members(next) == ["AddMatch", "GetAll"]
+    s.receive(reply(next[1], ":1.3", [point("home", 80, 392)]))
+    let _ = system_events(mut s)
+    s
+}
+
+test "the wifi in use loads with its name, strength and security" {
+    let s = online()
+    assert s.network.active == .Some(AccessPoint { ssid: "home", strength: 80, secure: true }) && s.network.wifi_enabled
+    assert s.network.connected() && !s.network.ethernet && s.network.icon() == "signal_wifi_4_bar" && s.network.label() == "home"
+}
+
+test "strength follows the access point, and roaming doesn't flicker" {
+    let s = online()
+    s.receive(changed(":1.3", AP, NM_AP, [("Strength", .Byte(30))]))
+    assert s.network.icon() == "network_wifi_2_bar" && s.network.active is .Some(a) && a.secure
+    assert system_events(mut s) == [.NetworkChanged]
+    let next = "/org/freedesktop/NetworkManager/AccessPoint/8"
+    s.receive(changed(":1.3", WLAN, NM_WIRELESS, [("ActiveAccessPoint", dbus.Value.path(next))]))
+    let calls = sent(mut s.bus)
+    assert members(calls) == ["RemoveMatch", "AddMatch", "GetAll"] && s.network.label() == "home" && system_events(mut s).is_empty()
+    s.receive(reply(calls[2], ":1.3", [point("home", 60, 0)]))
+    assert s.network.active == .Some(AccessPoint { ssid: "home", strength: 60, secure: false })
+    s.receive(changed(":1.3", AP, NM_AP, [("Strength", .Byte(1))]))
+    assert s.network.icon() == "network_wifi_3_bar"
+}
+
+test "leaving the network hides it, a cable goes before wifi" {
+    let s = online()
+    s.receive(changed(":1.3", WLAN, NM_DEVICE, [("State", .U32(30))]))
+    assert s.network.active.is_none() && !s.network.connected() && s.network.label() == ""
+    s.receive(changed(":1.3", WLAN, NM_DEVICE, [("State", .U32(100))]))
+    s.receive(changed(":1.3", ETH, NM_DEVICE, [("State", .U32(100))]))
+    assert s.network.ethernet && s.network.icon() == "lan" && s.network.label() == "Wired"
+    s.receive(changed(":1.3", WLAN, NM_WIRELESS, [("ActiveAccessPoint", dbus.Value.path("/"))]))
+    s.receive(changed(":1.3", NM_PATH, NM, [("Devices", paths([WLAN]))]))
+    assert !s.network.ethernet && !s.network.connected()
+}
+
+test "toggling wifi sets the opposite" {
+    let s = online()
+    s.network.toggle_wifi(mut s.bus)
+    let calls = sent(mut s.bus)
+    assert calls.len() == 1 && calls[0].member == "Set" && calls[0].str_at(1) == "WirelessEnabled"
+    let .Some(v) = calls[0].arg(2) else { assert false; return }
+    assert v.as_bool() == .Some(false)
+}
+
+test "NetworkManager restarting starts over" {
+    let s = online()
+    s.receive(owner_changed(NM, ":1.3", ""))
+    assert !s.network.connected() && system_events(mut s) == [.NetworkChanged]
+    s.receive(owner_changed(NM, "", ":1.9"))
+    assert call_to(sent(mut s.bus), "GetAll", NM_PATH).str_at(0) == NM
+}
+
+test "an SSID is any bytes, and signal icons change at 75, 50 and 25" {
+    let s = online()
+    s.receive(changed(":1.3", AP, NM_AP, [("Ssid", .Bytes([0xff, 'a']))]))
+    assert s.network.label() == "\u{fffd}a"
+    for (strength, icon) in [(100i64, "signal_wifi_4_bar"), (75, "signal_wifi_4_bar"), (74, "network_wifi_3_bar"), (50, "network_wifi_3_bar"), (49, "network_wifi_2_bar"), (25, "network_wifi_2_bar"), (24, "signal_wifi_statusbar_null")] {
+        let a = AccessPoint { strength }
+        assert a.icon() == icon
+    }
+}

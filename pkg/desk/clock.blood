@@ -1,0 +1,57 @@
+namespace desk
+
+/// Tells the local time.
+pub struct Clock { priv zone: time.TimeZone }
+
+/// The time in the forms the shell shows it.
+@derive(Eq, Show)
+pub struct Now {
+    /// two digits each
+    pub hours: str
+    pub minutes: str
+    /// `28/12`
+    pub date: str
+    /// `28 Dec`. In English whatever the user's language, because that is what Qt does for mandra.
+    pub day_month: str
+}
+
+/// Reads the time zone of `$TZ` or `/etc/localtime`; UTC when there's none. Load it again when
+/// `/etc/localtime` changes.
+pub fn Clock.load() -> Clock needs { std.sys.Env, std.sys.Fs } {
+    for path in zone_files(std.sys.Env.var("TZ") ?? "", std.sys.Env.var_non_empty("TZDIR") ?? "/usr/share/zoneinfo") {
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        let .Some(bytes) = bytes else { continue }
+        let zone: Option<time.TimeZone> = try time.TimeZone.parse(bytes)
+        if move zone is .Some(zone) { return Clock { zone: move zone } }
+    }
+    Clock { zone: time.TimeZone.utc() }
+}
+
+/// Where the zone may be, in the order to try. A `$TZ` with rules instead of a name isn't supported.
+priv fn zone_files(tz: str, zones: str) -> Vec<str> {
+    let name = std.text.strip_prefix(tz, ":") ?? tz.clone()
+    if name.starts_with("/") { return [name.clone(), "/etc/localtime"] }
+    if time.is_valid_zone_name(name) { return ["$zones/$name", "/etc/zoneinfo/$name", "/etc/localtime"] }
+    ["/etc/localtime"]
+}
+
+pub fn Clock.at(c: Clock, t: std.time.Timestamp) -> Now {
+    let now = c.zone.date_time_at(t)
+    let day = now.date.day.to_u64()
+    Now {
+        hours: two_digits(now.time.hour.to_u64())
+        minutes: two_digits(now.time.minute.to_u64())
+        date: "${two_digits(day)}/${two_digits(now.date.month.to_u64())}"
+        day_month: "$day ${std.time.month_short(now.date.month)}"
+    }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Milliseconds until `at` gives something else; 1 to 60000. Never early, so a timer set for it
+/// finds the new minute.
+pub fn Clock.next_change(c: Clock, t: std.time.Timestamp) -> u64 {
+    let now = c.zone.date_time_at(t)
+    let into_minute = now.time.second.to_u64() * 1000 + now.time.nano.to_u64() / 1_000_000
+    60000 - into_minute
+}

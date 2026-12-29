@@ -1,0 +1,23 @@
+namespace hyprland
+
+/// Turns wheel and touchpad scrolling into workspace steps. A touchpad sends smaller deltas than a
+/// wheel notch, so they add up until they make one.
+@derive(Copy, Eq, Show)
+pub struct Wheel { priv pending: f64 = 0.0 }
+
+/// Qt's angle delta for one notch; `wl_pointer.axis_value120` uses the same unit.
+priv const NOTCH: f64 = 120.0
+
+pub fn Wheel.new() -> Wheel { Wheel {} }
+
+/// Adds `delta` (positive scrolls up) and says which workspace of `1..=count` to go to, if any.
+pub fn Wheel.turn(mut w: Wheel, delta: f64, current: u32, count: u32) -> Option<u32> {
+    // also refuses NaN, which compares false
+    if !(delta > -1000000.0 && delta < 1000000.0) { return .None }
+    w.pending += delta
+    let steps = (w.pending / NOTCH).to_i64()
+    if steps == 0 { return .None }
+    w.pending -= steps.to_f64() * NOTCH
+    let target = std.num.clamp(current.to_i64() - steps, 1, std.num.max(count.to_i64(), 1)).to_u32()
+    if target == current { .None } else { .Some(target) }
+}

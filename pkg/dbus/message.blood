@@ -1,0 +1,73 @@
+/// Whole messages: the header every one carries and the values after it.
+namespace dbus
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Reply, Error, Signal }
+
+/// A header field that is absent is `""` or 0.
+@derive(Eq, Show)
+pub struct Message {
+    pub kind: Kind
+    pub serial: u32 = 0
+    /// The serial of the call a reply or error answers.
+    pub reply_to: u32 = 0
+    /// Whether the caller said it won't read the answer.
+    pub no_reply: bool = false
+    pub path: str = ""
+    pub iface: str = ""
+    pub member: str = ""
+    /// The error's name.
+    pub error: str = ""
+    pub dest: str = ""
+    /// The unique name of who sent it, written by the bus.
+    pub sender: str = ""
+    pub body: Vec<Value> = []
+}
+
+/// Argument `i`, inside any variants.
+pub fn Message.arg(m: Message, i: u64) -> Option<view Value> { at(m.body, i) }
+
+/// The text of argument `i`, `""` when there is none.
+pub fn Message.str_at(m: Message, i: u64) -> str { if m.arg(i) is .Some(v) { v.text() } else { "" } }
+
+/// The integer of argument `i`, 0 when there is none.
+pub fn Message.i64_at(m: Message, i: u64) -> i64 { if m.arg(i) is .Some(v) { v.int() } else { 0 } }
+
+pub fn Message.is_signal(m: Message, iface: str, member: str) -> bool {
+    m.kind is .Signal && m.member == member && m.iface == iface
+}
+
+/// Whether it calls `iface.member`; callers may leave the interface out.
+pub fn Message.is_call(m: Message, iface: str, member: str) -> bool {
+    m.kind is .Call && m.member == member && (m.iface == iface || m.iface == "")
+}
+
+priv fn push_field(mut fields: Vec<Value>, code: u8, move v: Value) {
+    fields.push(.Struct([.Byte(code), Value.variant(move v)]))
+}
+
+/// The message as the bus wants it: always little endian, fields in the order libdbus writes them.
+pub fn Message.to_bytes(m: Message) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for v in m.body { encode(mut body, v) }
+    let fields: Vec<Value> = []
+    if m.path != "" { push_field(mut fields, 1, Value.path(m.path)) }
+    if m.dest != "" { push_field(mut fields, 6, Value.str(m.dest)) }
+    if m.iface != "" { push_field(mut fields, 2, Value.str(m.iface)) }
+    if m.member != "" { push_field(mut fields, 3, Value.str(m.member)) }
+    if m.error != "" { push_field(mut fields, 4, Value.str(m.error)) }
+    if m.reply_to != 0 { push_field(mut fields, 5, .U32(m.reply_to)) }
+    if m.sender != "" { push_field(mut fields, 7, Value.str(m.sender)) }
+    if !m.body.is_empty() { push_field(mut fields, 8, .Sig(signature_of(m.body))) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('l')
+    out.push_byte(match m.kind { .Call => 1, .Reply => 2, .Error => 3, .Signal => 4 })
+    out.push_byte(if m.no_reply { 1 } else { 0 })
+    out.push_byte(1)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(m.serial)
+    encode(mut out, .Array { of: "(yv)", items: fields })
+    pad(mut out, 8)
+    out.push_bytes(body)
+    out
+}

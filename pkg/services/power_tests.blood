@@ -1,0 +1,160 @@
+namespace services
+
+priv const BAT: str = "/org/freedesktop/UPower/devices/battery_BAT0"
+priv const DISPLAY: str = "/org/freedesktop/UPower/devices/DisplayDevice"
+
+/// The properties a laptop's battery had, with the ones nobody reads left in.
+priv fn battery_props(percentage: f64, state: u32) -> dbus.Value {
+    dbus.Value.props([
+        ("NativePath", dbus.Value.str("BAT0")), ("Vendor", dbus.Value.str("ACME")), ("Model", dbus.Value.str("X1")), ("UpdateTime", .U64(1700000000))
+        ("Type", .U32(2)), ("PowerSupply", .Bool(true)), ("IsPresent", .Bool(true)), ("Percentage", .F64(percentage)), ("State", .U32(state))
+        ("TimeToEmpty", .I64(5400)), ("TimeToFull", .I64(0))
+    ])
+}
+
+/// A system with a laptop battery as the display device, at `percentage` and discharging.
+priv fn powered(percentage: f64) -> System needs { std.test.Asserts } {
+    let (s, calls) = system()
+    s.receive(reply(call_to(calls, "GetDisplayDevice", ""), ":1.2", [dbus.Value.path(DISPLAY)]))
+    s.receive(reply(call_to(calls, "EnumerateDevices", ""), ":1.2", [paths([BAT, "/org/freedesktop/UPower/devices/mouse_1"])]))
+    let asked = sent(mut s.bus)
+    s.receive(reply(call_to(asked, "GetAll", DISPLAY), ":1.2", [battery_props(percentage, 2)]))
+    s.receive(reply(call_to(asked, "GetAll", BAT), ":1.2", [battery_props(percentage, 2)]))
+    s.receive(reply(call_to(asked, "GetAll", "/org/freedesktop/UPower/devices/mouse_1"), ":1.2", [
+        dbus.Value.props([("Type", .U32(5)), ("Model", dbus.Value.str("Mouse 3")), ("IsPresent", .Bool(true)), ("Percentage", .F64(55.0))])
+    ]))
+    let _ = system_events(mut s)
+    s
+}
+
+test "batteries load with the laptop's first" {
+    let s = powered(64.4)
+    let .Some(d) = s.power.display else { assert false; return }
+    assert d.is_laptop() && d.level() == 64 && d.state is .Discharging && d.time_to_empty == 5400
+    s.power.devices.reverse()
+    assert [b.name() for b in s.power.batteries()] == ["Laptop", "Mouse 3"]
+    assert [b.symbol() for b in s.power.batteries()] == ["battery_full", "mouse"]
+}
+
+test "chargers, unknown and absent devices aren't batteries" {
+    let base = PowerDevice { path: "/a", kind: 2, present: true }
+    let p = Power.new()
+    p.devices = [
+        PowerDevice { kind: 1, ..base.clone() }, PowerDevice { kind: 0, ..base.clone() }, PowerDevice { present: false, ..base.clone() }
+        PowerDevice { kind: 17, ..base.clone() }
+    ]
+    assert [b.name() for b in p.batteries()] == ["Headset"]
+}
+
+test "devices come and go, and only what is shown is news" {
+    let s = powered(64.0)
+    s.receive(changed(":1.2", BAT, UPOWER_DEVICE, [("UpdateTime", .U64(1700000030))]))
+    assert system_events(mut s).is_empty()
+    s.receive(changed(":1.2", BAT, UPOWER_DEVICE, [("Percentage", .F64(63.0))]))
+    assert system_events(mut s) == [.PowerChanged]
+    s.receive(signal(":1.2", UPOWER_PATH, UPOWER, "DeviceRemoved", [dbus.Value.path(BAT)]))
+    s.receive(signal(":1.2", UPOWER_PATH, UPOWER, "DeviceAdded", [dbus.Value.path("/org/freedesktop/UPower/devices/headset_1")]))
+    assert s.power.devices.len() == 2 && members(sent(mut s.bus)) == ["GetAll"]
+}
+
+test "a falling battery warns at 20, 15 and every level from 12" {
+    let s = powered(21.0)
+    let said: Vec<str> = []
+    for level in [20.4f64, 19.0, 15.0, 14.0, 12.0, 11.6, 11.0] {
+        s.receive(changed(":1.2", DISPLAY, UPOWER_DEVICE, [("Percentage", .F64(level))]))
+        for e in system_events(mut s) { if e is .BatteryLow { title, body } { said.push("$title: $body") } }
+    }
+    assert said == ["Battery Low: Battery level is at 20%", "Battery Very Low: Battery level is at 15%", "Battery Critical: Battery level is at 12%", "Battery Critical: Battery level is at 11%"]
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Falling { w: LowBattery, level: i64, charging: bool, said: Option<i64>, floor: i64 }
+@derive(Copy, Eq, Hash)
+priv struct Reading { level: i64, charging: bool }
+@derive(Copy)
+priv struct LowBatteryModel {}
+
+impl verify.Named<Reading> for LowBatteryModel {
+    fn action_name(_m: Self, a: Reading) -> str { "${a.level}${if a.charging { "+" } else { "" }}" }
+}
+
+impl verify.Model<Falling, Reading> for LowBatteryModel {
+    fn init(_m: Self, mut out: Vec<Falling>) {
+        for level in [9i64, 13, 16, 21] { out.push(Falling { w: .{}, level, charging: false, said: .None, floor: 100 }) }
+    }
+    fn actions(_m: Self, _s: Falling, mut out: Vec<Reading>) {
+        for level in 9i64..23 { for charging in [false, true] { out.push(Reading { level, charging }) } }
+    }
+    fn step(_m: Self, s: Falling, a: Reading) -> Option<Falling> {
+        let w = s.w
+        let said = w.update(a.level, a.charging).is_some()
+        // the lowest level already said since it last charged
+        let floor = if a.charging { 100 } else if s.said is .Some(l) { std.num.min(s.floor, l) } else { s.floor }
+        .Some(Falling { w, level: a.level, charging: a.charging, said: if said { .Some(a.level) } else { .None }, floor })
+    }
+    fn check(_m: Self, s: Falling, mut broken: Vec<verify.FailureId>) {
+        let .Some(level) = s.said else { return }
+        if s.charging { broken.push(verify.FailureId.invariant("charging", .Custom("warned while charging"))) }
+        if level >= s.floor { broken.push(verify.FailureId.invariant("repeat", .Custom("warned twice about one level"))) }
+        if !(level == 20 || level == 15 || level <= 12) { broken.push(verify.FailureId.invariant("level", .Custom("warned at a level that isn't low"))) }
+    }
+}
+
+test "however it charges and falls, the battery never nags" {
+    let _ = verify.spec<LowBatteryModel, Falling, Reading>(LowBatteryModel {}).explore(.{ name: "low battery", deadlock: true })
+}
+
+priv fn battery(level: f64, state: PowerState) -> PowerDevice { PowerDevice { path: "/", kind: 2, power_supply: true, percentage: level, state } }
+
+test "the bar's battery icon follows mandra's steps" {
+    for (level, idle, charging) in [
+        (100.0f64, "battery_full", "battery_full"), (90.0, "battery_full", "battery_full"), (89.4, "battery_6_bar", "battery_charging_90")
+        (70.0, "battery_5_bar", "battery_charging_80"), (60.0, "battery_4_bar", "battery_charging_80"), (50.0, "battery_3_bar", "battery_charging_30")
+        (40.0, "battery_2_bar", "battery_charging_30"), (30.0, "battery_1_bar", "battery_charging_20"), (19.5, "battery_0_bar", "battery_charging_full")
+        (19.4, "battery_alert", "battery_charging_full"), (0.0, "battery_alert", "battery_charging_full")
+    ] {
+        assert battery(level, .Discharging).bar_icon() == idle && battery(level, .Charging).bar_icon() == charging
+    }
+    assert battery(50.0, .FullyCharged).bar_icon() == "battery_full"
+    assert battery(19.0, .Discharging).is_low() && !battery(20.0, .Discharging).is_low() && !battery(5.0, .Charging).is_low()
+}
+
+test "a battery says what it is doing and for how long" {
+    let d = battery(50.0, .Discharging)
+    assert d.state_text() == "discharging"
+    for (seconds, text) in [(29i64, "0h 0m left"), (30, "0h 1m left"), (3599, "1h 0m left"), (3600, "1h 0m left"), (5430, "1h 31m left")] {
+        d.time_to_empty = seconds
+        assert d.state_text() == text
+    }
+    let c = battery(50.0, .Charging)
+    assert c.state_text() == "charging"
+    c.time_to_full = 7200
+    assert c.state_text() == "charging, full in 2h 0m"
+    assert battery(100.0, .FullyCharged).state_text() == "fully charged" && battery(1.0, .Unknown).state_text() == ""
+}
+
+test "a battery is named by its model, else its kind" {
+    let d = PowerDevice { path: "/", kind: 12 }
+    assert d.name() == "Gaming Input" && d.symbol() == "sports_esports"
+    d.kind = 400
+    assert d.name() == "Unknown" && d.symbol() == "battery_full"
+    d.kind = -1
+    d.model = "Pad"
+    assert d.name() == "Pad"
+}
+
+test "UPower restarting empties the list, then fills it again" {
+    let s = powered(50.0)
+    s.receive(owner_changed(UPOWER, ":1.2", ""))
+    assert s.power.display.is_none() && s.power.devices.is_empty() && system_events(mut s) == [.PowerChanged]
+    s.receive(owner_changed(UPOWER, "", ":1.8"))
+    assert members(sent(mut s.bus)) == ["GetDisplayDevice", "EnumerateDevices"]
+}
+
+test "without any daemon everything stays empty" {
+    let (s, calls) = system()
+    for m in calls { if !m.no_reply && m.member != "Hello" { s.receive(failure(m)) } }
+    assert s.power.batteries().is_empty() && !s.network.connected() && s.bluetooth.adapter().is_none()
+    assert s.bluetooth.summary() == "bluetooth is unavailable" && s.bluetooth.bar_icon() == "bluetooth_disabled"
+    assert s.network.icon() == "signal_wifi_statusbar_not_connected" && s.bus.conn.failed.is_none()
+}

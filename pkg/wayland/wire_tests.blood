@@ -1,0 +1,33 @@
+namespace wayland
+
+test "a request is a header with its size, then padded arguments" {
+    let tx = std.bytes.Bytes.new()
+    let at = begin(mut tx, 7, 2)
+    tx.push_u32_le(9)
+    push_text(mut tx, "menu")
+    finish(mut tx, at)
+    request(mut tx, 3, 6, [])
+    assert tx.into_vec() == b"\x07\0\0\0\x02\0\x18\0\x09\0\0\0\x05\0\0\0menu\0\0\0\0\x03\0\0\0\x06\0\x08\0"
+}
+
+test "a string argument stops at a NUL and never splits a character" {
+    let tx = std.bytes.Bytes.new()
+    push_text(mut tx, "ab\u{0}c")
+    assert tx.to_str()? == "\u{3}\u{0}\u{0}\u{0}ab\u{0}\u{0}"
+    let long = "x"
+    for _ in 0..600 { long.push("é") }
+    tx.clear()
+    push_text(mut tx, long)
+    let a = Args { r: std.bytes.Reader.new(tx.view_of()) }
+    let back = text(mut a)
+    assert back.len() == 1023 && long.starts_with(back)
+}
+
+test "an event fits only when every argument is there" {
+    assert fits("us", b"\x01\0\0\0\x03\0\0\0ab\0\0")
+    assert !fits("us", b"\x01\0\0\0\x03\0\0\0")
+    assert !fits("us", b"\x01\0\0\0\x03\0\0\0abc\0")
+    assert !fits("a", b"\xff\xff\xff\xff\0\0\0\0")
+    assert fits("s", b"\0\0\0\0")
+    assert fits("uhu", b"\x01\0\0\0\x02\0\0\0")
+}

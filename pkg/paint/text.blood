@@ -1,0 +1,228 @@
+/// Text: shaping into lines, and drawing them. What was laid out once is remembered, so a frame
+/// that shows the same text again only blends cached glyphs.
+namespace paint
+
+/// Nothing on screen shows more of a string than this many bytes; the rest is never looked at.
+priv const MAX_TEXT: u64 = 8192
+priv const MAX_LAYOUTS: u64 = 512
+/// Glyphs in all remembered layouts together (2 MB).
+priv const MAX_SPOTS: u64 = 65536
+
+/// A glyph in a layout: `x` is where its advance starts, `y` its baseline, both from the top left.
+@derive(Copy)
+priv struct Spot { setup: Setup, glyph: u32, cluster: u32, x: f32, y: f32, advance: f32, dx: f32, dy: f32 }
+
+priv struct Layout {
+    /// what `TextEngine.index` knows it as
+    key: u64
+    text: str
+    /// the string went on past `MAX_TEXT`
+    cut: bool
+    font: Font
+    options: TextOptions
+    size: TextSize
+    spots: Vec<Spot>
+    /// `TextEngine.clock` when last used
+    used: u64
+}
+
+/// Fonts, glyphs and layouts. One per process is enough.
+pub struct TextEngine {
+    priv faces: Faces
+    priv glyphs: Glyphs
+    priv layouts: Vec<Layout>
+    priv index: Map<u64, u64>
+    priv spots: u64 = 0
+    priv clock: u64 = 0
+}
+
+/// `families[i]` is what `Font.family == i` means. Ideographs and emoji a family lacks come
+/// from the first other one that has them, the rest from whichever font fontconfig prefers.
+pub fn TextEngine.new(families: [str]) -> TextEngine needs { Fonts } {
+    let t = TextEngine {
+        faces: Faces { families: families.to_vec(), chosen: Map.new() }
+        glyphs: Glyphs { slots: Map.new() }
+        layouts: [], index: Map.new()
+    }
+    // opening the fonts now keeps it out of the first frame
+    for i in 0..families.len() { let _ = family_face(mut t.faces, i.to_u32(), 400, false) }
+    t
+}
+
+/// The size of `text`. With an alignment other than `Start` the box is as wide as `o.width`.
+pub fn TextEngine.measure(mut t: TextEngine, text: str, font: Font, o: TextOptions) -> TextSize needs { Fonts } {
+    let i = layout_of(mut t, text, font, o)
+    t.layouts[i].size
+}
+
+/// Draws `text` with the top left of the box `measure` describes at (x, y).
+pub fn TextEngine.draw(
+    mut t: TextEngine, mut c: Canvas, text: str, x: f32, y: f32, font: Font, o: TextOptions, p: Paint, opacity: f32
+) needs { Fonts } {
+    let i = layout_of(mut t, text, font, o)
+    let size = t.layouts[i].size
+    let b = bounds(c, tame(x) - size.h, tame(y) - size.h, tame(x) + size.w + size.h, tame(y) + size.h * 2.0)
+    if b.x0 == b.x1 || b.y0 == b.y1 { return }
+    let ink = ink_of(mut c, p, b.x0, b.x1, opacity)
+    let k = color_opacity(p, opacity)
+    for j in 0..t.layouts[i].spots.len() {
+        let s = t.layouts[i].spots[j]
+        let (column, sub) = quarter(tame(x) + s.x + s.dx)
+        let row = (tame(y) + s.y).round() + s.dy.round()
+        let slot = slot_of(mut t.glyphs, GlyphKey { setup: s.setup, glyph: s.glyph, sub })
+        if slot.w == 0 { continue }
+        blit(mut c, b, t.glyphs.coverage, t.glyphs.color, slot, column + slot.left.to_i64(), row.to_i64() - slot.top.to_i64(), ink, k)
+    }
+}
+
+/// `draw` turned a quarter counterclockwise, reading bottom to top. (x, y) is the top left of the
+/// turned box, `measure(..).h` wide and `measure(..).w` high.
+pub fn TextEngine.draw_rotated(
+    mut t: TextEngine, mut c: Canvas, text: str, x: f32, y: f32, font: Font, o: TextOptions, p: Paint, opacity: f32
+) needs { Fonts } {
+    let i = layout_of(mut t, text, font, o)
+    let size = t.layouts[i].size
+    let b = bounds(c, tame(x) - size.h, tame(y) - size.h, tame(x) + size.h * 2.0, tame(y) + size.w + size.h)
+    if b.x0 == b.x1 || b.y0 == b.y1 { return }
+    let ink = ink_of(mut c, p, b.x0, b.x1, opacity)
+    let k = color_opacity(p, opacity)
+    // the text's x axis points up from here
+    let start = -(tame(y) + size.w)
+    for j in 0..t.layouts[i].spots.len() {
+        let s = t.layouts[i].spots[j]
+        let (along, sub) = quarter(start + s.x + s.dx)
+        let column = (tame(x) + s.y).round() + s.dy.round()
+        let slot = slot_of(mut t.glyphs, GlyphKey { setup: s.setup, glyph: s.glyph, sub })
+        if slot.w == 0 { continue }
+        let bottom = -(along + slot.left.to_i64())
+        blit_rotated(mut c, b, t.glyphs, slot, column.to_i64() - slot.top.to_i64(), bottom, ink, k)
+    }
+}
+
+/// Draws a single line with the middle of its box at (cx, cy), turned clockwise by `angle` radians.
+/// Outlines are turned before they're rasterised, so an icon stays sharp at any angle; that isn't
+/// cached, which suits one spinning icon. Color emoji go round but stay upright.
+pub fn TextEngine.draw_spun(
+    mut t: TextEngine, mut c: Canvas, text: str, cx: f32, cy: f32, angle: f32, font: Font, p: Paint, opacity: f32
+) needs { Fonts } {
+    let i = layout_of(mut t, text, font, TextOptions {})
+    let size = t.layouts[i].size
+    let reach = (size.w * size.w + size.h * size.h).sqrt() / 2.0 + size.h
+    let b = bounds(c, tame(cx) - reach, tame(cy) - reach, tame(cx) + reach, tame(cy) + reach)
+    if b.x0 == b.x1 || b.y0 == b.y1 { return }
+    let ink = ink_of(mut c, p, b.x0, b.x1, opacity)
+    let k = color_opacity(p, opacity)
+    let turn = if angle.is_finite() { angle.rem_euclid(6.2831855) } else { 0.0 }
+    let (sin, cos) = turn.sin_cos()
+    for j in 0..t.layouts[i].spots.len() {
+        let s = t.layouts[i].spots[j]
+        let (dx, dy) = (s.x + s.dx - size.w / 2.0, s.y + s.dy - size.h / 2.0)
+        let (x, y) = (tame(cx) + dx * cos - dy * sin, tame(cy) + dx * sin + dy * cos)
+        let (column, row) = (x.floor(), y.floor())
+        let m = raster(mut t.glyphs, s.setup, s.glyph, x - column, y - row, turn)
+        if m.w == 0 { continue }
+        if m.strike > 0.0 {
+            let slot = slot_of(mut t.glyphs, GlyphKey { setup: s.setup, glyph: s.glyph, sub: 0 })
+            blit(mut c, b, t.glyphs.coverage, t.glyphs.color, slot, column.to_i64() + slot.left.to_i64(), row.to_i64() - slot.top.to_i64(), ink, k)
+            continue
+        }
+        let slot = Slot { at: 0, w: m.w.to_u64(), h: m.h.to_u64(), left: m.left, top: m.top, color: false }
+        blit(mut c, b, t.glyphs.raster, [], slot, column.to_i64() + slot.left.to_i64(), row.to_i64() - slot.top.to_i64(), ink, k)
+    }
+}
+
+/// How far from the start of a single line the caret before `byte_index` is. Left to right only.
+pub fn TextEngine.caret_x(mut t: TextEngine, text: str, byte_index: u64, font: Font) -> f32 needs { Fonts } {
+    let i = layout_of(mut t, text, font, TextOptions {})
+    let spots = t.layouts[i].spots.view_of()
+    let end = t.layouts[i].text.len()
+    let x: f32 = 0.0
+    let at: u64 = 0
+    while at < spots.len() {
+        let g = group(spots, at, end)
+        if byte_index <= g.from { return g.x }
+        // inside a ligature the caret goes in proportion
+        if byte_index < g.to { return g.x + g.w * (byte_index - g.from).to_f32() / (g.to - g.from).to_f32() }
+        x = g.x + g.w
+        at = g.next
+    }
+    x
+}
+
+/// The caret position nearest to `x` on a single line, as a byte index between characters.
+pub fn TextEngine.index_at(mut t: TextEngine, text: str, x: f32, font: Font) -> u64 needs { Fonts } {
+    let i = layout_of(mut t, text, font, TextOptions {})
+    let spots = t.layouts[i].spots.view_of()
+    let shown: view str = t.layouts[i].text
+    let best: u64 = 0
+    let nearest = tame(x).abs()
+    let at: u64 = 0
+    while at < spots.len() {
+        let g = group(spots, at, shown.len())
+        let caret = g.from
+        // the dots after a line break stand for no character of their own
+        while caret < g.to && caret < shown.len() {
+            caret = std.text.next_grapheme(shown, caret)
+            let off = (g.x + g.w * (caret - g.from).to_f32() / (g.to - g.from).to_f32() - tame(x)).abs()
+            if off < nearest { nearest = off; best = caret }
+        }
+        at = g.next
+    }
+    best
+}
+
+/// How visible a color glyph is: the paint only lends it its alpha.
+priv fn color_opacity(p: Paint, opacity: f32) -> u32 {
+    let a: f32 = match p { .Solid(color) => color.a.to_f32() / 255.0, .Accent { .. } => 1.0 }
+    byte(a * unit(opacity)).to_u32()
+}
+
+/// A position as a whole pixel and quarters of one.
+priv fn quarter(x: f32) -> (i64, u32) {
+    let q = (x * 4.0 + 0.5).floor().to_i64()
+    (q >> 2, (q & 3).to_u32())
+}
+
+/// The part of `at..at + len` inside `lo..hi`.
+priv fn overlap(at: i64, len: u64, lo: u64, hi: u64) -> (u64, u64) {
+    let from = std.num.max(at, lo.to_i64())
+    let to = std.num.min(at + len.to_i64(), hi.to_i64())
+    if from < to { (from.to_u64(), to.to_u64()) } else { (lo, lo) }
+}
+
+priv fn blit(mut c: Canvas, b: Bounds, coverage: [u8], color: [u32], s: Slot, x: i64, y: i64, ink: Ink, k: u32) {
+    let (x0, x1) = overlap(x, s.w, b.x0, b.x1)
+    let (y0, y1) = overlap(y, s.h, b.y0, b.y1)
+    if x0 == x1 { return }
+    let skip = (x0.to_i64() - x).to_u64()
+    for row in y0..y1 {
+        let from = s.at + (row.to_i64() - y).to_u64() * s.w + skip
+        if s.color {
+            let line = at(c, 0, row)
+            blend_row(mut c.px.slice_mut(line + x0, line + x1), color[from..from + x1 - x0], k)
+        } else {
+            let mask = c.mask.slice_mut(x0, x1)
+            mask.copy_from(coverage[from..from + x1 - x0])
+            masked_span(mut c, row, x0, x1, ink)
+        }
+    }
+}
+
+/// The glyph's columns become rows, the first one just above `bottom`.
+priv fn blit_rotated(mut c: Canvas, b: Bounds, g: Glyphs, s: Slot, x: i64, bottom: i64, ink: Ink, k: u32) {
+    let (x0, x1) = overlap(x, s.h, b.x0, b.x1)
+    let (y0, y1) = overlap(bottom - s.w.to_i64(), s.w, b.y0, b.y1)
+    if x0 == x1 { return }
+    let skip = (x0.to_i64() - x).to_u64()
+    for row in y0..y1 {
+        let from = s.at + skip * s.w + (bottom - 1 - row.to_i64()).to_u64()
+        if s.color {
+            for i in x0..x1 { c.texels[i] = g.color[from + (i - x0) * s.w] }
+            let line = at(c, 0, row)
+            blend_row(mut c.px.slice_mut(line + x0, line + x1), c.texels.view_of()[x0..x1], k)
+        } else {
+            for i in x0..x1 { c.mask[i] = g.coverage[from + (i - x0) * s.w] }
+            masked_span(mut c, row, x0, x1, ink)
+        }
+    }
+}

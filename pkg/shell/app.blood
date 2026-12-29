@@ -1,0 +1,239 @@
+/// Everything the shell knows, and how it changes. No I/O: what has to happen outside is queued in
+/// `App.effects` for `Host` to carry out, so every behaviour can be tested by calling functions.
+namespace shell
+
+/// What a click, key or timer means. Every part of the shell has its own messages, state and file.
+@derive(Eq, Show)
+pub enum Msg {
+    Bar { msg: BarMsg }
+    Tray { msg: TrayMsg }
+    Osd { msg: OsdMsg }
+    Toasts { msg: ToastsMsg }
+    Menu { msg: MenuMsg }
+}
+
+/// A program whose output the shell reads. At most one of each runs; starting it again replaces it.
+@derive(Eq, Show)
+pub enum Job {
+    /// `cliphist list`
+    ClipList
+    /// decodes the image of clipboard entry `id` to its cache file
+    ClipDecode { id: str }
+    /// `wl-paste` into the focused text field
+    Paste
+    /// downloads the cover at `url` to its cache file
+    Cover { url: str }
+    Vpn
+    /// prints something whenever a network link changes; its output arrives as it comes
+    VpnWatch
+    /// a line per frame, as it comes
+    Cava
+}
+
+@derive(Eq, Show)
+pub enum Effect {
+    /// Start a program that outlives the shell. An empty `cwd` is the home directory.
+    Launch { argv: Vec<str>, cwd: str }
+    /// Run a program for its output, which comes back through `App.job_done`.
+    Run { job: Job, argv: Vec<str> }
+    Stop { job: Job }
+    /// A request for Hyprland, from package `hyprland`.
+    Hypr { request: str }
+    /// Write `text` to one of our data files.
+    Save { name: str, text: str }
+    /// Hand files to other programs: starts dragging from the menu.
+    Drag { uris: str, icon: ui.ImageId }
+    /// Read the desktop entries again.
+    RescanApps
+}
+
+/// A monitor a bar is on.
+@derive(Eq, Show)
+pub struct Monitor { pub id: wayland.OutputId, pub name: str }
+
+pub struct App {
+    pub dirs: desk.Dirs
+    pub settings: desk.Settings = desk.Settings {}
+    pub theme: ui.kit.Theme = ui.kit.Theme {}
+    /// how the compositor draws windows, for the bar's corners to line up
+    pub window: ui.kit.sizes.Window = ui.kit.sizes.Window {}
+    pub now: desk.Now
+    pub os: desk.OsRelease = desk.OsRelease {}
+    pub monitors: Vec<Monitor> = []
+
+    pub apps: desk.Apps = desk.Apps.of([])
+    pub icons: desk.Icons
+    pub launches: desk.Launches
+    pub emojis: desk.Emojis = desk.Emojis {}
+    pub recents: desk.Recents = desk.Recents {}
+
+    pub hypr: hyprland.State = hyprland.State.new()
+    pub audio: pipewire.Client
+    pub session: services.Session
+    pub system: services.System
+    pub vpn: Vec<str> = []
+    pub dictation: desk.Dictation = .Off
+    pub cava: desk.Cava = desk.Cava.new()
+
+    pub bar: Bar = Bar {}
+    pub tray: Tray = Tray {}
+    pub osd: Osd = Osd {}
+    pub toasts: Toasts = Toasts {}
+    pub menu: MenuState = MenuState {}
+
+    pub effects: Vec<Effect> = []
+}
+
+/// The player mandra follows.
+pub const PLAYER: str = "spotify"
+
+pub fn App.new(move dirs: desk.Dirs, move now: desk.Now, move icons: desk.Icons, uid: u32) -> App {
+    App {
+        dirs, now, icons, launches: desk.Launches.parse("")
+        audio: pipewire.Client.new("angerspren")
+        session: services.Session.new(uid, PLAYER)
+        system: services.System.new(uid)
+    }
+}
+
+pub fn App.launch(mut a: App, move argv: Vec<str>) { a.effects.push(.Launch { argv, cwd: "" }) }
+
+/// Runs `argv` in the user's terminal.
+pub fn App.launch_tui(mut a: App, program: str) {
+    let argv = a.settings.terminal.clone()
+    argv.push(program.clone())
+    a.launch(move argv)
+}
+
+pub fn App.run(mut a: App, move job: Job, move argv: Vec<str>) { a.effects.push(.Run { job, argv }) }
+
+/// A message from a view, with the pointer details.
+pub fn App.update(mut a: App, move msg: Msg, info: ui.Info, now: u64) {
+    match move msg {
+        .Bar(m) => a.update_bar(move m, info, now)
+        .Tray(m) => a.update_tray(move m, info, now)
+        .Osd(m) => a.update_osd(move m, info, now)
+        .Toasts(m) => a.update_toasts(move m, info, now)
+        .Menu(m) => a.update_menu(move m, info, now)
+    }
+}
+
+/// Something changed on one of the buses.
+pub fn App.service_event(mut a: App, move e: services.Event, now: u64) {
+    match move e {
+        .NotificationAdded(_) | .NotificationReplaced(_) | .NotificationClosed(_) => a.sync_toasts(now)
+        .TrackChanged => a.show_osd(TRACK_MS, now)
+        .PlayerChanged => a.follow_player()
+        .TrayChanged | .MenuChanged => a.sync_tray(now)
+        .BatteryLow { title, body } => {
+            // our own server shows it
+            let _ = a.session.notifications.post(mut a.session.bus, services.Notification {
+                summary: title, body, app_icon: "battery-alert", urgency: .Critical
+            })
+            a.sync_toasts(now)
+        }
+        _ => {}
+    }
+}
+
+pub fn App.audio_event(mut a: App, e: pipewire.Event, now: u64) {
+    match e {
+        .Ready | .NodesChanged | .VolumeChanged(_) | .DefaultsChanged => a.osd_volumes(now)
+        _ => {}
+    }
+}
+
+/// The cover is only downloaded and cava only runs while there is somebody to see them.
+priv fn App.follow_player(mut a: App) {
+    let url = if a.session.players.current() is .Some(p) { p.art_url.clone() } else { "" }
+    if url != a.osd.cover_url {
+        a.osd.cover_url = url.clone()
+        if url.starts_with("http") {
+            a.osd.cover = ""
+            let file = "${a.dirs.cache}/angerspren/covers/${std.hash.fnv1a(std.bytes.of_str(url))}"
+            a.run(.Cover { url: url.clone() }, [
+                "sh", "-c", "[ -s \"$$2\" ] || { mkdir -p \"$$(dirname \"$$2\")\" && curl -fsL --max-time 20 --max-filesize 20000000 -o \"$$2.part\" -- \"$$1\" && mv \"$$2.part\" \"$$2\"; } && printf %s \"$$2\""
+                "sh", url, file
+            ])
+        } else {
+            a.osd.cover = a.dirs.expand(url)
+        }
+    }
+    a.follow_cava()
+}
+
+/// A captured program ended, or for the streaming ones printed something: then `code` is `.None`.
+pub fn App.job_done(mut a: App, job: Job, code: Option<i32>, output: [u8], now: u64) {
+    match job {
+        .Cover(url) => if url == a.osd.cover_url && code == .Some(0) { a.osd.cover = std.bytes.to_str(output) ?? "" }
+        .Vpn => a.vpn = desk.parse_vpn(std.text.from_utf8_lossy(output))
+        .VpnWatch => if code.is_none() { a.run(.Vpn, [x.clone() for x in desk.VPN_QUERY]) }
+        .Cava => if code.is_none() { let _ = a.cava.receive(output) } else { a.cava = desk.Cava.new() }
+        .ClipList | .ClipDecode(_) | .Paste => a.menu_job(job, code, output, now)
+    }
+}
+
+/// A global shortcut: `menu-toggle-<page>` or `bar-toggle`.
+pub const SHORTCUTS: [(str, str); 7] = [
+    ("menu-toggle-launcher", "open the page, or close the menu if it is already on it")
+    ("menu-toggle-clipboard", "open the page, or close the menu if it is already on it")
+    ("menu-toggle-emoji", "open the page, or close the menu if it is already on it")
+    ("menu-toggle-sound", "open the page, or close the menu if it is already on it")
+    ("menu-toggle-bluetooth", "open the page, or close the menu if it is already on it")
+    ("menu-toggle-power", "open the page, or close the menu if it is already on it")
+    ("bar-toggle", "slide the bar in or out")
+]
+
+pub fn App.shortcut(mut a: App, name: str, now: u64) {
+    if name == "bar-toggle" { a.bar.reveal.toggle(now); return }
+    if name.starts_with("menu-toggle-") { a.toggle_menu(desk.Page.from_name(name[12..name.len()]), now) }
+}
+
+priv const MENU_HELP: str = "toggle <launcher|clipboard|emoji|sound|bluetooth|power>  open the page, or close the menu if it is already on it\nopen <launcher|clipboard|emoji|sound|bluetooth|power>  open the menu on the page\nclose  close the menu"
+priv const BAR_HELP: str = "toggle  slide the bar in or out\nshow  slide the bar in\nhide  slide the bar out"
+
+priv fn word(words: [str], i: u64) -> str { if i < words.len() { words[i].clone() } else { "" } }
+
+/// `ipc call TARGET FUNCTION [ARGS..]`, with the targets and functions scripts used with mandra.
+pub fn App.ipc(mut a: App, words: [str], now: u64) -> str {
+    let (target, function, command, arg) = (word(words, 0), word(words, 1), word(words, 2), word(words, 3))
+    if target == "wallpaper" && function == "get" { return a.settings.wallpaper.clone() }
+    if target != "menu" && target != "bar" { return "unknown target \"$target\", there are: bar, menu, wallpaper" }
+    if function == "help" { return if target == "menu" { MENU_HELP.clone() } else { BAR_HELP.clone() } }
+    if function != "run" && function != "runWith" { return "unknown function \"$function\", there are: run, runWith, help" }
+    if target == "bar" {
+        match command {
+            "toggle" => a.bar.reveal.toggle(now)
+            "show" => a.bar.reveal.set(true, now)
+            "hide" => a.bar.reveal.set(false, now)
+            _ => return "unknown command \"$command\", see `help`"
+        }
+        return ""
+    }
+    let page = desk.Page.from_name(arg)
+    match command {
+        "close" => { a.close_menu(); return "" }
+        "toggle" | "open" => {}
+        _ => return "unknown command \"$command\", see `help`"
+    }
+    if page is .None { return "\"$command\" takes one of: launcher, clipboard, emoji, sound, bluetooth, power" }
+    if command == "toggle" { a.toggle_menu(page, now) } else { a.open_menu(page, now) }
+    ""
+}
+
+/// When `tick` has something to do, besides what animations and the clock ask for.
+pub fn App.next_deadline(a: App) -> Option<u64> {
+    earliest(a.bar.deadline(), earliest(earliest(a.osd.deadline(), a.toasts.deadline()), earliest(a.tray.deadline(), a.menu.deadline())))
+}
+
+pub fn App.tick(mut a: App, now: u64) {
+    a.tick_bar(now)
+    a.tick_osd(now)
+    a.tick_toasts(now)
+    a.tick_tray(now)
+    a.tick_menu(now)
+}
+
+pub fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(std.num.min(x, y)), (.Some(_), .None) => a, _ => b }
+}

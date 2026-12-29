@@ -1,0 +1,158 @@
+/// The sound page: the default output and input with their volumes, the devices to pick them from, and
+/// every application that plays something, each of which can be sent to another output.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum SoundMsg {
+    /// a press, which already moves the focus
+    Focus { key: pipewire.mixer.Key }
+    /// a click: picks the device, sends the stream there, or unfolds the outputs of an application
+    Choose { key: pipewire.mixer.Key }
+    Mute { node: u32 }
+    Volume { node: u32 }
+}
+
+@derive(Copy)
+pub struct SoundPage {
+    pub mixer: pipewire.mixer.Mixer = pipewire.mixer.Mixer {}
+    /// how often the page was shown, for each time to start at the top
+    priv visits: u64 = 0
+}
+
+pub fn SoundPage.new() -> SoundPage { SoundPage {} }
+
+pub fn App.enter_sound(mut a: App, now: u64) { a.menu.sound = SoundPage { visits: a.menu.sound.visits + 1 } }
+
+pub fn App.update_sound(mut a: App, move msg: SoundMsg, info: ui.Info, now: u64) {
+    match msg {
+        .Focus(key) => a.menu.sound.mixer.focus = key
+        .Choose(key) => {
+            let items = pipewire.mixer.Items.of(a.audio)
+            if a.menu.sound.mixer.choose(items, key) is .Some(command) { command.run(mut a.audio) }
+        }
+        .Mute(node) => a.audio.set_muted(node, !a.audio.muted(node))
+        .Volume(node) => a.audio.set_volume(node, info.value)
+    }
+}
+
+pub fn App.sound_key(mut a: App, key: desk.Key, text: str, now: u64) -> bool {
+    let items = pipewire.mixer.Items.of(a.audio)
+    let step = pipewire.mixer.KEY_STEP
+    let plain = !key.ctrl && !key.alt && !key.shift && !key.logo
+    let mixer = a.menu.sound.mixer
+    let command: Option<pipewire.mixer.Command> = match ui_key(key) {
+        .Up => { mixer.move_focus(items, -1); .None }
+        .Down => { mixer.move_focus(items, 1); .None }
+        .Char('k') if plain => { mixer.move_focus(items, -1); .None }
+        .Char('j') if plain => { mixer.move_focus(items, 1); .None }
+        .Left => mixer.nudge(items, -step)
+        .Right => mixer.nudge(items, step)
+        .Char('h') if plain => mixer.nudge(items, -step)
+        .Char('l') if plain => mixer.nudge(items, step)
+        .Enter | .Char(' ') => mixer.accept(items)
+        .Char('m') if plain => mixer.toggle_mute(items)
+        _ => return false
+    }
+    a.menu.sound.mixer = mixer
+    if command is .Some(c) { c.run(mut a.audio) }
+    true
+}
+
+pub fn draw_sound(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    let items = pipewire.mixer.Items.of(a.audio)
+    let how = ui.Scroll { bar: .Some(t.scroll_bar()), smooth: true, rewind: a.menu.sound.visits }
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 4.0, clip: true }, how) { mut v =>
+        ui.kit.section_header(mut v, t, "Output", ui.Insets { t: 6.0 })
+        draw_device_volume(mut v, a, "output", .SinkVolume, items.sink)
+        for id in items.sinks { draw_device(mut v, a, "sink-$id", .Sink(id), id, "speaker", items.sink == .Some(id)) }
+        ui.kit.section_header(mut v, t, "Input", ui.Insets { t: 12.0 })
+        draw_device_volume(mut v, a, "input", .SourceVolume, items.source)
+        for id in items.sources { draw_device(mut v, a, "source-$id", .Source(id), id, "mic", items.source == .Some(id)) }
+        ui.kit.section_header(mut v, t, "Applications", ui.Insets { t: 12.0 })
+        if items.streams.is_empty() { v.text("Nothing is playing", ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, color: .Color(t.outline) }) }
+        for id in items.streams { draw_stream(mut v, a, mut art, id, items, scale) }
+    }
+}
+
+priv fn sound(move msg: SoundMsg) -> Msg { .Menu(.Sound(msg)) }
+
+/// The highlight around whatever the keyboard is on.
+priv fn sound_frame(a: App, key: pipewire.mixer.Key) -> ui.Box {
+    ui.Box {
+        w: .Fill, pad: ui.Insets.xy(10.0, 6.0), gap: 6.0, radius: paint.Radii.all(ui.kit.sizes.RADIUS)
+        bg: if a.menu.sound.mixer.focus == key { .Color(a.theme.surface_container_highest) } else { .None }
+    }
+}
+
+/// The volume of a default device. Without one there's an empty slider that does nothing.
+priv fn draw_device_volume(mut v: ui.View<Msg>, a: App, name: str, key: pipewire.mixer.Key, node: Option<u32>) {
+    let id = node ?? 0
+    let (volume, muted) = if node.is_some() { (a.audio.volume(id), a.audio.muted(id)) } else { (0.0f32, false) }
+    let icon = if key == .SinkVolume { pipewire.mixer.sink_icon(volume, muted) } else { pipewire.mixer.source_icon(muted) }
+    v.col(name, sound_frame(a, key)) { mut v => draw_node_volume(mut v, a, icon, volume, muted, id) }
+    v.show_when(a.menu.sound.mixer.focus == key)
+}
+
+priv fn draw_node_volume(mut v: ui.View<Msg>, a: App, icon: str, volume: f32, muted: bool, id: u32) {
+    ui.kit.node_volume(mut v, a.theme, "volume", ui.kit.NodeVolume { volume, muted, icon }, sound(.Mute(id)), sound(.Volume(id)))
+}
+
+/// A device to pick; the picked one is marked.
+priv fn draw_device(mut v: ui.View<Msg>, a: App, name: str, key: pipewire.mixer.Key, id: u32, symbol: str, picked: bool) {
+    let t = a.theme
+    let title = if a.audio.node(id) is .Some(n) { n.title() } else { "" }
+    let selected = a.menu.sound.mixer.focus == key
+    let row = ui.kit.ListRow { title, symbol, leading: .Symbol(.None), selected, height: 40.0 }
+    ui.kit.list_row_with(mut v, t, name, row) { mut v =>
+        if picked { v.icon("check_circle", ui.Icon { size: ui.kit.sizes.ICON_NORMAL, fill: true, color: .Color(t.primary) }) }
+    }
+    v.on_press(.Left, sound(.Focus(key)))
+    v.on_click(sound(.Choose(key)))
+    v.show_when(selected)
+}
+
+/// An application: what it plays, where, how loud, and below the outputs it could go to.
+priv fn draw_stream(mut v: ui.View<Msg>, a: App, mut art: Art, id: u32, items: pipewire.mixer.Items, scale: f32) {
+    let t = a.theme
+    let .Some(node) = a.audio.node(id) else { return }
+    let key = pipewire.mixer.Key.App(id)
+    let picking = a.menu.sound.mixer.picking == .Some(id)
+    let target = a.audio.target(id)
+    let title = pipewire.mixer.stream_title(node)
+    let px = (22.0 * scale).round().to_u32()
+    let icon = art.file(a.icons.for_window(a.apps, pipewire.mixer.stream_icon_name(node), "", "audio-x-generic", px) ?? "", px, .Contain)
+    v.col("app-$id", sound_frame(a, key)) { mut v =>
+        v.row("title", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            v.image(icon, ui.Picture { w: .Px(22.0), h: .Px(22.0) })
+            v.text(title, ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, color: .Color(t.on_surface), w: .Fill })
+            draw_chip(mut v, a, target, picking)
+            v.on_click(sound(.Choose(key)))
+        }
+        let muted = a.audio.muted(id)
+        draw_node_volume(mut v, a, pipewire.mixer.stream_icon(muted), a.audio.volume(id), muted, id)
+    }
+    v.show_when(a.menu.sound.mixer.focus == key)
+    if !picking { return }
+    v.col("", ui.Box { w: .Fill, pad: ui.Insets { l: 32.0 }, gap: 4.0 }) { mut v =>
+        for sink in items.sinks {
+            draw_device(mut v, a, "route-$id-$sink", .Route { stream: id, sink }, sink, "subdirectory_arrow_right", target == .Some(sink))
+        }
+    }
+}
+
+/// The current output of an application, to click for the others.
+priv fn draw_chip(mut v: ui.View<Msg>, a: App, target: Option<u32>, picking: bool) {
+    let t = a.theme
+    let name = if target is .Some(sink) && a.audio.node(sink) is .Some(n) { n.title() } else { "Default" }
+    let box = ui.Box {
+        h: .Px(26.0), pad: ui.Insets.xy(10.0, 0.0), gap: 4.0, radius: paint.Radii.all(13.0)
+        bg: .Color(if picking || v.hovered("chip") { t.surface_container_highest } else { t.surface_container })
+        border: ui.kit.sizes.BORDER, border_color: t.outline_variant, cursor: .Hand
+    }
+    v.row("chip", box) { mut v =>
+        v.icon("speaker", ui.Icon { size: ui.kit.sizes.ICON_SMALL, color: .Color(t.primary) })
+        v.text(name, ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface_variant), max_w: 160.0 })
+        v.icon(if picking { "expand_less" } else { "expand_more" }, ui.Icon { size: ui.kit.sizes.ICON_SMALL, color: .Color(t.on_surface_variant) })
+    }
+}

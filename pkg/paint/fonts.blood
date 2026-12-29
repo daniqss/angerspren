@@ -1,0 +1,159 @@
+/// Fonts: which face draws a character, and a bounded cache of rasterised glyphs.
+namespace paint
+
+/// FreeType, HarfBuzz and fontconfig, through text.c. Use `TextEngine` instead.
+pub extern service Fonts {
+    priv fn c_match(family: [u8], weight: u32, italic: u32, ch: u32) -> i32 = "ang_text_match"
+    priv fn c_has(face: i32, ch: u32) -> u32 = "ang_text_has"
+    priv fn c_metrics(s: Setup, mut ascent: f32, mut descent: f32, mut gap: f32) -> i32 = "ang_text_metrics"
+    priv fn c_shape(s: Setup, text: [u8], mut out: [Shaped]) -> i64 = "ang_text_shape"
+    priv fn c_raster(s: Setup, glyph: u32, x: f32, y: f32, angle: f32, mut b: Bitmap, mut out: [u8]) -> i32 = "ang_text_raster"
+}
+
+/// How a face is set up for a run: `struct setup` in text.c.
+@repr(C) @derive(Copy, Eq, Hash)
+priv struct Setup { face: i32, size: f32, weight: u32, fill: u32 }
+
+/// A glyph as HarfBuzz places it, in pixels: `struct glyph`.
+@repr(C) @derive(Copy)
+priv struct Shaped { id: u32 = 0, cluster: u32 = 0, advance: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0 }
+
+/// `struct bitmap`.
+@repr(C) @derive(Copy)
+priv struct Bitmap { left: i32 = 0, top: i32 = 0, w: u32 = 0, h: u32 = 0, strike: f32 = 0.0 }
+
+@derive(Copy, Eq, Hash)
+priv struct GlyphKey { setup: Setup, glyph: u32, sub: u32 }
+
+/// A rasterised glyph: `w * h` pixels from `at` on in `Glyphs.coverage` or `Glyphs.color`.
+@derive(Copy)
+priv struct Slot { at: u64, w: u64, h: u64, left: i32, top: i32, color: bool }
+
+priv const NOTHING: Slot = Slot { at: 0, w: 0, h: 0, left: 0, top: 0, color: false }
+
+/// Rasterised glyphs. When there's no more room for coverage everything goes and what's visible comes back.
+/// Color glyphs take ten times as long to make, so of those only the older half goes: scrolling through
+/// all emojis would stutter otherwise.
+priv struct Glyphs {
+    slots: Map<GlyphKey, Slot>
+    coverage: Vec<u8> = []
+    color: Vec<u32> = []
+    raster: Vec<u8> = []
+}
+
+priv const MAX_COVERAGE: u64 = 2 * 1024 * 1024
+priv const MAX_COLOR: u64 = 1024 * 1024
+/// No bitmap strike or sane text size needs more.
+priv const MAX_BITMAP: u64 = 4 * 1024 * 1024
+
+/// Which face a character gets when its own family lacks it.
+@derive(Copy, Eq, Hash)
+priv struct CharKey { family: u32, weight: u32, italic: bool, ch: u32, emoji: bool }
+
+priv struct Faces {
+    families: Vec<str>
+    chosen: Map<CharKey, i32>
+}
+
+/// Remembering more characters than this isn't worth it: a CJK page has a few hundred.
+priv const MAX_CHOSEN: u64 = 8192
+
+priv fn remember(mut f: Faces, key: CharKey, face: i32) -> i32 {
+    if f.chosen.len() >= MAX_CHOSEN { f.chosen.clear() }
+    f.chosen.insert(key, face)
+    face
+}
+
+/// The face of a family itself, whatever it covers. -1 only when the system has no fonts.
+priv fn family_face(mut f: Faces, family: u32, weight: u32, italic: bool) -> i32 needs { Fonts } {
+    let key = CharKey { family, weight, italic, ch: 0, emoji: false }
+    if f.chosen.lookup(key) is .Some(face) { return face }
+    let name = match f.families.get_view(family.to_u64()) { .Some(n) => std.bytes.of_str(n), .None => [] }
+    let face = Fonts.c_match(name, weight, if italic { 1u32 } else { 0u32 }, 0)
+    remember(mut f, key, face)
+}
+
+/// The face for `ch`: its own family, then a configured one meant for it, then what fontconfig finds.
+priv fn char_face(mut f: Faces, font: Font, ch: u32, emoji: bool) -> i32 needs { Fonts } {
+    let key = CharKey { family: font.family, weight: font.weight, italic: font.italic, ch, emoji }
+    if f.chosen.lookup(key) is .Some(face) { return face }
+    let own = family_face(mut f, font.family, font.weight, font.italic)
+    if !emoji && Fonts.c_has(own, ch) != 0 { return remember(mut f, key, own) }
+    for i in 0..f.families.len() {
+        // an icon font has odd ideas of what a heart or an arrow looks like, so only scripts and
+        // emoji are looked for in the other families
+        if !(if emoji { f.families[i].contains("moji") } else { is_ideograph(ch) }) { continue }
+        let face = family_face(mut f, i.to_u32(), font.weight, font.italic)
+        if Fonts.c_has(face, ch) != 0 { return remember(mut f, key, face) }
+    }
+    let family = std.bytes.of_str(if emoji { "emoji" } else { f.families.get_cloned(font.family.to_u64()) ?? "" })
+    let found = Fonts.c_match(family, font.weight, if font.italic { 1u32 } else { 0u32 }, ch)
+    remember(mut f, key, if Fonts.c_has(found, ch) != 0 { found } else { own })
+}
+
+/// The pixels of a glyph, rasterising it the first time.
+priv fn slot_of(mut g: Glyphs, key: GlyphKey) -> Slot needs { Fonts } {
+    if g.slots.lookup(key) is .Some(slot) { return slot }
+    let b = raster(mut g, key.setup, key.glyph, key.sub.to_f32() / 4.0, 0.0, 0.0)
+    let slot = if b.w == 0 { NOTHING } else if b.strike > 0.0 { keep_color(mut g, key, b) } else { keep_coverage(mut g, b) }
+    g.slots.insert(key, slot)
+    slot
+}
+
+/// Rasterises into `Glyphs.raster`. The result has no width when there's nothing to draw.
+priv fn raster(mut g: Glyphs, setup: Setup, glyph: u32, x: f32, y: f32, angle: f32) -> Bitmap needs { Fonts } {
+    let b = Bitmap {}
+    fit(mut g.raster, 65536, 0)
+    let r = Fonts.c_raster(setup, glyph, x, y, angle, mut b, mut g.raster)
+    if r == 1 {
+        let need = b.w.to_u64() * b.h.to_u64() * (if b.strike > 0.0 { 4u64 } else { 1u64 })
+        if need <= MAX_BITMAP {
+            fit(mut g.raster, need, 0)
+            r = Fonts.c_raster(setup, glyph, x, y, angle, mut b, mut g.raster)
+        }
+    }
+    if r != 0 || b.h == 0 { Bitmap {} } else { b }
+}
+
+priv fn keep_coverage(mut g: Glyphs, b: Bitmap) -> Slot {
+    let (w, h) = (b.w.to_u64(), b.h.to_u64())
+    if w * h > MAX_COVERAGE { return NOTHING }
+    if g.coverage.len() + w * h > MAX_COVERAGE { forget(mut g) }
+    let at = g.coverage.len()
+    g.coverage.push_bytes(g.raster.view_of()[0..w * h])
+    Slot { at, w, h, left: b.left, top: b.top, color: false }
+}
+
+/// Color strikes come in one size, so they're scaled here.
+priv fn keep_color(mut g: Glyphs, key: GlyphKey, b: Bitmap) -> Slot {
+    let k = key.setup.size / b.strike
+    let img = Image { w: b.w, h: b.h }
+    for i in 0..b.w.to_u64() * b.h.to_u64() { img.px.push(std.bytes.load_u32_le(g.raster, i * 4)) }
+    let scaled = (b.w.to_f32() * k).round().max(1.0).to_u32()
+    let small = resample(img, scaled, (b.h.to_f32() * k).round().max(1.0).to_u32())
+    let n = small.px.len()
+    if n > MAX_COLOR { return NOTHING }
+    if g.color.len() + n > MAX_COLOR { forget_older_colors(mut g) }
+    if g.color.len() + n > MAX_COLOR { forget(mut g) }
+    let at = g.color.len()
+    for p in small.px { g.color.push(p) }
+    Slot {
+        at, w: small.w.to_u64(), h: small.h.to_u64()
+        left: (b.left.to_f32() * k).round().to_i32(), top: (b.top.to_f32() * k).round().to_i32(), color: true
+    }
+}
+
+/// Glyphs lie in the order they were made.
+priv fn forget_older_colors(mut g: Glyphs) {
+    let from = g.color.len()
+    g.slots.for_each { _, s => if s.color && s.at >= MAX_COLOR / 2 { from = std.num.min(from, s.at) } }
+    g.slots.retain { _, s => !s.color || s.at >= from }
+    g.slots.for_each_mut { _, mut s => if s.color { s.at -= from } }
+    g.color.drop_front(from)
+}
+
+priv fn forget(mut g: Glyphs) {
+    g.slots.clear()
+    g.coverage.clear()
+    g.color.clear()
+}

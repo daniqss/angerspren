@@ -1,0 +1,249 @@
+/// From a string to lines of positioned glyphs.
+namespace paint
+
+priv fn visible(text: str) -> view str {
+    if text.len() <= MAX_TEXT { text } else { text[0..text.floor_char_boundary(MAX_TEXT)] }
+}
+
+/// The index of the layout for these arguments, making it if it isn't remembered.
+priv fn layout_of(mut t: TextEngine, text: str, look: Font, o: TextOptions) -> u64 needs { Fonts } {
+    let shown = visible(text)
+    let cut = shown.len() < text.len()
+    // NaN would never equal itself, and so never be found again
+    let font = Font { size: tame(look.size).clamp(1.0, 1024.0), spacing: tame(look.spacing), ..look }
+    let options = TextOptions { width: match o.width { .Some(w) => .Some(tame(w).max(0.0)), .None => .None }, ..o }
+    let key = std.hash.mix64(std.hash.fnv1a(shown) ^ font.hash()) ^ options.hash()
+    t.clock += 1
+    if t.index.lookup(key) is .Some(i) {
+        let l = t.layouts[i]
+        if l.font == font && l.options == options && l.cut == cut && l.text == shown {
+            t.layouts[i].used = t.clock
+            return i
+        }
+    }
+    let made = build(mut t, shown, cut, font, options)
+    while t.layouts.len() > 0 && (t.layouts.len() >= MAX_LAYOUTS || t.spots + made.spots.len() > MAX_SPOTS) { evict(mut t) }
+    t.spots += made.spots.len()
+    let i = t.layouts.len()
+    t.layouts.push(Layout { key, used: t.clock, ..made })
+    t.index.insert(key, i)
+    i
+}
+
+/// Drops the layout unused for longest.
+priv fn evict(mut t: TextEngine) {
+    let oldest: u64 = 0
+    for i in 1..t.layouts.len() { if t.layouts[i].used < t.layouts[oldest].used { oldest = i } }
+    let last = t.layouts.len() - 1
+    unindex(mut t, oldest)
+    if last != oldest && t.index.lookup(t.layouts[last].key) == .Some(last) { t.index.insert(t.layouts[last].key, oldest) }
+    t.spots -= t.layouts[oldest].spots.len()
+    let _ = t.layouts.swap_remove(oldest) catch { NotFound => { return } }
+}
+
+/// Two strings can share a hash, in which case the index has only the newer one.
+priv fn unindex(mut t: TextEngine, i: u64) {
+    let key = t.layouts[i].key
+    if t.index.lookup(key) == .Some(i) { let _ = t.index.remove(key) }
+}
+
+/// Glyphs that belong to the same characters: `from..to` in bytes, starting at `x`.
+@derive(Copy)
+priv struct Group { from: u64, to: u64, x: f32, w: f32, next: u64 }
+
+/// The group starting at glyph `i`; `end` is where the text ends.
+priv fn group(spots: [Spot], i: u64, end: u64) -> Group {
+    let first = spots[i]
+    let j = i
+    let w: f32 = 0.0
+    while j < spots.len() && spots[j].cluster == first.cluster { w += spots[j].advance; j += 1 }
+    let from = first.cluster.to_u64()
+    let to = if j < spots.len() { spots[j].cluster.to_u64() } else { end }
+    // right to left runs count down
+    Group { from, to: std.num.max(to, from + 1), x: first.x, w, next: j }
+}
+
+/// A laid out line: glyphs `from..to` and how wide they are without trailing blanks.
+@derive(Copy)
+priv struct Line { from: u64, to: u64, w: f32 }
+
+/// Control characters as spaces, byte for byte, so that indices stay true.
+priv fn clean(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(text) { out.push_byte(if (b < 32 && b != '\n') || b == 127 { ' ' } else { b }) }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+/// How many bytes can possibly show: glyphs are rarely narrower than a fifth of the size.
+priv fn budget(font: Font, o: TextOptions) -> u64 {
+    let .Some(width) = o.width else { return MAX_TEXT }
+    let per_line = width / (font.size * 0.2) + 16.0
+    (per_line * o.max_lines.to_f32() * 4.0).min(MAX_TEXT.to_f32()).to_u64()
+}
+
+priv fn build(mut t: TextEngine, text: view str, cut: bool, font: Font, o: TextOptions) -> Layout needs { Fonts } {
+    let keep = std.num.min(text.len(), budget(font, o))
+    let body = clean(text[0..text.floor_char_boundary(keep)])
+    let more = cut || body.len() < text.len()
+    let (ascent, descent, gap): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let own = setup(family_face(mut t.faces, font.family, font.weight, font.italic), font)
+    let _ = Fonts.c_metrics(own, mut ascent, mut descent, mut gap)
+    // Qt rounds the sum up; the bit less is for sums that are whole but for an error in the last place
+    let height = (ascent + descent - 0.02).ceil().max(1.0)
+    let wraps = o.width.is_some() && o.max_lines > 1
+    let room = o.width ?? FAR
+
+    let spots: Vec<Spot> = []
+    let lines: Vec<Line> = []
+    let start: u64 = 0
+    while true {
+        let end = body.find_from("\n", start) catch { NotFound => body.len() }
+        let from = spots.len()
+        shape(mut t, body, start, end, font, mut spots)
+        while true {
+            let last = lines.len() + 1 >= o.max_lines.to_u64()
+            let to = if wraps && !last { line_end(spots, from, body, end, room, o.wrap_anywhere) } else { spots.len() }
+            let w = trimmed(spots, from, to, body)
+            let hidden = more || !std.text.trim(body[end..body.len()]).is_empty()
+            if last && (w > room + 0.01 || hidden) {
+                w = elide(mut t, mut spots, from, body, end, room, font)
+                to = spots.len()
+            }
+            lines.push(Line { from, to, w })
+            from = to
+            if last || from >= spots.len() { break }
+        }
+        if end >= body.len() || lines.len() >= o.max_lines.to_u64() { break }
+        start = end + 1
+    }
+
+    let widest: f32 = 0.0
+    for l in lines { widest = widest.max(l.w) }
+    let size = TextSize { w: widest.ceil(), h: height * lines.len().to_f32(), baseline: ascent.round(), lines: lines.len().to_u32() }
+    if o.align != .Start && o.width is .Some(w) { size.w = w }
+    let y = ascent.round()
+    for l in lines {
+        let shift = match o.align { .Start => 0.0f32, .Center => (size.w - l.w) / 2.0, .End => size.w - l.w }
+        let first = if l.from < l.to { spots[l.from].x } else { 0.0 }
+        for i in l.from..l.to {
+            spots[i].x += shift - first
+            spots[i].y = y
+        }
+        y += height
+    }
+    Layout { key: 0, text: text.to_owned(), cut, font, options: o, size, spots, used: 0 }
+}
+
+priv fn setup(face: i32, font: Font) -> Setup {
+    Setup { face, size: font.size, weight: font.weight, fill: if font.fill { 1 } else { 0 } }
+}
+
+/// Appends the glyphs of `text[from..to]`, one run per face.
+priv fn shape(mut t: TextEngine, text: str, from: u64, to: u64, font: Font, mut spots: Vec<Spot>) needs { Fonts } {
+    let run = from
+    let face: i32 = -1
+    let rtl = false
+    let at = from
+    while at < to {
+        let end = std.num.min(std.text.next_grapheme(text, at), to)
+        let ch = std.text.scalar_at(text, at)
+        let next = char_face(mut t.faces, font, ch, is_emoji(ch, text[at..end]))
+        // blanks and punctuation go along with the direction around them
+        let right = if is_letter(ch) { is_rtl(ch) } else { rtl }
+        if next != face || right != rtl {
+            shape_run(text, run, at, setup(face, font), font.spacing, mut spots)
+            run = at
+            face = next
+            rtl = right
+        }
+        at = end
+    }
+    shape_run(text, run, to, setup(face, font), font.spacing, mut spots)
+}
+
+priv fn shape_run(text: str, from: u64, to: u64, setup: Setup, spacing: f32, mut spots: Vec<Spot>) needs { Fonts } {
+    if from >= to { return }
+    let x: f32 = 0.0
+    if spots.len() > 0 { let s = spots[spots.len() - 1]; x = s.x + s.advance }
+    let shaped = Vec.filled<Shaped>((to - from) * 2 + 16, Shaped {})
+    let n = Fonts.c_shape(setup, std.bytes.of_str(text[from..to]), mut shaped)
+    if n <= 0 { return }
+    let count = std.num.min(n.to_u64(), shaped.len())
+    for i in 0..count {
+        let g = shaped[i]
+        let ends = i + 1 == count || shaped[i + 1].cluster != g.cluster
+        let advance = g.advance + (if ends { spacing } else { 0.0 })
+        spots.push(Spot { setup, glyph: g.id, cluster: g.cluster + from.to_u32(), x, y: 0.0, advance, dx: g.x, dy: g.y })
+        x += advance
+    }
+}
+
+/// Characters shown as pictures: those that are by default, and those asked to with U+FE0F.
+priv fn is_emoji(ch: u32, cluster: str) -> bool {
+    if ch < 0x80 && cluster.len() == 1 { return false }
+    let pictures = (ch >= 0x2300 && ch < 0x2c00) || (ch >= 0x1f000 && ch < 0x1fb00)
+    (pictures && std.text.cluster_at(cluster, 0).width == 2) || cluster.contains("\u{fe0f}")
+}
+
+priv fn is_rtl(ch: u32) -> bool { (ch >= 0x590 && ch < 0x900) || (ch >= 0xfb1d && ch < 0xfe00) || (ch >= 0xfe70 && ch < 0xff00) }
+
+/// Scripts written without spaces, where a line can end after any character.
+priv fn is_ideograph(ch: u32) -> bool { ch >= 0x2e80 && ch < 0xfb00 }
+
+/// Marks that must not start a line.
+priv fn closes(ch: u32) -> bool {
+    match ch {
+        0x3001 | 0x3002 | 0x300d | 0x300f | 0x3011 | 0x30fc | 0xff01 | 0xff09 | 0xff0c | 0xff0e | 0xff1f => true
+        _ => false
+    }
+}
+
+priv fn blank(text: str, at: u64) -> bool { at < text.len() && text.byte(at) == ' ' }
+
+/// The glyph after the last one that fits on a line starting at `from`.
+priv fn line_end(spots: [Spot], from: u64, text: str, end: u64, room: f32, anywhere: bool) -> u64 {
+    if from >= spots.len() { return from }
+    let left = spots[from].x
+    let good: Option<u64> = .None
+    let i = from
+    while i < spots.len() {
+        let g = group(spots, i, end)
+        // blanks may hang over the edge
+        let space = blank(text, g.from)
+        if !space && i > from && g.x + g.w - left > room + 0.01 { return if anywhere { i } else { good ?? i } }
+        i = g.next
+        if i >= spots.len() { break }
+        let after = std.text.scalar_at(text, spots[i].cluster.to_u64())
+        let here = std.text.scalar_at(text, g.from)
+        if space || here == '-' || ((is_ideograph(here) || is_ideograph(after)) && !closes(after)) { good = .Some(i) }
+    }
+    i
+}
+
+/// Width of a line without the blanks at its end.
+priv fn trimmed(spots: [Spot], from: u64, to: u64, text: str) -> f32 {
+    let i = to
+    while i > from && blank(text, spots[i - 1].cluster.to_u64()) { i -= 1 }
+    if i == from { 0.0 } else { spots[i - 1].x + spots[i - 1].advance - spots[from].x }
+}
+
+/// Shortens the last line, from glyph `from` on, until it fits with an ellipsis. Returns its width.
+priv fn elide(mut t: TextEngine, mut spots: Vec<Spot>, from: u64, text: str, end: u64, room: f32, font: Font) -> f32 needs { Fonts } {
+    let dots: Vec<Spot> = []
+    shape(mut t, "…", 0, "…".len(), font, mut dots)
+    let tail = trimmed(dots, 0, dots.len(), "…")
+    let cut = end
+    while spots.len() > from {
+        let last = spots[spots.len() - 1]
+        let fits = last.x + last.advance - spots[from].x + tail <= room + 0.01
+        if fits && !blank(text, last.cluster.to_u64()) { break }
+        cut = last.cluster.to_u64()
+        while spots.len() > from && spots[spots.len() - 1].cluster == last.cluster { spots.truncate(spots.len() - 1) }
+    }
+    let x = if spots.len() > from { spots[spots.len() - 1].x + spots[spots.len() - 1].advance } else { 0.0 }
+    let left = if spots.len() > from { spots[from].x } else { x }
+    for d in dots { spots.push(Spot { x: x + d.x, cluster: cut.to_u32(), ..d }) }
+    x + tail - left
+}
+
+priv fn is_letter(ch: u32) -> bool { if std.text.Char.check(ch) is .Some(c) { std.text.is_alphabetic(c) } else { false } }

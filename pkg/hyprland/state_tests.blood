@@ -1,0 +1,396 @@
+namespace hyprland
+
+/// A pretend Hyprland. Each operation changes `truth` and writes the events the real one writes, in
+/// its order, as read in its 0.57.2 sources (src/output/Monitor.cpp, src/state/workspace,
+/// src/desktop/view/window, src/config/shared/actions).
+struct Compositor {
+    truth: State
+    wire: str = ""
+    focus: u64 = 0
+    opened: u64 = 0
+}
+
+fn Compositor.new() -> Compositor {
+    Compositor {
+        truth: State {
+            stale: false
+            focused: "DP-1"
+            monitors: [Monitor { id: 0, name: "DP-1", active: "1" }, Monitor { id: 1, name: "DP-2", active: "2" }]
+            workspaces: [Workspace { address: "1", name: "1", monitor: "DP-1" }, Workspace { address: "2", name: "2", monitor: "DP-2" }]
+        }
+    }
+}
+
+fn Compositor.emit(mut c: Compositor, line: str) { c.wire.push(line); c.wire.push("\n") }
+
+fn Compositor.monitor(c: Compositor, name: str) -> u64 { c.truth.monitors.find_index { m => m.name == name } ?? 0 }
+
+fn Compositor.active(c: Compositor, monitor: str) -> str { c.truth.monitors[c.monitor(monitor)].active.clone() }
+
+fn Compositor.create(mut c: Compositor, address: str, monitor: str) -> u64 {
+    if workspace_at(c.truth, address) is .Some(at) { return at }
+    c.truth.workspaces.push(Workspace { address: address.clone(), name: address.clone(), monitor: monitor.clone() })
+    c.emit("createworkspace>>$address")
+    c.emit("createworkspacev2>>$address,$address")
+    c.truth.workspaces.len() - 1
+}
+
+/// Hyprland destroys a workspace once it's empty and nobody shows it.
+fn Compositor.sweep(mut c: Compositor) {
+    let i: u64 = 0
+    while i < c.truth.workspaces.len() {
+        let address = c.truth.workspaces[i].address.clone()
+        let shown = c.truth.monitors.find_index { m => m.active == address || m.special == address }.is_some()
+        if shown || !c.truth.workspaces[i].toplevels.is_empty() {
+            i += 1
+            continue
+        }
+        let name = c.truth.workspaces[i].name.clone()
+        let _ = c.truth.workspaces.try_remove(i)
+        c.emit("destroyworkspacev2>>$address,$name")
+    }
+}
+
+fn Compositor.focus_monitor(mut c: Compositor, name: str) {
+    if c.truth.focused == name { return }
+    let active = c.active(name)
+    c.emit("focusedmon>>$name,$active")
+    c.emit("focusedmonv2>>$name,$active")
+    c.truth.focused = name.clone()
+}
+
+fn Compositor.show(mut c: Compositor, monitor: str, address: str, quiet: bool) {
+    let m = c.monitor(monitor)
+    if c.truth.monitors[m].active == address { return }
+    c.truth.monitors[m].active = address.clone()
+    if quiet { return }
+    c.emit("workspacev2>>$address,${c.name_of(address)}")
+}
+
+fn Compositor.focus_window(mut c: Compositor, window: u64) {
+    c.focus = window
+    let .Some((w, t)) = window_at(c.truth, window) else {
+        c.emit("activewindow>>,")
+        c.emit("activewindowv2>>")
+        return
+    }
+    let class = c.truth.workspaces[w].toplevels[t].class.clone()
+    let title = c.truth.workspaces[w].toplevels[t].title.clone()
+    c.emit("activewindow>>$class,$title")
+    c.emit("activewindowv2>>${std.text.fmt_hex_u64(window, 0)}")
+}
+
+fn Compositor.go_to(mut c: Compositor, address: str) {
+    let focused = c.truth.focused.clone()
+    let at = c.create(address, focused)
+    let owner = c.truth.workspaces[at].monitor.clone()
+    c.focus_monitor(owner)
+    c.show(owner, address, false)
+}
+
+/// CPlacementController::moveWorkspaceToMonitor
+fn Compositor.move_workspace(mut c: Compositor, address: str, to: str, carry_focus: bool) {
+    let .Some(at) = workspace_at(c.truth, address) else { return }
+    let from = c.truth.workspaces[at].monitor.clone()
+    if from == to { return }
+    let was_active = c.active(from) == address
+    if was_active {
+        let next = c.truth.workspaces.find_index { w => w.monitor == from && w.address != address && !w.address.starts_with("special") }
+        let next = match next {
+            .Some(next) => c.truth.workspaces[next].address.clone()
+            .None => {
+                let n: u64 = 1
+                while workspace_at(c.truth, "$n").is_some() { n += 1 }
+                let n = "$n"
+                c.create(n, from)
+                n
+            }
+        }
+        c.show(from, next, carry_focus || from != c.truth.focused)
+    }
+    let at = workspace_at(c.truth, address) ?? 0
+    c.truth.workspaces[at].monitor = to.clone()
+    if carry_focus && was_active && from == c.truth.focused {
+        c.focus_monitor(to)
+        c.show(to, address, true)
+    }
+    let name = c.truth.workspaces[at].name.clone()
+    c.emit("moveworkspace>>$address,$to")
+    c.emit("moveworkspacev2>>$address,$name,$to")
+}
+
+/// CPlacementController::swapActiveWorkspaces
+fn Compositor.swap(mut c: Compositor, a: str, b: str) {
+    if a == b { return }
+    let shown_a = c.active(a)
+    let shown_b = c.active(b)
+    c.truth.monitors[c.monitor(a)].active = shown_b.clone()
+    c.truth.monitors[c.monitor(b)].active = shown_a.clone()
+    c.truth.workspaces[workspace_at(c.truth, shown_a) ?? 0].monitor = b.clone()
+    c.truth.workspaces[workspace_at(c.truth, shown_b) ?? 0].monitor = a.clone()
+    let now = if a == c.truth.focused { shown_b.clone() } else { shown_a.clone() }
+    c.emit("workspacev2>>$now,${c.name_of(now)}")
+    c.emit("moveworkspacev2>>$shown_a,${c.name_of(shown_a)},$b")
+    c.emit("moveworkspacev2>>$shown_b,${c.name_of(shown_b)},$a")
+}
+
+fn Compositor.name_of(c: Compositor, address: str) -> str { c.truth.workspaces[workspace_at(c.truth, address) ?? 0].name.clone() }
+
+fn Compositor.random_window(c: Compositor, mut t: std.Tape) -> Option<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    for w in 0..c.truth.workspaces.len() {
+        for i in 0..c.truth.workspaces[w].toplevels.len() { all.push((w, i)) }
+    }
+    if all.is_empty() { .None } else { .Some(all[t.pick(all.len())]) }
+}
+
+/// One thing a user or an app does. Returns whether its events tell all of it.
+fn Compositor.act(mut c: Compositor, mut t: std.Tape) -> bool {
+    let address = "${t.pick(9) + 1}"
+    let monitor = c.truth.monitors[t.pick(c.truth.monitors.len())].name.clone()
+    let focused = c.truth.focused.clone()
+    match t.pick(17) {
+        0 | 1 | 2 => {
+            c.opened += 1
+            let window: u64 = 0x5500 + c.opened * 16
+            let shown = c.active(focused)
+            let at = workspace_at(c.truth, shown) ?? 0
+            let class = if t.pick(8) == 0 { "" } else { "app$address" }
+            c.emit("windowtitlev2>>${std.text.fmt_hex_u64(window, 0)},title, $address")
+            c.emit("openwindow>>${std.text.fmt_hex_u64(window, 0)},$shown,$class,title, $address")
+            c.truth.workspaces[at].toplevels.push(Toplevel { window, class: class.clone(), title: "title, $address" })
+            c.focus_window(window)
+            return !class.is_empty()
+        }
+        3 => {
+            let .Some((w, i)) = c.random_window(mut t) else { return true }
+            let .Some(gone) = c.truth.workspaces[w].toplevels.try_remove(i) else { return true }
+            c.emit("closewindow>>${std.text.fmt_hex_u64(gone.window, 0)}")
+            if c.focus == gone.window { c.focus_window(0) }
+            c.sweep()
+        }
+        4 | 5 => {
+            let .Some((w, i)) = c.random_window(mut t) else { return true }
+            if c.truth.workspaces[w].address == address { return true }
+            let known = workspace_at(c.truth, address).is_some()
+            let to = c.create(address, focused)
+            let .Some(moved) = c.truth.workspaces[w].toplevels.try_remove(i) else { return true }
+            let window = moved.window
+            c.truth.workspaces[to].toplevels.push(move moved)
+            c.emit("movewindowv2>>${std.text.fmt_hex_u64(window, 0)},$address,${c.truth.workspaces[to].name}")
+            c.sweep()
+            return known
+        }
+        6 => {
+            let .Some((w, i)) = c.random_window(mut t) else { return true }
+            c.truth.workspaces[w].toplevels[i].title = "new $address"
+            let window = c.truth.workspaces[w].toplevels[i].window
+            c.emit("windowtitlev2>>${std.text.fmt_hex_u64(window, 0)},new $address")
+            if c.focus == window { c.focus_window(window) }
+        }
+        7 => {
+            // only the focused window's class has an event
+            let window = c.focus
+            let .Some((w, i)) = window_at(c.truth, window) else { return true }
+            c.truth.workspaces[w].toplevels[i].class = "late$address"
+            c.focus_window(window)
+        }
+        8 | 9 => {
+            c.go_to(address)
+            c.sweep()
+        }
+        10 => {
+            c.focus_monitor(monitor)
+            let shown = c.active(monitor)
+            if c.truth.workspaces[workspace_at(c.truth, shown) ?? 0].toplevels.get_cloned(0) is .Some(first) { c.focus_window(first.window) }
+        }
+        11 => {
+            let before = c.truth.clone()
+            c.move_workspace(address, monitor, t.pick(2) == 0)
+            c.sweep()
+            return c.truth == before
+        }
+        12 => {
+            c.swap(focused, monitor)
+            return focused == monitor
+        }
+        13 => {
+            let m = c.monitor(focused)
+            let special = "special:magic"
+            if c.truth.monitors[m].special == special {
+                c.truth.monitors[m].special = ""
+                c.emit("activespecialv2>>,,$focused")
+                c.sweep()
+                return true
+            }
+            let at = c.create(special, focused)
+            for other in mut c.truth.monitors {
+                if other.special == special {
+                    other.special = ""
+                    c.wire.push("activespecialv2>>,,${other.name}\n")
+                }
+            }
+            c.truth.workspaces[at].monitor = focused.clone()
+            c.truth.monitors[m].special = special.clone()
+            c.emit("activespecialv2>>$special,$special,$focused")
+        }
+        14 => {
+            let .Some(at) = workspace_at(c.truth, address) else { return true }
+            c.truth.workspaces[at].name = "web, $monitor"
+            c.emit("renameworkspace>>$address,web, $monitor")
+        }
+        15 => {
+            let shown = c.active(focused)
+            if workspace_at(c.truth, address).is_some() { return true }
+            let at = workspace_at(c.truth, shown) ?? 0
+            if c.truth.workspaces[at].name == shown { c.truth.workspaces[at].name = address.clone() }
+            c.truth.workspaces[at].address = address.clone()
+            c.truth.monitors[c.monitor(focused)].active = address.clone()
+            c.emit("changeworkspaceid>>$shown,$address")
+        }
+        _ => {
+            c.emit("configreloaded>>")
+            return false
+        }
+    }
+    true
+}
+
+fn named(address: str) -> str { "{\"address\": ${std.json.encode(address)}, \"name\": ${std.json.encode(address)}}" }
+
+fn Compositor.reply(c: Compositor) -> str {
+    let monitors: Vec<str> = []
+    for m in c.truth.monitors {
+        monitors.push("{\"id\": ${m.id}, \"name\": \"${m.name}\", \"activeWorkspace\": ${named(m.active)}, \"specialWorkspace\": ${named(m.special)}, \"focused\": ${m.name == c.truth.focused}}")
+    }
+    let workspaces: Vec<str> = []
+    let clients: Vec<str> = []
+    for w in c.truth.workspaces {
+        workspaces.push("{\"address\": ${std.json.encode(w.address)}, \"name\": ${std.json.encode(w.name)}, \"monitor\": \"${w.monitor}\"}")
+        for t in w.toplevels {
+            clients.push("{\"address\": \"0x${std.text.fmt_hex_u64(t.window, 0)}\", \"workspace\": ${named(w.address)}, \"class\": ${std.json.encode(t.class)}, \"title\": ${std.json.encode(t.title)}}")
+        }
+    }
+    "[${std.text.join(monitors, ",")}]\n\n\n[${std.text.join(workspaces, ",")}]\n\n\n[${std.text.join(clients, ",")}]"
+}
+
+fn toplevel(window: u64) -> Toplevel { Toplevel { window, class: "x", title: "" } }
+
+fn windows_on(s: State, number: u32) -> Vec<u64> {
+    let .Some(w) = s.workspace(number) else { return [] }
+    w.toplevels.map { t => t.window }
+}
+
+fn deliver(mut s: State, mut e: Events, wire: str) {
+    let out: Vec<Event> = []
+    e.receive(std.bytes.of_str(wire), mut out)
+    for event in move out { s.apply(move event) }
+}
+
+test "icons keep the order windows came in, also through a refresh" {
+    let c = Compositor.new()
+    let s = State.new()
+    s.request()
+    s.load(std.bytes.of_str(c.reply()))
+    let e = Events.new()
+    deliver(mut s, mut e, "openwindow>>a,1,x,X\nopenwindow>>b,1,y,Y\nopenwindow>>c,2,z,Z\nmovewindowv2>>c,1,1\nmovewindowv2>>a,2,2\nmovewindowv2>>a,1,1\n")
+    assert !s.needs_refresh()
+    assert windows_on(s, 1) == [0xb, 0xc, 0xa]
+    c.truth.workspaces[0].toplevels = [toplevel(0xa), toplevel(0xb), toplevel(0xc), toplevel(0xd)]
+    s.request()
+    s.load(std.bytes.of_str(c.reply()))
+    assert windows_on(s, 1) == [0xb, 0xc, 0xa, 0xd]
+}
+
+test "the bar asks by number and by monitor" {
+    let c = Compositor.new()
+    let s = c.truth.clone()
+    assert s.is_active(1) && s.is_active(2) && !s.is_active(3)
+    assert s.workspace(2) is .Some(w) && w.monitor == "DP-2"
+    assert s.workspace(3) is .None
+    assert s.monitor("DP-2") is .Some(m) && m.id == 1
+    assert s.active_number("DP-2") == 2 && s.active_number("gone") == 1
+}
+
+test "a reply that isn't a snapshot changes nothing and asks again" {
+    let c = Compositor.new()
+    let s = c.truth.clone()
+    for reply in ["", "unknown request", "{}\n\n\n{}\n\n\n{}", "[\n\n\n[\n\n\n["] {
+        s.request()
+        assert !s.load(std.bytes.of_str(reply))
+        assert s.needs_refresh() && s.same_as(c.truth)
+    }
+    s.request()
+    assert !s.needs_refresh()
+    s.request_failed()
+    assert s.needs_refresh()
+}
+
+test "the state after any events equals a fresh snapshot, or asks for one" {
+    verify.property(seed: 7, trials: 400) { mut t =>
+        let c = Compositor.new()
+        let s = State.new()
+        let e = Events.new()
+        s.request()
+        assert s.load(std.bytes.of_str(c.reply()))
+        for _ in 0..40 {
+            let told = c.act(mut t)
+            deliver(mut s, mut e, std.mem.take(mut c.wire))
+            if s.needs_refresh() {
+                s.request()
+                s.load(std.bytes.of_str(c.reply()))
+            } else if !told {
+                return false
+            }
+            if s.needs_refresh() || !s.same_as(c.truth) { return false }
+        }
+        true
+    }
+}
+
+test "a snapshot that crosses events on its way still ends in the truth" {
+    verify.property(seed: 11, trials: 600) { mut t =>
+        let c = Compositor.new()
+        let s = State.new()
+        let e = Events.new()
+        let asked = false
+        let reply = ""
+        for _ in 0..60 {
+            match t.pick(5) {
+                0 | 1 => c.act(mut t)
+                2 => {
+                    // any part of what waits in the event socket
+                    let n = t.pick(c.wire.len() + 1)
+                    let rest = c.wire[n..c.wire.len()].clone()
+                    deliver(mut s, mut e, c.wire[0..n].clone())
+                    c.wire = rest
+                }
+                3 => {
+                    if s.needs_refresh() {
+                        s.request()
+                        asked = true
+                    } else if asked && reply.is_empty() {
+                        reply = c.reply()
+                    }
+                }
+                _ => {
+                    if !reply.is_empty() {
+                        s.load(std.bytes.of_str(std.mem.take(mut reply)))
+                        asked = false
+                    }
+                }
+            }
+        }
+        if asked {
+            if reply.is_empty() { reply = c.reply() }
+            s.load(std.bytes.of_str(reply))
+        }
+        deliver(mut s, mut e, std.mem.take(mut c.wire))
+        // one more request is always enough once nothing else happens
+        if s.needs_refresh() {
+            s.request()
+            s.load(std.bytes.of_str(c.reply()))
+        }
+        !s.needs_refresh() && s.same_as(c.truth)
+    }
+}

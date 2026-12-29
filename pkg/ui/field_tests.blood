@@ -1,0 +1,187 @@
+namespace ui
+
+/// The obvious way to edit text: a list of characters, where each is a grapheme of its own.
+struct Plain { text: Vec<u32>, cursor: u64, anchor: u64 }
+
+fn Plain.erase(mut p: Plain) {
+    let (from, to) = (std.num.min(p.cursor, p.anchor), std.num.max(p.cursor, p.anchor))
+    let left: Vec<u32> = []
+    for i in 0..p.text.len() { if i < from || i >= to { left.push(p.text[i]) } }
+    p.text = move left
+    p.cursor = from
+    p.anchor = from
+}
+
+fn Plain.insert(mut p: Plain, c: u32) {
+    p.erase()
+    let all: Vec<u32> = []
+    for i in 0..p.text.len() + 1 {
+        if i == p.cursor { all.push(c) }
+        if i < p.text.len() { all.push(p.text[i]) }
+    }
+    p.text = move all
+    p.cursor += 1
+    p.anchor = p.cursor
+}
+
+fn kind_of(c: u32) -> u64 { if c == ' ' { 0 } else if c == '-' || c == 0x1f600 { 2 } else { 1 } }
+
+fn Plain.word(p: Plain, back: bool) -> u64 {
+    let i = p.cursor
+    if back {
+        while i > 0 && p.text[i - 1] == ' ' { i -= 1 }
+        let start = i
+        while i > 0 && kind_of(p.text[i - 1]) == kind_of(p.text[start - 1]) { i -= 1 }
+        return i
+    }
+    let start = i
+    while i < p.text.len() && p.text[i] != ' ' && kind_of(p.text[i]) == kind_of(p.text[start]) { i += 1 }
+    while i < p.text.len() && p.text[i] == ' ' { i += 1 }
+    i
+}
+
+fn Plain.go(mut p: Plain, to: u64, extend: bool) {
+    p.cursor = to
+    if !extend { p.anchor = to }
+}
+
+fn Plain.key(mut p: Plain, key: Key, m: Mods) {
+    let (from, to) = (std.num.min(p.cursor, p.anchor), std.num.max(p.cursor, p.anchor))
+    let n = p.text.len()
+    let one_back = if p.cursor > 0 { p.cursor - 1 } else { 0 }
+    let one_on = std.num.min(p.cursor + 1, n)
+    match key {
+        .Left => p.go(if m.ctrl { p.word(true) } else if from < to && !m.shift { from } else { one_back }, m.shift)
+        .Right => p.go(if m.ctrl { p.word(false) } else if from < to && !m.shift { to } else { one_on }, m.shift)
+        .Home => p.go(0, m.shift)
+        .End => p.go(n, m.shift)
+        .Backspace => { if from == to { p.anchor = if m.ctrl { p.word(true) } else { one_back } }; p.erase() }
+        .Delete => if !m.shift { if from == to { p.anchor = if m.ctrl { p.word(false) } else { one_on } }; p.erase() }
+        .Char(c) => if !m.ctrl { p.insert(c) } else if c == 'a' { p.anchor = 0; p.cursor = n } else if c == 'x' { p.erase() }
+        _ => {}
+    }
+}
+
+test "editing agrees with a plain list of characters" (seed: u64) {
+    let letters: [u32; 7] = ['a', ' ', '-', 0xe9, 0x4e00, 0x1f600, 'z']
+    let shortcuts: [u32; 4] = ['a', 'x', 'c', 'q']
+    let d = dice(seed)
+    let f = TextField.new()
+    let p = Plain { text: [], cursor: 0, anchor: 0 }
+    for _ in 0..600u64 {
+        let m = Mods { shift: d.roll(3) == 0, ctrl: d.roll(3) == 0 }
+        let key = match d.roll(10) {
+            0 => Key.Left
+            1 => Key.Right
+            2 => Key.Home
+            3 => Key.End
+            4 => Key.Backspace
+            5 => Key.Delete
+            _ => Key.Char(if m.ctrl { shortcuts[d.roll(4)] } else { letters[d.roll(7)] })
+        }
+        let before = f.text().to_owned()
+        let selected = f.selected().to_owned()
+        let typed = f.key(key, m)
+        p.key(key, m)
+        let want = ""
+        let cursor: u64 = 0
+        let anchor: u64 = 0
+        for i in 0..p.text.len() {
+            if i == p.cursor { cursor = want.len() }
+            if i == p.anchor { anchor = want.len() }
+            want.push_char(std.text.Char(p.text[i]))
+        }
+        if p.cursor == p.text.len() { cursor = want.len() }
+        if p.anchor == p.text.len() { anchor = want.len() }
+        assert f.text() == want
+        assert f.cursor() == cursor && f.anchor == anchor
+        if typed is .Moved | .Ignored | .Copy(_) { assert f.text() == before }
+        if typed is .Cut(text) { assert text == selected && !text.is_empty() }
+    }
+}
+
+test "graphemes stay whole, and pasted lines become one" {
+    let f = TextField.new()
+    f.insert("e\u{301}👨‍👩‍👧x\ny\t")
+    assert f.text() == "e\u{301}👨‍👩‍👧x y "
+    let _ = f.key(.Home, Mods {})
+    let _ = f.key(.Right, Mods {})
+    assert f.cursor() == 3
+    let _ = f.key(.Delete, Mods {})
+    assert f.text() == "e\u{301}x y "
+    // a combining mark typed after a letter joins it
+    f.insert("n")
+    f.insert("\u{303}")
+    let _ = f.key(.Backspace, Mods {})
+    assert f.text() == "e\u{301}x y "
+}
+
+fn picked(index: u64, presses: u32) -> Info { Info { what: .Caret, index, presses } }
+
+test "the pointer selects by character, by word, and everything" {
+    let f = TextField.new()
+    f.insert("one two-three")
+    f.point(picked(5, 1))
+    assert f.selection() == (5, 5)
+    f.point(picked(7, 0))
+    assert f.selected() == "wo"
+    f.point(picked(5, 2))
+    assert f.selected() == "two"
+    f.point(picked(7, 2))
+    assert f.selected() == "-"
+    f.point(picked(13, 2))
+    assert f.selected() == "three"
+    f.point(picked(3, 3))
+    assert f.selected() == "one two-three"
+    f.point(picked(std.u64.MAX, 1))
+    assert f.cursor() == 13
+    f.point(Info { what: .Click, index: 2 })
+    assert f.cursor() == 13
+}
+
+test "shortcuts that aren't editing are left to the app" {
+    let f = TextField.new()
+    f.insert("abc")
+    for (key, mods) in [(Key.Char('j'), Mods { alt: true }), (.Char('k'), Mods { ctrl: true }), (.Delete, Mods { shift: true }), (.Enter, Mods {}), (.Up, Mods {}), (.Char(7), Mods {}), (.Char(0xd800), Mods {})] {
+        assert f.key(key, mods) == .Ignored
+    }
+    assert f.key(.Char('v'), Mods { ctrl: true }) == .Paste
+    assert f.key(.Char('c'), Mods { ctrl: true }) == .Moved
+    let _ = f.key(.Char('a'), Mods { ctrl: true })
+    assert f.key(.Char('c'), Mods { ctrl: true }) == .Copy("abc") && f.key(.Char('x'), Mods { ctrl: true }) == .Cut("abc") && f.is_empty()
+}
+
+fn typing(mut s: Stage, f: TextField) needs { paint.Fonts } {
+    let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 80.0, 30.0, 0) { mut v =>
+        v.row("box", Box { w: .Fill, pad: Insets.xy(10.0, 5.0) }) { mut v =>
+            v.field("f", f, "type", FieldLook { size: 10.0 }, .Hi)
+        }
+    }
+}
+
+test "a field scrolls to its cursor, and the pointer finds characters where they show" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let f = TextField.new()
+        typing(mut s, f)
+        assert s.scene.rect("box/f") == rect(10.0, 5.0, 60.0, 12.0)
+        // twenty characters of 6 pixels and the cursor, seen through 60: scrolled by 61
+        f.insert("abcdefghijklmnopqrst")
+        typing(mut s, f)
+        s.scene.pointer_move(10.0 + 13.0, 10.0)
+        assert s.scene.cursor() == .Text
+        s.scene.pointer_button(.Left, true, 0)
+        s.scene.pointer_move(10.0 + 31.0, 10.0)
+        s.scene.pointer_button(.Left, false, 0)
+        typing(mut s, f)
+        while s.scene.next_event() is .Some(e) { f.point(e.info) }
+        // 74 and 92 pixels into the text
+        assert f.selection() == (12, 15)
+        let _ = f.key(.Home, Mods {})
+        typing(mut s, f)
+        s.scene.pointer_button(.Left, true, 5000)
+        typing(mut s, f)
+        while s.scene.next_event() is .Some(e) { f.point(e.info) }
+        assert f.selection() == (5, 5)
+    }
+}

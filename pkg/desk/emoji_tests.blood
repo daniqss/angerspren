@@ -1,0 +1,131 @@
+namespace desk
+
+priv const DATA: str = """
+    # emoji-test.txt
+    # group: Smileys & Emotion
+
+    # subgroup: face-smiling
+    1F600                 ; fully-qualified     # 😀 E1.0 grinning face
+    263A FE0F             ; fully-qualified     # ☺️ E0.6 smiling Face
+    263A                  ; unqualified         # ☺ E0.6 smiling face
+    1FAEA                 ; fully-qualified     # 🫪 E17.0 distorted face
+    # group: Component
+    1F3FB                 ; component           # 🏻 E1.0 light skin tone
+    # group: People & Body
+    1F44B                 ; fully-qualified     # 👋 E0.6 waving hand
+    1F44B 1F3FB           ; fully-qualified     # 👋🏻 E1.0 waving hand: light skin tone
+    D800                  ; fully-qualified     # x E1.0 surrogate
+    zz                    ; fully-qualified     # x E1.0 no code
+    1F44C                 ; fully-qualified     # 👌
+    """
+
+test "emojis are read by group, without skin tones, parts, and those too new to draw" {
+    let e = Emojis.parse(DATA)
+    assert e.all == [Emoji { text: "😀", name: "grinning face" }, Emoji { text: "☺️", name: "smiling face" }, Emoji { text: "👋", name: "waving hand" }]
+    assert e.groups == [EmojiGroup { name: "Smileys & Emotion", start: 0, len: 2 }, EmojiGroup { name: "People & Body", start: 2, len: 1 }]
+}
+
+test "a search needs every word in the name" {
+    let e = Emojis.parse(DATA)
+    assert e.search("face") == [0, 1] && e.search(" FACE  smil ") == [1] && e.search("face hand") == [] && e.search(" ") == []
+}
+
+test "recent emojis are kept once, newest first, and only so many" {
+    let r = Recents.parse("{\"used\": [\"a\", \"b\", \"c\"]}")
+    r.add("b")
+    assert r.used == ["b", "a", "c"]
+    for i in 0..40u64 { r.add("$i") }
+    assert r.used.len() == 32 && r.used[0] == "39"
+    assert Recents.parse(r.to_json()) == r
+    assert Recents.parse("{\"used\": 3}") == Recents {} && Recents.parse("") == Recents {}
+    provide { std.sys.MemFs } {
+        let d = home()
+        put("${d.data}/quickshell/mandra/emoji.json", "{\"used\": [\"😀\"]}")?
+        let r = Recents.load(d)
+        r.add("👋")
+        r.save(d)?
+        assert Recents.load(d).used == ["👋", "😀"]
+    }
+}
+
+/// `sizes` groups with made up emojis.
+priv fn made_up(sizes: Vec<u64>) -> Emojis {
+    let e = Emojis {}
+    for g in 0..sizes.len() {
+        let len = sizes[g]
+        e.groups.push(EmojiGroup { name: "g$g", start: e.all.len(), len })
+        for i in 0..len { e.all.push(Emoji { text: "$g.$i", name: "emoji $i of $g" }) }
+    }
+    e
+}
+
+test "sections become rows of cells under their headers" {
+    let e = made_up([5, 2])
+    let g = EmojiGrid.new()
+    assert !g.update(e, Recents { used: ["1.0", "gone"] }, " ", 3)
+    assert g.sections == ["Recent", "g0", "g1"]
+    assert g.rows == [
+        EmojiRow { section: 0, header: true }, EmojiRow { section: 0, start: 0, len: 1 },
+        EmojiRow { section: 1, header: true }, EmojiRow { section: 1, start: 1, len: 3 }, EmojiRow { section: 1, start: 4, len: 2 },
+        EmojiRow { section: 2, header: true }, EmojiRow { section: 2, start: 6, len: 2 },
+    ]
+    assert g.cells == [5, 0, 1, 2, 3, 4, 5, 6]
+    g.move_by(2, 1)
+    assert g.selected == 5 && g.current() == .Some(4) && g.selected_row() == .Some(4)
+    assert g.update(e, Recents {}, "1 of", 3)
+    assert g.sections == ["Results"] && g.cells == [1, 5, 6] && g.selected == 0
+    assert g.update(e, Recents {}, "nothing", 3)
+    assert g.current() == .None && g.rows.len() == 1 && g.selected_row() == .None
+    g.move_by(1, 1)
+    assert g.selected == 0
+}
+
+test "the page scrolls just enough to show a row, and jumps to sections" {
+    let g = EmojiGrid.new()
+    g.update(made_up([6, 30, 1]), Recents {}, "", 2)
+    let h = RowHeights { header: 10.0, cells: 40.0 }
+    // g0: 0..130, g1: 130..740, g2: 740..790
+    assert g.top(4, h) == 130.0 && g.row_at(129.0, h) == .Some(3) && g.row_at(790.0, h) == .None
+    assert g.scroll_to(4, 0.0, 100.0, h) == 40.0
+    assert g.scroll_to(1, 40.0, 100.0, h) == 10.0
+    assert g.scroll_to(2, 40.0, 100.0, h) == 40.0
+    assert g.jump(1, 100.0, h) == 130.0 && g.visible_section(130.0, h) == 1 && g.visible_section(129.0, h) == 1
+    assert g.visible_section(128.0, h) == 0
+    assert g.jump(2, 100.0, h) == 690.0 && g.jump(2, 2000.0, h) == 0.0
+}
+
+test "the selection stays on a cell and its row, whatever happens" {
+    verify.property(seed: 8, trials: 300) { mut t =>
+        let e = made_up([t.pick(9), t.pick(9), t.pick(9)])
+        let g = EmojiGrid.new()
+        for _ in 0..12 {
+            match t.pick(3) {
+                0 => {
+                    let query = ["", "1", "emoji", "zz"][t.pick(4)]
+                    g.update(e, Recents { used: ["0.1", "2.3"] }, query, t.pick(6))
+                }
+                1 => g.move_by(t.pick(9).to_i32() - 4, t.pick(9).to_i32() - 4)
+                _ => g.move_by(std.i32.MAX, std.i32.MIN)
+            }
+            if g.cells.is_empty() {
+                if g.selected != 0 || g.selected_row().is_some() { return false }
+                continue
+            }
+            let .Some(row) = g.selected_row() else { return false }
+            if g.rows[row].header || g.current().is_none() { return false }
+        }
+        true
+    }
+}
+
+test "random emoji files never trap" {
+    verify.property(seed: 9, trials: 300) { mut t =>
+        let pieces = ["# group: ", "Component", "1F600", " ", ";", " fully-qualified", "#", "E1.0", "E", "\n", "😀", "E99999999999999999.9"]
+        let text = "# group: a\n"
+        for _ in 0..t.pick(24) { text.push(pieces[t.pick(pieces.len())]) }
+        text.push(std.text.from_utf8_lossy(t.bytes(5)))
+        let _ = Emojis.parse(text)
+        let _ = Recents.parse(text)
+        true
+    }
+}

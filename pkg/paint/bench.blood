@@ -1,0 +1,64 @@
+/// Timings of what a frame is made of: `blood bench -k paint`.
+namespace paint
+
+priv const INK: Color = Color { r: 40, g: 60, b: 90, a: 255 }
+
+priv fn screen() -> Canvas {
+    let c = Canvas.new(1920, 1080)
+    c.fill_rect(Rect { w: 1920.0, h: 1080.0 }, Radii {}, .Solid(INK))
+    c
+}
+
+pub fn bench_fill_screen(mut b: std.perf.Bencher) -> u64 {
+    let c = screen()
+    while b.step() { c.fill_rect(Rect { w: 1920.0, h: 1080.0 }, Radii {}, .Solid(INK)) }
+    c.px[9].to_u64()
+}
+
+pub fn bench_card(mut b: std.perf.Bencher) -> u64 {
+    let c = screen()
+    let r = Rect { x: 600.0, y: 200.0, w: 720.0, h: 560.0 }
+    while b.step() {
+        c.fill_rect(r, Radii.all(16.0), .Solid(INK))
+        c.stroke_rect(r, Radii.all(16.0), 1.0, INK)
+    }
+    c.px[9].to_u64()
+}
+
+pub fn bench_accent_button(mut b: std.perf.Bencher) -> u64 {
+    let c = screen()
+    let area = Rect { x: 600.0, y: 200.0, w: 200.0, h: 40.0 }
+    while b.step() { c.fill_rect(area, Radii.all(8.0), .Accent { from: INK, via: INK, to: INK, area }) }
+    c.px[9].to_u64()
+}
+
+pub fn bench_crossfade(mut b: std.perf.Bencher) -> u64 {
+    let c = screen()
+    let next = screen()
+    while b.step() { c.composite(next, 0, 0, 0.4) }
+    c.px[9].to_u64()
+}
+
+pub fn bench_wallpaper_blit(mut b: std.perf.Bencher) -> u64 {
+    let c = screen()
+    let img = Image { w: 1920, h: 1080, px: screen().px }
+    while b.step() { c.draw_image(img, Rect { w: 1920.0, h: 1080.0 }, Radii {}, .Cover, 1.0) }
+    c.px[9].to_u64()
+}
+
+pub fn bench_wallpaper_scaled(mut b: std.perf.Bencher) -> u64 {
+    let c = screen()
+    let img = Image { w: 960, h: 540, px: Vec.filled<u32>(960 * 540, 0xff20_3040) }
+    while b.step() { c.draw_image(img, Rect { w: 1920.0, h: 1080.0 }, Radii {}, .Cover, 1.0) }
+    c.px[9].to_u64()
+}
+
+pub fn bench_bar_outline(mut b: std.perf.Bencher) -> u64 {
+    let c = screen()
+    let p = Path {}
+    p.move_to(-1.0, -1.0); p.line_to(62.0, -1.0); p.line_to(62.0, 0.0); p.arc_to(40.5, 21.5, 21.5, false)
+    p.line_to(40.5, 1058.5); p.arc_to(62.0, 1080.0, 21.5, false)
+    p.line_to(62.0, 1081.0); p.line_to(-1.0, 1081.0); p.close()
+    while b.step() { c.fill_path(p, INK); c.stroke_path(p, 1.0, INK) }
+    c.px[9].to_u64()
+}

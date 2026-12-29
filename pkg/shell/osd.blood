@@ -1,0 +1,264 @@
+/// The volume panel that slides out of the right edge, with the player in it.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum OsdMsg { Enter, Leave, MuteSink, MuteSource, SlideSink, SlideSource, TogglePlay, Next, Previous }
+
+/// What the panel shows of a device, to tell when that changes.
+@derive(Copy)
+priv struct Loudness { volume: f32, muted: bool }
+
+pub struct Osd {
+    pub reveal: ui.Reveal = ui.Reveal.new()
+    /// page 0 is the slim layout, page 1 the full one
+    pub morph: ui.Morph = ui.Morph.new(0)
+    /// where the player's cover comes from, and the file it is in once there
+    pub cover_url: str = ""
+    pub cover: str = ""
+    /// from the first slide in until the end of the last slide out
+    pub open: bool = false
+    pub hovered: bool = false
+    /// when it slides out or, once it does, when it's gone
+    priv until: Option<u64> = .None
+    /// how far from the panel's middle the pointer came in, and how high the panel was
+    priv entry: f32 = 0.0
+    priv slim: f32 = 0.0
+    /// the first tick
+    priv born: Option<u64> = .None
+    priv sink: Option<Loudness> = .None
+    priv source: Option<Loudness> = .None
+    priv cava: bool = false
+}
+
+/// How long the panel stays for a volume and for a new song, and after the pointer leaves.
+pub const VOLUME_MS: u64 = 1500
+pub const TRACK_MS: u64 = 4000
+priv const LEAVE_MS: u64 = 250
+/// Everything settles at the start of a session, which is no news.
+priv const QUIET_MS: u64 = 1000
+
+/// mandra's assets/cava.conf: eight levels from 0 to 100 a line, as `desk.Cava` reads them.
+priv const CAVA_CONF: str = "[general]\nbars = 8\nframerate = 60\nautosens = 1\n[input]\nmethod = pipewire\nsource = auto\n[output]\nmethod = raw\nraw_target = /dev/stdout\ndata_format = ascii\nascii_max_range = 100\nbar_delimiter = 59\nframe_delimiter = 10\nchannels = mono\nmono_option = average\n[smoothing]\nnoise_reduction = 77\n"
+
+pub fn App.update_osd(mut a: App, move msg: OsdMsg, info: ui.Info, now: u64) {
+    match msg {
+        .Enter => {
+            if a.osd.morph.page == 0 {
+                a.osd.entry = info.y - info.h / 2.0
+                a.osd.slim = info.h + 2.0 * a.window.rounding
+            }
+            a.osd.hovered = true
+            a.osd.morph.go(1, now)
+            // too late to stop one that is leaving
+            if a.osd.reveal.shown { a.osd.until = .None }
+        }
+        .Leave => {
+            a.osd.hovered = false
+            if a.osd.reveal.shown { a.osd.until = .Some(now + LEAVE_MS) }
+        }
+        .MuteSink => if a.audio.sink() is .Some(id) { a.audio.set_muted(id, !a.audio.muted(id)) }
+        .MuteSource => if a.audio.source() is .Some(id) { a.audio.set_muted(id, !a.audio.muted(id)) }
+        .SlideSink => if a.audio.sink() is .Some(id) { a.audio.set_volume(id, info.value) }
+        .SlideSource => if a.audio.source() is .Some(id) { a.audio.set_volume(id, info.value) }
+        .TogglePlay => a.session.players.toggle(mut a.session.bus)
+        .Next => a.session.players.next(mut a.session.bus)
+        .Previous => a.session.players.previous(mut a.session.bus)
+    }
+}
+
+/// Shows the panel for `ms`.
+pub fn App.show_osd(mut a: App, ms: u64, now: u64) {
+    let .Some(born) = a.osd.born else { return }
+    if now < born + QUIET_MS { return }
+    a.osd.open = true
+    a.osd.reveal.set(true, now)
+    a.osd.until = if a.osd.hovered { .None } else { .Some(now + ms) }
+    a.follow_cava()
+}
+
+/// Volumes, mutes or the default devices may have changed.
+pub fn App.osd_volumes(mut a: App, now: u64) {
+    let sink = loudness(a.audio, a.audio.sink())
+    let source = loudness(a.audio, a.audio.source())
+    // both, whatever the first one says
+    let news = [differs(a.osd.sink, sink), differs(a.osd.source, source)]
+    if sink is .Some(_) { a.osd.sink = sink }
+    if source is .Some(_) { a.osd.source = source }
+    if news[0] || news[1] { a.show_osd(VOLUME_MS, now) }
+}
+
+/// `.None` without a device, or while its volume isn't known.
+priv fn loudness(audio: pipewire.Client, device: Option<u32>) -> Option<Loudness> {
+    let id = device?
+    if audio.heard(id) { .Some(Loudness { volume: audio.volume(id), muted: audio.muted(id) }) } else { .None }
+}
+
+/// The first values we learn are no change, and daemons round.
+priv fn differs(old: Option<Loudness>, new: Option<Loudness>) -> bool {
+    if old is .Some(a) && new is .Some(b) { a.muted != b.muted || (a.volume - b.volume).abs() > 0.001 } else { false }
+}
+
+/// Starts or stops cava, whichever is due.
+pub fn App.follow_cava(mut a: App) {
+    let wanted = a.osd.open && (if a.session.players.current() is .Some(p) { p.playing() } else { false })
+    if wanted == a.osd.cava { return }
+    a.osd.cava = wanted
+    if wanted {
+        a.run(.Cava, ["sh", "-c", "exec cava -p /dev/stdin <<'END'\n${CAVA_CONF}END\n"])
+    } else {
+        a.effects.push(.Stop(.Cava))
+        a.cava = desk.Cava.new()
+    }
+}
+
+pub fn Osd.deadline(o: Osd) -> Option<u64> { o.until }
+
+pub fn App.tick_osd(mut a: App, now: u64) {
+    if a.osd.born is .None { a.osd.born = .Some(now) }
+    let .Some(until) = a.osd.until else { return }
+    if now < until { return }
+    if a.osd.reveal.shown {
+        a.osd.reveal.set(false, now)
+        a.osd.until = .Some(now + a.osd.reveal.duration)
+        return
+    }
+    a.osd.until = .None
+    a.osd.open = false
+    // its surface went without a word about the pointer
+    a.osd.hovered = false
+    a.osd.morph = ui.Morph.new(0)
+    a.follow_cava()
+}
+
+/// Room for the flare above and below the body, and for the border pushed off the screen.
+priv fn osd_insets(w: ui.kit.sizes.Window) -> ui.Insets {
+    let pad = ui.kit.sizes.POPUP_PADDING
+    let end = pad + w.rounding + 8.0
+    ui.Insets { l: pad, t: end, r: pad + ui.kit.sizes.BORDER, b: end }
+}
+
+/// Logical size of the surface, room for the largest layout.
+pub fn App.osd_size(a: App) -> (u32, u32) {
+    let pad = osd_insets(a.window)
+    // two volumes (an icon, a slider and a number) with the cover and the bars in between, and some
+    // more for fonts with high lines
+    let slim = 2.0 * (ui.kit.sizes.OSD_SLIDER + 72.0) + 52.0 + 2.0 * ui.kit.sizes.OSD_COVER + 40.0
+    ((ui.kit.sizes.OSD_FULL_WIDTH + pad.l + pad.r).ceil().to_u32(), (slim + pad.t + pad.b).ceil().to_u32())
+}
+
+pub fn draw_osd(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let now = v.now()
+    let pad = osd_insets(a.window)
+    let panel = v.last_rect("panel") ?? paint.Rect { w: ui.kit.sizes.OSD_FULL_WIDTH }
+    v.moving(a.osd.reveal.moving(now))
+    // the full layout is shorter: centered, it could leave the pointer outside, which would dismiss it
+    let room = if v.last_rect("panel/pages/1") is .Some(full) { ((a.osd.slim - full.h - pad.t - pad.b) / 2.0).max(0.0) } else { 0.0 }
+    let y = a.osd.entry.clamp(-room, room) * a.osd.morph.balance(now)
+    let place = ui.Float { ax: .End, ay: .Center, y }
+    v.stack("panel", ui.Box { float: .Some(place) }.slid(a.osd.reveal.slide(now, .Right, panel.w))) { mut v =>
+        ui.kit.edge_tab(mut v, a.theme, .Right, a.window)
+        // the flares don't count as the panel
+        v.stack("", ui.Box { w: .Fill, h: .Fill, float: .Some(ui.Float {}), pad: ui.Insets.xy(0.0, a.window.rounding) }) { mut v =>
+            v.rect("body", ui.Box { w: .Fill, h: .Fill })
+            v.on_enter(.Osd(.Enter))
+            v.on_leave(.Osd(.Leave))
+        }
+        v.morph("pages", a.osd.morph, ui.Box { pad }) { mut v, page =>
+            if page == 0 { slim_osd(mut v, a, mut art, scale) } else { full_osd(mut v, a, mut art, scale) }
+        }
+    }
+}
+
+priv fn cover_of(a: App, mut art: Art, size: f32, scale: f32) -> ui.ImageId { art.file(a.osd.cover, (size * scale).round().to_u32(), .Cover) }
+
+priv fn slim_osd(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    v.col("", ui.Box { gap: 26.0, align: .Center }) { mut v =>
+        let (volume, muted) = shown_volume(a, a.audio.sink())
+        slim_volume(mut v, a.theme, "sink", volume, muted, pipewire.mixer.sink_icon(volume, muted), .MuteSink, .SlideSink)
+        if a.session.players.current() is .Some(p) {
+            v.col("", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                ui.kit.cover(mut v, a.theme, "cover", cover_of(a, mut art, ui.kit.sizes.OSD_COVER, scale), ui.kit.sizes.OSD_COVER)
+                v.on_click(.Osd(.TogglePlay))
+                if p.playing() {
+                    // dots until cava is up
+                    let levels = [0.0f32; 8]
+                    for i in 0..std.num.min(a.cava.levels.len(), levels.len()) { levels[i] = a.cava.levels[i] }
+                    ui.kit.cava_bars(mut v, a.theme, levels, ui.kit.Bars { vertical: true, reach: ui.kit.sizes.OSD_COVER })
+                }
+            }
+        }
+        let (gain, mute) = shown_volume(a, a.audio.source())
+        slim_volume(mut v, a.theme, "source", gain, mute, pipewire.mixer.source_icon(mute), .MuteSource, .SlideSource)
+    }
+}
+
+priv fn shown_volume(a: App, device: Option<u32>) -> (f32, bool) {
+    if device is .Some(id) { (a.audio.volume(id), a.audio.muted(id)) } else { (0.0, false) }
+}
+
+priv fn slim_volume(mut v: ui.View<Msg>, t: ui.kit.Theme, key: str, volume: f32, muted: bool, icon: str, mute: OsdMsg, slide: OsdMsg) {
+    v.col(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.stack("mute", ui.Box { cursor: .Hand }) { mut v =>
+            v.icon(icon, ui.Icon { size: ui.kit.sizes.ICON_NORMAL, weight: 600, color: .Color(if muted { t.outline } else { t.on_surface }) })
+        }
+        v.on_click(.Osd(mute))
+        let slider = ui.kit.Slider { value: volume, muted, vertical: true, thickness: 10.0, length: .Px(ui.kit.sizes.OSD_SLIDER) }
+        ui.kit.volume_slider(mut v, t, "slider", slider, .Osd(slide))
+        v.text(ui.kit.percent(volume), ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface_variant) })
+    }
+}
+
+priv fn device_name(a: App, device: Option<u32>, fallback: str) -> str {
+    if device is .Some(id) && a.audio.node(id) is .Some(n) { n.title() } else { fallback.clone() }
+}
+
+priv fn full_osd(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    v.col("", ui.Box { w: .Px(ui.kit.sizes.OSD_FULL_WIDTH), gap: 16.0 }) { mut v =>
+        let (volume, muted) = shown_volume(a, a.audio.sink())
+        let (icon, label) = (pipewire.mixer.sink_icon(volume, muted), device_name(a, a.audio.sink(), "Audio Output Device"))
+        ui.kit.node_volume(mut v, a.theme, "sink", ui.kit.NodeVolume { volume, muted, icon, label }, .Osd(.MuteSink), .Osd(.SlideSink))
+        let (gain, mute) = shown_volume(a, a.audio.source())
+        let (mic, name) = (pipewire.mixer.source_icon(mute), device_name(a, a.audio.source(), "Audio Input Device"))
+        ui.kit.node_volume(mut v, a.theme, "source", ui.kit.NodeVolume { volume: gain, muted: mute, icon: mic, label: name }, .Osd(.MuteSource), .Osd(.SlideSource))
+        if a.session.players.current() is .Some(p) {
+            v.stack("", ui.Box { w: .Fill, pad: ui.Insets { t: 6.0 } }) { mut v => player(mut v, a, p, mut art, scale) }
+        }
+    }
+}
+
+/// common/PlayerDisplay.qml
+priv fn player(mut v: ui.View<Msg>, a: App, p: services.Player, mut art: Art, scale: f32) {
+    let t = a.theme
+    let size = ui.kit.sizes.OSD_FULL_COVER
+    v.row("player", ui.Box { w: .Fill, h: .Px(size), gap: 14.0 }) { mut v =>
+        ui.kit.cover(mut v, t, "cover", cover_of(a, mut art, size, scale), size)
+        v.on_click(.Osd(.TogglePlay))
+        v.col("", ui.Box { w: .Fill }) { mut v =>
+            v.text(p.title, ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, weight: 700, color: .Color(t.on_surface), w: .Fill })
+            if !p.album.is_empty() { v.text(p.album, ui.Text { size: ui.kit.sizes.TEXT_SMALL, italic: true, color: .Color(t.on_surface_variant), w: .Fill }) }
+            if !p.artist.is_empty() { v.text(p.artist, ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.outline), w: .Fill }) }
+            v.row("", ui.Box { pad: ui.Insets { t: 6.0 }, gap: 14.0 }) { mut v =>
+                control(mut v, t, "previous", "skip_previous", p.can_go_previous(), .Previous)
+                control(mut v, t, "toggle", if p.playing() { "pause" } else { "play_arrow" }, p.can_toggle(), .TogglePlay)
+                control(mut v, t, "next", "skip_next", p.can_go_next(), .Next)
+            }
+        }
+    }
+}
+
+priv fn control(mut v: ui.View<Msg>, t: ui.kit.Theme, key: str, icon: str, enabled: bool, msg: OsdMsg) {
+    v.stack(key, ui.Box { cursor: .Hand }) { mut v =>
+        v.icon(icon, ui.Icon { size: ui.kit.sizes.ICON_LARGE, weight: 600, color: .Color(if enabled { t.on_surface } else { t.outline_variant }) })
+    }
+    v.on_click(.Osd(msg))
+}
+
+/// Where the panel takes the pointer. While it moves that is the whole surface: a region that changed
+/// every frame would make Hyprland report the pointer leaving while it's still on the panel.
+pub fn App.osd_input(a: App, scene: ui.Scene<Msg>, now: u64) -> Option<paint.Rect> {
+    if a.osd.reveal.moving(now) || a.osd.morph.moving(now) {
+        let (w, h) = a.osd_size()
+        return .Some(paint.Rect { w: w.to_f32(), h: h.to_f32() })
+    }
+    scene.rect("panel")
+}

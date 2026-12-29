@@ -1,0 +1,271 @@
+namespace dbus
+
+priv fn hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+/// What dbus-daemon 1.16 answered to our hello: the reply and a NameAcquired signal.
+priv const HELLO: str = "6c02010109000000010000003d00000006017300040000003a312e30000000000501750001000000080167000173000007017300140000006f72672e667265656465736b746f702e4442757300000000040000003a312e30006c04010109000000020000008d00000001016f00150000002f6f72672f667265656465736b746f702f4442757300000002017300140000006f72672e667265656465736b746f702e4442757300000000030173000c0000004e616d6541637175697265640000000006017300040000003a312e3000000000080167000173000007017300140000006f72672e667265656465736b746f702e4442757300000000040000003a312e3000"
+
+/// `notify-send -u critical -t 1500 -a tester -h int:value:5 -A yes=Yes Hello 'a body'`, seen by dbus-monitor.
+priv const NOTIFY: str = "6c010001940000000a0000009500000001016f001e0000002f6f72672f667265656465736b746f702f4e6f74696669636174696f6e730000020173001d0000006f72672e667265656465736b746f702e4e6f74696669636174696f6e7300000006017300040000003a312e3100000000080167000d73757373736173617b73767d6900000000000003017300060000004e6f74696679000007017300040000003a312e33000000000600000074657374657200000000000000000000000000000500000048656c6c6f000000060000006120626f6479000010000000030000007965730003000000596573004800000007000000757267656e637900017900020500000076616c75650001690000000005000000000000000a00000073656e6465722d70696400017800000000000000cde6060000000000dc050000"
+
+priv fn opened() -> Conn {
+    let c = Conn.new(1000)
+    c.receive(b"OK b769317ecbee55465a5201936b32a4e7\r\n")
+    c.receive(hex(HELLO))
+    c.tx.clear()
+    c
+}
+
+test "the handshake authenticates by uid, and messages wait for the bus to accept us" {
+    let c = Conn.new(1000)
+    assert c.tx.view_of() == b"\0AUTH EXTERNAL 31303030\r\n"
+    c.tx.clear()
+    c.add_match("type='signal'")
+    assert c.tx.is_empty()
+    c.receive(b"OK b769317ecbee55465a5201936b32a4e7\r")
+    assert c.tx.is_empty()
+    c.receive(b"\n")
+    // captured from libdbus 1.16
+    let hello = hex("6c01000100000000010000006e00000001016f00150000002f6f72672f667265656465736b746f702f4442757300000006017300140000006f72672e667265656465736b746f702e444275730000000002017300140000006f72672e667265656465736b746f702e4442757300000000030173000500000048656c6c6f000000")
+    assert c.tx.view_range(0, 7) == b"BEGIN\r\n"
+    assert c.tx.view_range(7, 7 + hello.len()) == hello
+    assert c.name == ""
+    c.receive(hex(HELLO))
+    assert c.name == ":1.0"
+    let .Some(m) = c.next_message() else { assert false; return }
+    assert m.is_signal(BUS, "NameAcquired") && m.str_at(0) == ":1.0" && m.sender == BUS
+    assert c.next_message().is_none() && c.failed.is_none()
+}
+
+test "a rejected user or an endless greeting fails the connection" {
+    let c = Conn.new(1)
+    c.receive(b"REJECTED EXTERNAL\r\n")
+    assert c.failed == .Some("the bus rejected us")
+    let d = Conn.new(1)
+    d.receive(Vec.filled<u8>(20_000, 120))
+    assert d.failed.is_some()
+}
+
+test "a captured Notify call reads as it was sent and encodes to the same body" {
+    let c = opened()
+    let bytes = hex(NOTIFY)
+    let _ = c.next_message()
+    c.receive(bytes)
+    let .Some(m) = c.next_message() else { assert false; return }
+    assert m.is_call("org.freedesktop.Notifications", "Notify") && !m.no_reply
+    assert m.sender == ":1.3" && m.dest == ":1.1" && m.serial == 10
+    assert m.str_at(0) == "tester" && m.str_at(3) == "Hello" && m.str_at(4) == "a body" && m.i64_at(7) == 1500
+    let .Some(actions) = m.arg(5) else { assert false; return }
+    assert actions.to_strs() == ["yes", "Yes"]
+    let .Some(hints) = m.arg(6) else { assert false; return }
+    assert hints.get_i64("urgency") == 2 && hints.get_i64("value") == 5 && hints.get_str("urgency") == ""
+    assert hints.get("missing").is_none()
+    let body = std.bytes.Bytes.new()
+    for v in m.body { encode(mut body, v) }
+    assert body.view_of() == bytes[bytes.len() - 0x94..]
+}
+
+test "a big endian message reads the same" {
+    let c = opened()
+    let _ = c.next_message()
+    c.receive(hex("4204010100000040000000050000004c01016f00000000022f61000000000000020173000000000d6f72672e6578616d706c652e4100000003017300000000014200000000000000080167000e7573617976617b73787d287964290000000000000001020000000268690000000000020102016e0000fffe0000001000000000000000016b000000fffffffffffffffd07000000000000003ff8000000000000"))
+    let .Some(m) = c.next_message() else { assert false; return }
+    assert m.is_signal("org.example.A", "B") && m.path == "/a" && m.serial == 5
+    let dict: Value = .Dict { key: "s", of: "x", entries: [Entry { key: Value.str("k"), value: .I64(-3) }] }
+    assert m.body == [.U32(258), Value.str("hi"), .Bytes([1, 2]), Value.variant(.I16(-2)), dict, .Struct([.Byte(7), .F64(1.5)])]
+    assert signature_of(m.body) == "usayva{sx}(yd)"
+}
+
+test "messages arrive whole however the stream is split" {
+    let stream = b"OK b769317ecbee55465a5201936b32a4e7\r\n".to_vec()
+    stream.push_bytes(hex(HELLO))
+    stream.push_bytes(hex(NOTIFY))
+    let whole = Conn.new(1000)
+    whole.receive(stream)
+    let want = [whole.next_message(), whole.next_message()]
+    for step in 1..60 {
+        let c = Conn.new(1000)
+        let at: u64 = 0
+        while at < stream.len() {
+            let end = std.num.min(at + step, stream.len())
+            c.receive(stream[at..end])
+            at = end
+        }
+        assert c.name == ":1.0" && [c.next_message(), c.next_message()] == want && c.next_message().is_none()
+    }
+}
+
+priv fn type_of(v: Value) -> str {
+    let out = ""
+    push_signature(mut out, v)
+    out
+}
+
+/// A random value of a random type; containers hold up to three of one type.
+priv fn draw_value(mut t: std.Tape, depth: u64) -> Value {
+    match t.pick(if depth == 0 { 14 } else { 18 }) {
+        0 => .Byte(t.pick(256).to_u8())
+        1 => .Bool(t.bool())
+        2 => .I16(t.pick_any().to_i16())
+        3 => .U16(t.pick_any().to_u16())
+        4 => .I32(t.pick_any().to_i32())
+        5 => .U32(t.pick_any().to_u32())
+        6 => .I64(t.pick_any().to_i64())
+        7 => .U64(t.pick_any())
+        8 => .F64(t.pick(1000).to_f64() / 7.0)
+        9 => .Fd(t.pick(3).to_u32())
+        10 => .Str(draw_text(mut t))
+        11 => .Path(if t.bool() { "/" } else { "/org/x_1" })
+        12 => .Sig(if t.bool() { "" } else { "a{sv}(ii)" })
+        13 => .Bytes(Vec.filled(t.pick(9), 7))
+        14 => {
+            let one = draw_value(mut t, depth - 1)
+            let of = type_of(one)
+            // `ay` has its own shape
+            if of == "y" { return one }
+            .Array { of, items: Vec.filled(t.pick(4), one) }
+        }
+        15 => {
+            let one = draw_value(mut t, depth - 1)
+            .Dict { key: "s", of: type_of(one), entries: Vec.filled(t.pick(4), Entry { key: .Str(draw_text(mut t)), value: one }) }
+        }
+        16 => .Struct([draw_value(mut t, depth - 1), draw_value(mut t, depth - 1)])
+        _ => Value.variant(draw_value(mut t, depth - 1))
+    }
+}
+
+priv fn draw_text(mut t: std.Tape) -> str { ["", "a", "ñandú", "with spaces and more", "日本"][t.pick(5)].clone() }
+
+test "any message survives the trip" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let m = Message {
+            kind: .Signal, serial: 1 + t.pick(9).to_u32(), path: "/a/b", iface: "a.b", member: "C", sender: ":1.2"
+            body: [draw_value(mut t, 3), draw_value(mut t, 3)]
+        }
+        let c = opened()
+        let _ = c.next_message()
+        c.receive(m.to_bytes())
+        c.next_message() == .Some(m)
+    }
+}
+
+test "random bytes after a valid header never trap" {
+    verify.property(seed: 5, trials: 500) { mut t =>
+        let sigs = ["a{sv}", "a(iiay)", "(ia{sv}av)", "susssasa{sv}i", "aaaax", "vvv", "ad", "(((v)))"]
+        let bytes: Vec<u8> = Vec.from_fn(t.pick(90)) { _ => if t.bool() { t.pick(5).to_u8() } else { t.pick(256).to_u8() } }
+        let _ = try decode(sigs[t.pick(8)], bytes, t.bool())
+        true
+    }
+}
+
+test "random bytes and flipped bits never trap the connection" {
+    verify.property(seed: 6, trials: 500) { mut t =>
+        let c = opened()
+        let bytes = hex(NOTIFY)
+        for _ in 0..1 + t.pick(4) { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() }
+        c.receive(bytes)
+        c.receive(bytes[t.pick(bytes.len())..])
+        while c.next_message() is .Some(_) {}
+        true
+    }
+}
+
+test "a broken body is its sender's problem, a broken header ends the connection" {
+    let c = opened()
+    let _ = c.next_message()
+    let bytes = hex(NOTIFY)
+    // the first string claims to be longer than the body
+    bytes[bytes.len() - 0x94] = 255
+    c.receive(bytes)
+    assert c.failed.is_none() && c.next_message().is_none() && !c.tx.is_empty()
+    c.receive(b"xl\x04\x01")
+    c.receive(Vec.filled<u8>(16, 0))
+    assert c.failed == .Some("unknown byte order")
+}
+
+test "a reply with a broken body still answers its call" {
+    let c = opened()
+    let _ = c.next_message()
+    let m = Message { kind: .Reply, serial: 3, reply_to: 9, sender: ":1.2", body: [.Bool(true)] }
+    let bytes = std.bytes.Bytes.into_vec(m.to_bytes())
+    let last = bytes.len() - 4
+    bytes[last] = 2
+    c.receive(bytes)
+    let .Some(got) = c.next_message() else { assert false; return }
+    assert got.kind is .Error && got.reply_to == 9
+}
+
+test "a flood of tiny values is refused instead of filling memory" {
+    let bytes: Vec<u8> = Vec.filled(4_100_004, 0)
+    bytes.put_u32_le(0, 4_100_000)
+    assert (try decode("aai", bytes, false)).err() == .Some(Malformed { why: "too many values" })
+}
+
+test "variants nested past the limit are refused" {
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..80 { bytes.push_bytes(b"\x01v\0") }
+    assert (try decode("v", bytes, false)).err() == .Some(Malformed { why: "nested too deep" })
+}
+
+test "calls, replies and pings get the right serials" {
+    let c = opened()
+    let _ = c.next_message()
+    let a = c.get_all("org.a", "/a", "org.a.B")
+    assert c.request_name("org.me") == a + 1
+    c.tx.clear()
+    let ping = Message { kind: .Call, serial: 77, path: "/", iface: "org.freedesktop.DBus.Peer", member: "Ping", sender: ":1.9" }
+    c.receive(ping.to_bytes())
+    let peer = opened()
+    let _ = peer.next_message()
+    peer.receive(c.tx)
+    let .Some(m) = peer.next_message() else { assert false; return }
+    assert m.kind is .Reply && m.reply_to == 77 && m.dest == ":1.9"
+    ping.no_reply = true
+    c.tx.clear()
+    c.reply_error(ping, "a.b", "no")
+    assert c.tx.is_empty()
+}
+
+test "text we send stops at a zero byte, which the bus would disconnect us for" {
+    let out = std.bytes.Bytes.new()
+    encode(mut out, Value.str("ab\0cd"))
+    assert out.view_of() == b"\x02\0\0\0ab\0"
+}
+
+test "signatures, paths and bus names follow the specification" {
+    for s in ["", "s", "a{sv}", "a(iiay)", "(ia{sv}av)", "a{s(ii)}", "aaay"] { assert is_signature(s) }
+    for s in ["a", "(", "()", "(i", "a{vs}", "a{s}", "a{sss}", "{ss}", "z", "a{sv", "i)"] { assert !is_signature(s) }
+    assert is_signature("${"a".repeat(32)}i") && !is_signature("${"a".repeat(33)}i")
+    for s in ["/", "/a", "/org/freedesktop/DBus", "/_1/B"] { assert is_path(s) }
+    for s in ["", "a", "/a/", "//", "/a//b", "/a-b", "/ñ"] { assert !is_path(s) }
+    for s in [":1.5", "org.kde.X-1-2", "a.b_c"] { assert is_bus_name(s) }
+    for s in ["", "org", "org..a", ".a.b", "a.1b", "a b.c", ":", "a:b.c"] { assert !is_bus_name(s) }
+}
+
+test "readers look through variants and shrug at other types" {
+    let v = Value.props([("n", .U32(4)), ("s", Value.str("x")), ("b", .Bool(true)), ("deep", Value.variant(Value.strs(["p", "q"])))])
+    assert v.get_i64("n") == 4 && v.get_str("s") == "x" && v.get_bool("b")
+    assert v.get_i64("s") == 0 && v.get_str("n") == "" && !v.get_bool("n")
+    let .Some(deep) = v.get("deep") else { assert false; return }
+    assert deep.to_strs() == ["p", "q"] && deep.str_at(5) == "" && deep.at(2).is_none()
+    assert Value.str("x").get("k").is_none() && Value.str("x").len() == 0 && Value.str("x").as_bytes().is_empty()
+    let big: Value = .U64(std.u64.MAX)
+    assert big.as_i64().is_none()
+}
+
+test "addresses give the sockets to try" {
+    assert socket_paths("unix:path=/run/user/1000/bus") == ["/run/user/1000/bus"]
+    assert socket_paths("unix:abstract=/tmp/x,guid=ab;tcp:host=h,port=1;unix:guid=1,path=/a%20b") == ["@/tmp/x", "/a b"]
+    assert socket_paths("unix:path=/bad%2").is_empty() && socket_paths("unix:path=/a%00").is_empty()
+    assert socket_paths("").is_empty() && socket_paths("unix:path=").is_empty() && socket_paths("unix:tmpdir=/tmp").is_empty()
+}
+
+test "a call the bus would disconnect us for is never sent" {
+    let c = opened()
+    let _ = c.call("org.a", "", "a.b", "C", [])
+    let _ = c.call("org.a", "/a//b", "a.b", "C", [])
+    c.tell("not a name", "/a", "a.b", "C", [])
+    assert c.tx.is_empty()
+    c.tell("org.a", "/a", "a.b", "C", [])
+    assert !c.tx.is_empty()
+}

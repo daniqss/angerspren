@@ -1,0 +1,97 @@
+namespace desk
+
+/// `settings.json`, with a default for every key it leaves out. Any text for a path may start with
+/// `~/` or `file://`; here they're expanded.
+@derive(Eq, Show)
+pub struct Settings {
+    /// should match the compositor so the bar's corners line up with the windows
+    pub window: Window = Window {}
+    pub fonts: Fonts = Fonts {}
+    /// command prefix that programs for a terminal run under
+    pub terminal: Vec<str> = ["ghostty", "-e"]
+    /// unicode's emoji-test.txt, or empty when there's none
+    pub emoji_data: str = ""
+    /// material colors json
+    pub colors_file: str = ""
+    /// image drawn on every screen; empty draws none
+    pub wallpaper: str = ""
+}
+
+/// Pixels.
+@derive(Copy, Eq, Show)
+pub struct Window { pub gaps: u32 = 3, pub border: u32 = 2, pub rounding: u32 = 10 }
+
+@derive(Eq, Show)
+pub struct Fonts {
+    pub mono: str = "CaskaydiaCove Nerd Font"
+    pub cjk: str = "Noto Sans CJK JP"
+    pub icons: str = "Material Symbols Rounded"
+    pub emoji: str = "Noto Color Emoji"
+}
+
+/// No sane window setting is larger, and layout doesn't have to handle what is.
+priv const MAX_PIXELS: f64 = 1000.0
+
+/// Where settings may be, the one that counts first: watch them all.
+pub fn Settings.paths(d: Dirs) -> Vec<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("ANGERSPREN_SETTINGS") is .Some(path) { return [path] }
+    // mandra's own file, so its users keep their configuration
+    ["${d.config}/angerspren/settings.json", "${d.config}/mandra/settings.json"]
+}
+
+/// Reads the settings again. No file means defaults; one that can't be read or isn't JSON (half
+/// written, a typo) leaves everything as it was.
+pub fn Settings.reload(mut s: Settings, d: Dirs) needs { std.sys.Env, std.sys.Fs } {
+    let next = Settings {}
+    for path in Settings.paths(d) {
+        if !exists(path) { continue }
+        let .Some(text) = read(path) else { return }
+        let .Some(parsed) = Settings.parse(text) else { return }
+        next = move parsed
+        break
+    }
+    if next.emoji_data.is_empty() { next.emoji_data = std.sys.Env.var_non_empty("QS_EMOJI_DATA") ?? "" }
+    next.emoji_data = d.expand(next.emoji_data)
+    next.colors_file = if next.colors_file.is_empty() { d.existing_data_file("colors.json") } else { d.expand(next.colors_file) }
+    next.wallpaper = d.expand(next.wallpaper)
+    s = move next
+}
+
+/// What the file says, before paths are expanded. A key with the wrong type counts as left out.
+/// `.None` when the text isn't a JSON object.
+pub fn Settings.parse(text: str) -> Option<Settings> {
+    let json = json_object(text)?
+    let s = Settings {}
+    if json.get_view("window") is .Some(window) {
+        s.window.gaps = pixels(window, "gaps") ?? s.window.gaps
+        s.window.border = pixels(window, "border") ?? s.window.border
+        s.window.rounding = pixels(window, "rounding") ?? s.window.rounding
+    }
+    if json.get_view("fonts") is .Some(fonts) {
+        s.fonts.mono = string(fonts, "mono") ?? s.fonts.mono.clone()
+        s.fonts.cjk = string(fonts, "cjk") ?? s.fonts.cjk.clone()
+        s.fonts.icons = string(fonts, "icons") ?? s.fonts.icons.clone()
+        s.fonts.emoji = string(fonts, "emoji") ?? s.fonts.emoji.clone()
+    }
+    s.terminal = strings(json, "terminal") ?? s.terminal.clone()
+    s.emoji_data = string(json, "emojiData") ?? ""
+    s.colors_file = string(json, "colorsFile") ?? ""
+    s.wallpaper = string(json, "wallpaper") ?? ""
+    .Some(move s)
+}
+
+priv fn string(object: std.json.Value, key: str) -> Option<str> { object.get_view(key)?.as_str() }
+
+/// A list of strings, all of them strings.
+priv fn strings(object: std.json.Value, key: str) -> Option<Vec<str>> {
+    let list = object.get_view(key)?
+    if !list.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push(list.at_view(i)?.as_str()?) }
+    .Some(move out)
+}
+
+priv fn pixels(object: std.json.Value, key: str) -> Option<u32> {
+    let n = object.get_view(key)?.as_f64()?
+    .Some((std.num.clamp(n, 0.0, MAX_PIXELS) + 0.5).to_u32())
+}

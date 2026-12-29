@@ -1,0 +1,165 @@
+/// Drawing on a `Canvas`. Every shape becomes, row by row, a run of whole pixels between two
+/// antialiased ends, and the kernels in blend.blood do the rest.
+namespace paint
+
+/// Bigger surfaces than this don't exist; it keeps a wrong size from exhausting memory.
+priv const MAX_SIDE: u32 = 16384
+
+/// What a covered pixel is painted with.
+@derive(Copy)
+priv enum Ink {
+    /// one premultiplied color
+    Flat { color: u32 }
+    /// `Canvas.row`, times `k`/255
+    Row { k: u32 }
+}
+
+/// Premultiplies a straight color into a pixel.
+pub fn Color.pixel(c: Color) -> u32 {
+    let rgb = (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+    scale(rgb | 0xff00_0000, c.a.to_u32())
+}
+
+/// The color with its alpha multiplied by `k` (0..=1).
+pub fn Color.fade(c: Color, k: f32) -> Color { Color { a: byte(c.a.to_f32() / 255.0 * unit(k)), ..c } }
+
+priv fn lerp(a: u8, b: u8, t: f32) -> u8 { (a.to_f32() + (b.to_f32() - a.to_f32()) * t + 0.5).to_u8() }
+priv fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t), a: lerp(a.a, b.a, t) }
+}
+
+/// A transparent canvas, clipped to nothing but itself.
+pub fn Canvas.new(w: u32, h: u32) -> Canvas {
+    let c = Canvas { w: 0, h: 0, px: [], clip: Rect {} }
+    c.resize(w, h)
+    c
+}
+
+/// Makes the canvas `w` by `h`, transparent and unclipped, reusing its memory.
+pub fn Canvas.resize(mut c: Canvas, w: u32, h: u32) {
+    c.w = std.num.min(w, MAX_SIDE)
+    c.h = std.num.min(h, MAX_SIDE)
+    c.clip = Rect { w: c.w.to_f32(), h: c.h.to_f32() }
+    fit(mut c.px, c.w.to_u64() * c.h.to_u64(), 0)
+    fill_row(mut c.px, 0)
+    fit(mut c.mask, c.w.to_u64(), 0)
+    fit(mut c.row, c.w.to_u64(), 0)
+    fit(mut c.texels, c.w.to_u64(), 0)
+}
+
+/// Sets the length, keeping capacity.
+priv fn fit<T: std.Copy>(mut v: Vec<T>, len: u64, zero: T) {
+    if v.len() >= len { v.truncate(len); return }
+    v.reserve(len - v.len())
+    while v.len() < len { v.push(zero.clone()) }
+}
+
+priv fn at(c: Canvas, x: u64, y: u64) -> u64 { y * c.w.to_u64() + x }
+
+/// Makes `area` transparent, widened to whole pixels.
+pub fn Canvas.clear(mut c: Canvas, area: Rect) {
+    let (x0, y0, x1, y1) = edges(area)
+    let b = bounds(c, x0, y0, x1, y1)
+    for y in b.y0..b.y1 {
+        let line = at(c, 0, y)
+        fill_row(mut c.px.slice_mut(line + b.x0, line + b.x1), 0)
+    }
+}
+
+/// Multiplies what is already in `area` (widened to whole pixels) by `opacity`.
+pub fn Canvas.fade(mut c: Canvas, area: Rect, opacity: f32) {
+    let k = byte(unit(opacity)).to_u32()
+    if k == 255 { return }
+    let (x0, y0, x1, y1) = edges(area)
+    let b = bounds(c, x0, y0, x1, y1)
+    for y in b.y0..b.y1 {
+        let line = at(c, 0, y)
+        scale_row(mut c.px.slice_mut(line + b.x0, line + b.x1), k)
+    }
+}
+
+/// Paints `x0..x1` of row `y`, wholly covered.
+priv fn span(mut c: Canvas, y: u64, x0: u64, x1: u64, ink: Ink) {
+    if x0 >= x1 { return }
+    let line = at(c, 0, y)
+    match ink {
+        .Flat(color) => blend_flat(mut c.px.slice_mut(line + x0, line + x1), color)
+        .Row(k) => blend_row(mut c.px.slice_mut(line + x0, line + x1), c.row.view_of()[x0..x1], k)
+    }
+}
+
+/// Paints `x0..x1` of row `y` through the same columns of `Canvas.mask`.
+priv fn masked_span(mut c: Canvas, y: u64, x0: u64, x1: u64, ink: Ink) {
+    if x0 >= x1 { return }
+    let line = at(c, 0, y)
+    match ink {
+        .Flat(color) => blend_mask(mut c.px.slice_mut(line + x0, line + x1), c.mask.view_of()[x0..x1], color)
+        .Row(k) => {
+            let mask = c.mask.slice_mut(x0, x1)
+            if k < 255 { for i in 0..mask.len() { mask[i] = byte(mask[i].to_f32() * k.to_f32() / 65025.0) } }
+            blend_row_mask(mut c.px.slice_mut(line + x0, line + x1), c.row.view_of()[x0..x1], c.mask.view_of()[x0..x1])
+        }
+    }
+}
+
+/// Fills `Canvas.row` with a paint that varies along x, and says what to draw with.
+priv fn ink_of(mut c: Canvas, p: Paint, x0: u64, x1: u64, opacity: f32) -> Ink {
+    match p {
+        .Solid(color) => .Flat(color.fade(opacity).pixel())
+        .Accent { from, via, to, area } => {
+            for x in x0..x1 {
+                let at = (x.to_f32() + 0.5 - area.x) / area.w
+                let t = if at.is_nan() { 0.0 } else { unit(at) * 2.0 }
+                let color = if t < 1.0 { mix(from, via, t) } else { mix(via, to, t - 1.0) }
+                c.row[x] = color.pixel()
+            }
+            .Row(byte(unit(opacity)).to_u32())
+        }
+    }
+}
+
+/// Paints row `y` of a shape: antialiased ends around a solid middle.
+priv fn round_row(mut c: Canvas, s: Round, y: u64, b: Bounds, ink: Ink) {
+    let (from, to) = solid(s, y, b)
+    for x in b.x0..from { c.mask[x] = byte(cover(s, x, y)) }
+    for x in to..b.x1 { c.mask[x] = byte(cover(s, x, y)) }
+    masked_span(mut c, y, b.x0, from, ink)
+    span(mut c, y, from, to, ink)
+    masked_span(mut c, y, to, b.x1, ink)
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, radii: Radii, p: Paint) {
+    let s = round(r, radii)
+    let b = bounds(c, s.x0, s.y0, s.x1, s.y1)
+    let ink = ink_of(mut c, p, b.x0, b.x1, 1.0)
+    for y in b.y0..b.y1 { round_row(mut c, s, y, b, ink) }
+}
+
+/// Draws a border of `width` just inside `r`, as QML's `Rectangle.border` does.
+pub fn Canvas.stroke_rect(mut c: Canvas, r: Rect, radii: Radii, width: f32, color: Color) {
+    if !(width > 0.0) { return }
+    let outer = round(r, radii)
+    let inner = inset(outer, width.min(FAR))
+    let b = bounds(c, outer.x0, outer.y0, outer.x1, outer.y1)
+    let ink = Ink.Flat(color.pixel())
+    for y in b.y0..b.y1 {
+        let (from, to) = solid(inner, y, b)
+        for x in b.x0..from { c.mask[x] = byte(unit(cover(outer, x, y) - cover(inner, x, y))) }
+        for x in to..b.x1 { c.mask[x] = byte(unit(cover(outer, x, y) - cover(inner, x, y))) }
+        masked_span(mut c, y, b.x0, from, ink)
+        masked_span(mut c, y, to, b.x1, ink)
+    }
+}
+
+/// Draws `src` with its top left at (x, y).
+pub fn Canvas.composite(mut c: Canvas, src: Canvas, x: i32, y: i32, opacity: f32) {
+    let k = byte(unit(opacity)).to_u32()
+    if k == 0 { return }
+    let b = bounds(c, x.to_f32(), y.to_f32(), x.to_f32() + src.w.to_f32(), y.to_f32() + src.h.to_f32())
+    if b.x0 == b.x1 { return }
+    for row in b.y0..b.y1 {
+        let line = at(c, 0, row)
+        let from = at(src, (b.x0.to_i64() - x.to_i64()).to_u64(), (row.to_i64() - y.to_i64()).to_u64())
+        blend_row(mut c.px.slice_mut(line + b.x0, line + b.x1), src.px.view_of()[from..from + (b.x1 - b.x0)], k)
+    }
+}

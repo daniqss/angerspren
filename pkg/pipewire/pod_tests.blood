@@ -1,0 +1,95 @@
+namespace pipewire
+
+priv fn encoded(p: Pod) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    p.encode(mut out)
+    out
+}
+
+priv fn decoded(bytes: [u8]) -> Option<Pod> {
+    let at: u64 = 0
+    Pod.decode(bytes, mut at)
+}
+
+test "a string is padded to eight bytes and its size counts the nul" {
+    let b = encoded(.Struct([.Int(3), .Str("abc")]))
+    assert b.len() == 40
+    assert b.view_range(0, 8) == b"\x20\0\0\0\x0e\0\0\0"
+    assert b.view_range(24, 40) == b"\x04\0\0\0\x08\0\0\0abc\0\0\0\0\0"
+    assert decoded(b) == .Some(.Struct([.Int(3), .Str("abc")]))
+}
+
+priv fn any_scalar(mut t: std.Tape, kind: u64) -> Pod {
+    match kind {
+        0 => .Bool(t.bool())
+        1 => .Id(t.draw<u32>())
+        2 => .Int(t.draw<i32>())
+        3 => .Long(t.draw<i64>())
+        4 => .Float(t.draw<i32>().to_f32())
+        5 => .Double(t.draw<i64>().to_f64())
+        6 => .Rectangle { width: t.draw<u32>(), height: t.draw<u32>() }
+        7 => .Fraction { num: t.draw<u32>(), denom: t.draw<u32>() }
+        8 => .Fd(t.draw<i64>())
+        _ => .Pointer { kind: t.draw<u32>(), v: t.draw<u64>() }
+    }
+}
+
+priv fn any_items(mut t: std.Tape) -> Vec<Pod> {
+    let kind = t.pick(10)
+    t.vec<Pod>(4) { mut t => any_scalar(mut t, kind) }
+}
+
+priv fn any_pod(mut t: std.Tape, depth: u64) -> Pod {
+    match t.pick(if depth == 0 { 8 } else { 10 }) {
+        0 => .None
+        1 => .Str(t.utf8(20).replace("\0", ""))
+        2 => .Bytes(t.bytes(20))
+        3 => .Bitmap(t.bytes(20))
+        4 => .Array(any_items(mut t))
+        5 => .Choice { kind: t.pick(5).to_u32(), flags: 0, items: any_items(mut t) }
+        6 => .Other { kind: 16, body: t.bytes(20) }
+        7 => { let kind = t.pick(10); any_scalar(mut t, kind) }
+        8 => .Struct([any_pod(mut t, depth - 1) for _ in 0..t.pick(5)])
+        _ => .Object {
+            kind: t.draw<u32>()
+            id: t.draw<u32>()
+            props: [Prop { key: t.draw<u32>(), flags: t.draw<u32>(), value: any_pod(mut t, depth - 1) } for _ in 0..t.pick(5)]
+        }
+    }
+}
+
+test "every pod decodes to what was encoded, and ends aligned" {
+    verify.property(seed: 1, trials: 400) { mut t =>
+        let pod = any_pod(mut t, 3)
+        let bytes = encoded(pod)
+        let at: u64 = 0
+        Pod.decode(bytes, mut at) == .Some(pod.clone()) && at == bytes.len() && at % 8 == 0
+    }
+}
+
+test "random bytes never trap" (seed: u64, mut t: std.Tape) {
+    let bytes = t.bytes(200)
+    let at: u64 = 0
+    assert Pod.decode(bytes, mut at).is_none() || at <= bytes.len()
+}
+
+test "a damaged pod never traps" (seed: u64, mut t: std.Tape) {
+    let bytes = encoded(any_pod(mut t, 3))
+    for _ in 0..3 { bytes.set(t.pick(bytes.len()), t.draw<u8>()) }
+    bytes.truncate(t.pick(bytes.len() + 1))
+    let at: u64 = 0
+    assert Pod.decode(bytes, mut at).is_none() || at <= bytes.len()
+}
+
+test "nesting past the limit is refused, not followed" {
+    let nested: Pod = .Int(1)
+    for _ in 0..16 { nested = .Struct([nested]) }
+    assert decoded(encoded(nested)).is_some()
+    for _ in 0..200 { nested = .Struct([nested]) }
+    assert decoded(encoded(nested)).is_none()
+}
+
+test "an array of empty items ends, and items of another type are left out" {
+    assert decoded(b"\x10\0\0\0\x0d\0\0\0\0\0\0\0\x01\0\0\0abcdefgh") == .Some(.Array([]))
+    assert decoded(encoded(.Array([.Float(1.0), .Int(2), .Float(3.0)]))) == .Some(.Array([.Float(1.0), .Float(3.0)]))
+}

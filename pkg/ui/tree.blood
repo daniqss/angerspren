@@ -1,0 +1,560 @@
+/// The nodes of one frame in a flat arena, in declaration order: parents before children, later ones
+/// painted on top. Layout walks it backwards to learn what content wants and forwards to hand out room,
+/// first for widths and then for heights, because wrapped text needs its width first.
+namespace ui
+
+priv const NONE: u32 = 0xffff_ffff
+/// `TextOptions` and layout ask for elision only past this many pixels, so rounding never elides.
+priv const SLOP: f32 = 0.05
+
+/// A piece of `Tree.text`.
+@derive(Copy)
+priv struct Span { from: u64 = 0, to: u64 = 0 }
+
+@derive(Copy)
+enum Group { Row, Col, Stack, Scroll { state: u64 }, Morph { t: f32, moving: bool } }
+
+@derive(Copy)
+priv enum Content {
+    Group { kind: Group }
+    Text { span: Span, style: Text }
+    Image { id: ImageId, look: Picture }
+    Shape { from: u64, to: u64, look: Shape }
+    Field { i: u64 }
+}
+
+@derive(Copy)
+struct Node {
+    id: u64
+    keyed: bool
+    parent: u32
+    first: u32 = NONE
+    last: u32 = NONE
+    next: u32 = NONE
+    /// the index after its last descendant
+    end: u32 = 0
+    content: Content
+    box: Box
+    /// [across, down], logical: what the content wants, what it got, and where in the parent
+    want: [f32; 2] = [0.0, 0.0]
+    size: [f32; 2] = [0.0, 0.0]
+    rel: [f32; 2] = [0.0, 0.0]
+    /// text at its natural width, then as laid out, in physical pixels
+    natural: paint.TextSize = paint.TextSize {}
+    /// physical, not rounded
+    r: paint.Rect = paint.Rect {}
+    /// where it can be seen and touched
+    clip: Px = Px {}
+}
+
+@derive(Copy)
+priv struct Scope { id: u64, count: u64 }
+
+/// Where a keyed node ended up, kept until the next layout.
+@derive(Copy)
+priv struct Place { id: u64, r: paint.Rect }
+
+/// A scroll container's memory.
+@derive(Copy)
+struct Scrolled {
+    id: u64
+    /// moving from `from` to `to`
+    from: f32 = 0.0
+    to: f32 = 0.0
+    start: u64 = 0
+    /// heights of the viewport and of the content when last laid out
+    view: f32 = 0.0
+    content: f32 = 0.0
+    /// the last pass it was in, 0 when it's new
+    seen: u64 = 0
+    /// has virtual rows, chosen for a viewport this high
+    listed: bool = false
+    assumed: f32 = 0.0
+    focus: Option<u64> = .None
+    rewind: u64 = 0
+    /// asked for by the app: a row to show, or to bring to the top
+    goal: Option<RowGoal> = .None
+    top_row: u64 = 0
+    /// the `top_row` this frame's view was told, when it asked
+    told: Option<u64> = .None
+    jump: Option<Jump> = .None
+    smooth: bool = false
+    bar: Option<ScrollBar> = .None
+}
+
+@derive(Copy)
+priv struct RowGoal { row: u64, top: bool }
+
+/// Reaching a scroll goal takes as long as every other small movement of mandra.
+priv const SCROLL_MS: u64 = 150
+/// No screen is higher, so a list never builds rows for more than this.
+priv const MOST_VIEW: f32 = 16384.0
+/// More scroll containers than any app has; the oldest is forgotten first.
+priv const MOST_SCROLLS: u64 = 64
+
+struct Tree {
+    nodes: Vec<Node> = []
+    text: str = ""
+    segs: Vec<Seg> = []
+    fields: Vec<FieldNode> = []
+    handlers: Vec<Handler> = []
+    open: Vec<u32> = []
+    scopes: Vec<Scope> = []
+    /// the node declared last, which handlers attach to
+    last: u32 = 0
+    tracks: Tracks = Tracks {}
+    scrolls: Vec<Scrolled> = []
+    /// nodes to scroll into view once it's known where they are
+    shows: Vec<u32> = []
+    /// the same, asked for by path
+    show_ids: Vec<u64> = []
+    places: Vec<Place> = []
+    /// scratch of `View.list_by`
+    tops: Vec<f32> = []
+    /// top and height of the rows it shows
+    spots: Vec<(f32, f32)> = []
+    /// what the pointer is over, and what is held down
+    hovered: Vec<u64> = []
+    pressed: u64 = 0
+    /// whether this frame's look may depend on `hovered`
+    asked: bool = false
+    now: u64 = 0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    scale: f32 = 1.0
+    boxes: bool = false
+}
+
+priv const ROOT: u64 = 0x9e37_79b9_7f4a_7c15
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 {
+    let z = (h ^ x) * 0xff51_afd7_ed55_8ccd
+    (z ^ (z >> 32)) * 0xc4ce_b9fe_1a85_ec53 + 1
+}
+
+priv fn mix_str(h: u64, s: str) -> u64 {
+    let out = mix(h, s.len())
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i + 8 <= bytes.len() {
+        out = mix(out, std.bytes.load_u64_le(bytes, i))
+        i += 8
+    }
+    let rest: u64 = 0
+    while i < bytes.len() { rest = (rest << 8) | bytes[i].to_u64(); i += 1 }
+    mix(out, rest)
+}
+
+/// The id of a node from the keys leading to it, `"menu/list"`.
+priv fn path_id(path: str) -> u64 { path_from(ROOT, path) }
+
+priv fn path_from(scope: u64, path: str) -> u64 {
+    let id = scope
+    for key in std.text.split_views(path, "/") { id = mix_str(id, key) }
+    id
+}
+
+fn Tree.begin(mut t: Tree, w: f32, h: f32, scale: f32, now: u64) {
+    t.nodes.clear()
+    t.text.clear()
+    t.segs.clear()
+    t.fields.clear()
+    t.handlers.clear()
+    t.open.clear()
+    t.scopes.clear()
+    t.shows.clear()
+    for s in mut t.scrolls { s.told = .None }
+    t.spots.clear()
+    t.tracks.begin()
+    t.asked = false
+    t.now = now
+    t.w = tame(w).max(0.0)
+    t.h = tame(h).max(0.0)
+    t.scale = if scale > 0.0 { scale.clamp(0.1, 16.0) } else { 1.0 }
+    t.scopes.push(Scope { id: ROOT, count: 0 })
+    let root = Box { w: .Px(t.w), h: .Px(t.h) }
+    t.nodes.push(Node { id: ROOT, keyed: false, parent: NONE, end: 1, content: .Group(.Stack), box: root })
+    t.open.push(0)
+    t.last = 0
+}
+
+fn Tree.scope(t: Tree) -> u64 { t.scopes[t.scopes.len() - 1].id }
+fn Tree.child(t: Tree, key: str) -> u64 { mix_str(t.scope(), key) }
+
+/// Adds a node under the innermost open one.
+fn Tree.add(mut t: Tree, key: str, box: Box, content: Content) -> u32 {
+    let top = t.scopes.len() - 1
+    t.scopes[top].count += 1
+    // a key hashes its length first, so numbered ids don't meet keyed ones
+    let id = if key.is_empty() { mix(t.scopes[top].id, t.scopes[top].count + 0xffff_ffff) } else { t.child(key) }
+    let i = t.nodes.len().to_u32()
+    let parent = t.open[t.open.len() - 1]
+    let p = parent.to_u64()
+    t.nodes.push(Node { id, keyed: !key.is_empty(), parent, end: i + 1, content, box: tamed(box) })
+    if t.nodes[p].last == NONE { t.nodes[p].first = i } else {
+        let before = t.nodes[p].last.to_u64()
+        t.nodes[before].next = i
+    }
+    t.nodes[p].last = i
+    t.last = i
+    i
+}
+
+/// Opens a container; what's added until `close` goes inside. Without a key it's invisible to paths.
+fn Tree.enter(mut t: Tree, key: str, box: Box, kind: Group) -> u32 {
+    let i = t.add(key, box, .Group(kind))
+    t.open.push(i)
+    let id = if key.is_empty() { t.scope() } else { t.nodes[i.to_u64()].id }
+    let count = if key.is_empty() { t.scopes[t.scopes.len() - 1].count } else { 0 }
+    t.scopes.push(Scope { id, count })
+    i
+}
+
+fn Tree.close(mut t: Tree, i: u32) {
+    let at = i.to_u64()
+    // also closes what a body left open by returning early
+    while t.open.len() > 1 {
+        let top = t.open[t.open.len() - 1]
+        t.open.truncate(t.open.len() - 1)
+        if t.scopes.len() > 1 {
+            let inner = t.scopes[t.scopes.len() - 1]
+            t.scopes.truncate(t.scopes.len() - 1)
+            // anonymous containers share their parent's numbering, so ids stay unique
+            let up = t.scopes.len() - 1
+            if t.scopes[up].id == inner.id { t.scopes[up].count = inner.count }
+        }
+        if top == i { break }
+    }
+    t.nodes[at].end = t.nodes.len().to_u32()
+    t.last = i
+}
+
+fn Tree.span(mut t: Tree, s: str) -> Span {
+    let from = t.text.len()
+    t.text.push(s)
+    Span { from, to: t.text.len() }
+}
+
+// ---- scrolling
+
+fn Scrolled.offset(s: Scrolled, now: u64) -> f32 { lerp(s.from, s.to, progress(s.start, SCROLL_MS, now, .OutCubic)) }
+fn Scrolled.most(s: Scrolled) -> f32 { (s.content - s.view).max(0.0) }
+
+fn Scrolled.go(mut s: Scrolled, to: f32, now: u64, smooth: bool) {
+    let goal = tame(to).max(0.0)
+    s.from = if smooth { s.offset(now) } else { goal }
+    s.to = goal
+    s.start = now
+}
+
+/// Scrolls just enough to show `h` pixels of content at `y`.
+fn Scrolled.contain(mut s: Scrolled, y: f32, h: f32, now: u64, smooth: bool) {
+    if y < s.to { s.go(y, now, smooth) }
+    else if y + h > s.to + s.view { s.go(y + h - s.view, now, smooth) }
+}
+
+fn Scrolled.limit(mut s: Scrolled) {
+    let most = s.most()
+    s.from = s.from.min(most)
+    s.to = s.to.min(most)
+}
+
+fn Tree.scrolled(mut t: Tree, id: u64) -> u64 {
+    if t.scrolls.find_index({ s => s.id == id }) is .Some(i) { return i }
+    if t.scrolls.len() >= MOST_SCROLLS { t.scrolls.drop_front(1) }
+    t.scrolls.push(Scrolled { id })
+    t.scrolls.len() - 1
+}
+
+// ---- layout
+
+/// One axis of a `Box`.
+@derive(Copy)
+struct Axis { size: Size, min: f32, max: f32, before: f32, after: f32 }
+
+priv fn Box.axis(b: Box, axis: u64) -> Axis {
+    if axis == 0 { Axis { size: b.w, min: b.min_w, max: b.max_w, before: b.pad.l, after: b.pad.r } }
+    else { Axis { size: b.h, min: b.min_h, max: b.max_h, before: b.pad.t, after: b.pad.b } }
+}
+
+/// `min` wins over `max`, and nothing is smaller than nothing.
+fn Axis.limit(a: Axis, v: f32) -> f32 { tame(v).min(a.max).max(a.min).max(0.0) }
+
+fn Axis.weight(a: Axis) -> f32 {
+    match a.size {
+        .Fill => 1.0
+        .Grow(weight) => if weight > 0.0 { weight.min(HUGE) } else { 0.0 }
+        .Hug | .Px(_) | .Part(_) => 0.0
+    }
+}
+
+fn Size.grows(s: Size) -> bool { s is .Fill | .Grow(_) }
+
+/// The size of something with `inner` room all to itself.
+fn Axis.alone(a: Axis, want: f32, inner: f32) -> f32 {
+    match a.size {
+        .Fill | .Grow(_) => a.limit(inner)
+        .Part(f) => a.limit(inner * tame(f))
+        .Hug | .Px(_) => want
+    }
+}
+
+fn Tree.layout(mut t: Tree, mut engine: paint.TextEngine) needs { paint.Fonts } {
+    for axis in 0..2u64 {
+        let i = t.nodes.len()
+        while i > 0 {
+            i -= 1
+            t.want(i, axis, mut engine)
+        }
+        t.nodes[0].size[axis] = t.nodes[0].want[axis]
+        for n in 0..t.nodes.len() { if t.nodes[n].content is .Group(_) { t.share(n, axis) } }
+    }
+    t.scroll_to_shown()
+    t.settle()
+}
+
+/// How big node `i` would like to be; its children already know.
+fn Tree.want(mut t: Tree, i: u64, axis: u64, mut engine: paint.TextEngine) needs { paint.Fonts } {
+    let a = t.nodes[i].box.axis(axis)
+    let content = match t.nodes[i].content {
+        .Group(kind) => t.want_group(i, axis, kind)
+        .Text { span, style } => t.want_text(i, axis, span, style, mut engine)
+        .Field(f) => if axis == 0 { 0.0 } else { t.field_height(f, mut engine) }
+        .Image { .. } | .Shape { .. } => 0.0
+    }
+    let v = if a.size is .Px(px) { px } else { content + a.before + a.after }
+    t.nodes[i].want[axis] = a.limit(if axis == 1 { v * t.nodes[i].box.unfold } else { v })
+}
+
+fn Tree.want_group(t: Tree, i: u64, axis: u64, kind: Group) -> f32 {
+    let first = t.nodes[i].first
+    if kind is .Morph { t: at, .. } {
+        if first == NONE { return 0.0 }
+        let from = t.nodes[first.to_u64()].want[axis]
+        let next = t.nodes[first.to_u64()].next
+        return if next == NONE { from } else { lerp(from, t.nodes[next.to_u64()].want[axis], at) }
+    }
+    let along = kind.main() == axis
+    let sum: f32 = 0.0
+    let most: f32 = 0.0
+    let n: u64 = 0
+    let c = first
+    while c != NONE {
+        let at = c.to_u64()
+        if t.nodes[at].box.float is .None {
+            sum += t.nodes[at].want[axis]
+            most = most.max(t.nodes[at].want[axis])
+            n += 1
+        }
+        c = t.nodes[at].next
+    }
+    if !along { return most }
+    if n > 1 { sum + t.nodes[i].box.gap * (n - 1).to_f32() } else { sum }
+}
+
+/// The axis children follow each other along; 2 when they lie on top of each other.
+fn Group.main(g: Group) -> u64 {
+    match g {
+        .Row => 0
+        .Col | .Scroll(_) => 1
+        .Stack | .Morph { .. } => 2
+    }
+}
+
+/// Hands node `i`'s room to its children.
+fn Tree.share(mut t: Tree, i: u64, axis: u64) {
+    let .Group(kind) = t.nodes[i].content else { return }
+    let box = t.nodes[i].box
+    let a = box.axis(axis)
+    let whole = t.nodes[i].size[axis]
+    let inner = (whole - a.before - a.after).max(0.0)
+    let endless = kind is .Scroll(_) && axis == 1
+    if kind.main() == axis { t.flow(i, axis, a.before, inner, endless) }
+    let c = t.nodes[i].first
+    while c != NONE {
+        let at = c.to_u64()
+        c = t.nodes[at].next
+        let b = t.nodes[at].box.axis(axis)
+        if t.nodes[at].box.float is .Some(f) {
+            let size = b.alone(t.nodes[at].want[axis], whole)
+            let (align, off) = if axis == 0 { (f.ax, f.x) } else { (f.ay, f.y) }
+            t.nodes[at].size[axis] = size
+            t.nodes[at].rel[axis] = aligned(align, whole - size) + off
+        } else if kind is .Morph { .. } {
+            let size = b.alone(t.nodes[at].want[axis], inner)
+            t.nodes[at].size[axis] = size
+            t.nodes[at].rel[axis] = a.before + ((inner - size) / 2.0).round()
+        } else if kind.main() != axis {
+            let size = b.alone(t.nodes[at].want[axis], inner)
+            let own = t.nodes[at].box.own
+            let align = if kind is .Stack && axis == 1 {
+                match box.justify { .Start | .Between => Align.Start, .Center => Align.Center, .End => Align.End }
+            } else if own != .Auto { own }
+            else if box.align == .Auto && kind is .Row { Align.Center }
+            else { box.align }
+            t.nodes[at].size[axis] = size
+            t.nodes[at].rel[axis] = a.before + aligned(align, inner - size)
+        }
+    }
+}
+
+priv fn aligned(a: Align, free: f32) -> f32 {
+    match a {
+        .Auto | .Start => 0.0
+        .Center => free / 2.0
+        .End => free
+    }
+}
+
+/// Lays the children of a row or column one after the other. Fixed and hugging ones get what they want,
+/// the rest is shared by weight between those that grow, within their limits.
+fn Tree.flow(mut t: Tree, i: u64, axis: u64, start: f32, inner: f32, endless: bool) {
+    let gap = t.nodes[i].box.gap
+    let used: f32 = 0.0
+    let weights: f32 = 0.0
+    let n: u64 = 0
+    let c = t.nodes[i].first
+    while c != NONE {
+        let at = c.to_u64()
+        c = t.nodes[at].next
+        if t.nodes[at].box.float is .Some(_) { continue }
+        n += 1
+        let a = t.nodes[at].box.axis(axis)
+        if a.size.grows() && !endless {
+            weights += a.weight()
+            // not decided yet
+            t.nodes[at].size[axis] = -1.0
+        } else {
+            t.nodes[at].size[axis] = if endless { t.nodes[at].want[axis] } else { a.alone(t.nodes[at].want[axis], inner) }
+            used += t.nodes[at].size[axis]
+        }
+    }
+    if n == 0 { return }
+    used += gap * (n - 1).to_f32()
+    // whoever hits a limit takes it and the others share again, so this ends after at most n rounds
+    while weights >= 0.0 {
+        let free = (inner - used).max(0.0)
+        let (round_free, round_weights) = (free, weights)
+        let stuck = false
+        c = t.nodes[i].first
+        while c != NONE {
+            let at = c.to_u64()
+            c = t.nodes[at].next
+            if t.nodes[at].size[axis] >= 0.0 || t.nodes[at].box.float is .Some(_) { continue }
+            let a = t.nodes[at].box.axis(axis)
+            let fair = if round_weights > 0.0 { round_free * a.weight() / round_weights } else { 0.0 }
+            let limited = a.limit(fair)
+            if limited != fair {
+                t.nodes[at].size[axis] = limited
+                used += limited
+                weights -= a.weight()
+                stuck = true
+            }
+        }
+        if stuck { continue }
+        c = t.nodes[i].first
+        while c != NONE {
+            let at = c.to_u64()
+            c = t.nodes[at].next
+            if t.nodes[at].size[axis] >= 0.0 || t.nodes[at].box.float is .Some(_) { continue }
+            let a = t.nodes[at].box.axis(axis)
+            let fair = if round_weights > 0.0 { round_free * a.weight() / round_weights } else { 0.0 }
+            t.nodes[at].size[axis] = fair
+            used += fair
+        }
+        break
+    }
+    let left = if endless { 0.0 } else { inner - used }
+    let (from, between) = match t.nodes[i].box.justify {
+        .Start => (0.0f32, 0.0f32)
+        .Center => (left / 2.0, 0.0f32)
+        .End => (left, 0.0f32)
+        .Between => if n > 1 { (0.0f32, (left / (n - 1).to_f32()).max(0.0)) } else { (0.0f32, 0.0f32) }
+    }
+    let y = start + from
+    c = t.nodes[i].first
+    while c != NONE {
+        let at = c.to_u64()
+        c = t.nodes[at].next
+        if t.nodes[at].box.float is .Some(_) { continue }
+        t.nodes[at].rel[axis] = y
+        y += t.nodes[at].size[axis] + gap + between
+    }
+    if t.nodes[i].content is .Group(kind) && kind is .Scroll(state) {
+        t.scrolls[state].view = inner
+        t.scrolls[state].content = used
+        t.scrolls[state].limit()
+    }
+}
+
+/// Moves scroll containers so that the nodes asked for can be seen.
+fn Tree.scroll_to_shown(mut t: Tree) {
+    if !t.show_ids.is_empty() {
+        for i in 0..t.nodes.len() { if t.show_ids.contains(t.nodes[i].id) { t.shows.push(i.to_u32()) } }
+        t.show_ids.clear()
+    }
+    for k in 0..t.shows.len() {
+        let i = t.shows[k].to_u64()
+        let h = t.nodes[i].size[1]
+        let y: f32 = 0.0
+        while t.nodes[i].parent != NONE {
+            y += t.nodes[i].rel[1]
+            i = t.nodes[i].parent.to_u64()
+            if t.nodes[i].content is .Group(kind) && kind is .Scroll(state) {
+                let pad = t.nodes[i].box.pad.t
+                let smooth = t.scrolls[state].smooth
+                t.scrolls[state].contain(y - pad, h, t.now, smooth)
+                break
+            }
+        }
+    }
+}
+
+/// Turns relative positions into physical ones, with what clips each node.
+fn Tree.settle(mut t: Tree) {
+    t.places.clear()
+    let s = t.scale
+    let surface = Px { x1: (t.w * s).round().to_i32(), y1: (t.h * s).round().to_i32() }
+    // x, y and clip that a node gives its children, in the root's place for the root itself
+    for i in 0..t.nodes.len() {
+        let box = t.nodes[i].box
+        let (x, y, clip) = if t.nodes[i].parent == NONE { (0.0f32, 0.0f32, surface) } else {
+            let p = t.nodes[i].parent.to_u64()
+            let r = t.nodes[p].r
+            let (scroll, clips) = match t.nodes[p].content {
+                .Group(kind) => match kind {
+                    .Scroll(state) => (if box.float is .None { t.scrolls[state].offset(t.now) } else { 0.0 }, true)
+                    .Morph { moving, .. } => (0.0f32, moving)
+                    _ => (0.0f32, false)
+                }
+                _ => (0.0f32, false)
+            }
+            let clip = if clips || t.nodes[p].box.clip { t.nodes[p].clip.meet(t.nodes[p].px()) } else { t.nodes[p].clip }
+            // whole pixels, or the content would shimmer while it scrolls
+            (r.x + t.nodes[i].rel[0] * s, r.y + t.nodes[i].rel[1] * s - (scroll * s).round(), clip)
+        }
+        let r = paint.Rect { x: tame(x + box.dx * s), y: tame(y + box.dy * s), w: t.nodes[i].size[0] * s, h: t.nodes[i].size[1] * s }
+        t.nodes[i].r = r
+        t.nodes[i].clip = clip
+        if t.nodes[i].keyed {
+            t.places.push(Place { id: t.nodes[i].id, r: paint.Rect { x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s } })
+        }
+    }
+    for i in 0..t.scrolls.len() {
+        if t.scrolls[i].start.saturating_add(SCROLL_MS) > t.now && t.scrolls[i].from != t.scrolls[i].to { t.tracks.moving = true }
+    }
+}
+
+fn Node.is_leaf(n: Node) -> bool { n.first == NONE }
+
+/// The node's own pixels.
+fn Node.px(n: Node) -> Px { Px.around(snapped(n.r)) }
+
+fn Node.touches(n: Node, x: f32, y: f32) -> bool { n.clip.holds(x, y) && n.px().holds(x, y) }
+
+fn Tree.find(t: Tree, id: u64) -> Option<u64> { t.nodes.find_index { n => n.id == id } }
+fn Tree.place(t: Tree, id: u64) -> Option<paint.Rect> {
+    for p in t.places { if p.id == id { return .Some(p.r) } }
+    .None
+}

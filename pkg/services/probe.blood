@@ -1,0 +1,146 @@
+/// Runs both hubs on real buses: prints events and state, and obeys commands on stdin.
+/// `testdata/live.sh` drives it inside the test VM.
+namespace services.probe
+
+/// One hub's socket; -1 while its bus is away.
+@derive(Copy)
+priv struct Link { fd: i32 = -1 }
+
+priv fn dial(address: str) -> Link needs { sys.Host } {
+    for path in dbus.socket_paths(address) {
+        let fd: i32 = try { sys.connect(path)? } catch { std.os.Errno { .. } => -1 }
+        if fd >= 0 { return Link { fd } }
+    }
+    Link {}
+}
+
+/// Sends what is queued and passes on what arrived; answers whether the bus is still there.
+priv fn pump(l: Link, mut conn: dbus.Conn, mut into: std.bytes.Bytes) -> bool needs { sys.Host } {
+    into.clear()
+    if sys.read(l.fd, mut into) is .Closed { return false }
+    flush(l, mut conn)
+}
+
+priv fn flush(l: Link, mut conn: dbus.Conn) -> bool needs { sys.Host } {
+    while !conn.tx.is_empty() {
+        match sys.send(l.fd, conn.tx, []) {
+            .Moved(n) => conn.tx.consume(n)
+            .Blocked => return true
+            .Closed => return false
+        }
+    }
+    conn.failed.is_none()
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn show_session(s: services.Session) needs { std.sys.Stdio } {
+    for n in s.notifications.list {
+        let image = if n.image is .Some(p) { "${p.w}x${p.h}" } else { "none" }
+        say("note ${n.id} app=${n.app_name} summary=${n.summary} body=${n.body} urgency=${n.urgency} ms=${n.duration()} actions=${n.actions.len()} image=$image")
+    }
+    for i in s.tray.items {
+        say("item ${i.address} id=${i.id} title=${i.title} status=${i.status} icon=${i.shown().name} sizes=${i.shown().sizes.len()} menu=${i.has_menu()} only_menu=${i.only_menu}")
+    }
+    if s.tray.menu is .Some(m) { for e in m.root.children { show_entry(e, "") } }
+    if s.players.current() is .Some(p) {
+        say("player ${p.name} title=${p.title} artist=${p.artist} album=${p.album} art=${p.art_url} ${p.playback} next=${p.can_go_next()} previous=${p.can_go_previous()}")
+    }
+}
+
+priv fn show_entry(e: services.MenuItem, indent: str) needs { std.sys.Stdio } {
+    say("${indent}entry ${e.id} label=${e.label} enabled=${e.enabled} visible=${e.visible} separator=${e.separator} ${e.toggle} checked=${e.checked} submenu=${e.submenu}")
+    for c in e.children { show_entry(c, "$indent  ") }
+}
+
+priv fn show_system(s: services.System) needs { std.sys.Stdio } {
+    if s.power.display is .Some(d) { say("display laptop=${d.is_laptop()} level=${d.level()} ${d.bar_icon()} ${d.state_text()}") }
+    for b in s.power.batteries() { say("battery ${b.name()} ${b.symbol()} level=${b.level()} ${b.state_text()}") }
+    say("network wifi=${s.network.wifi_enabled} ${s.network.icon()} label=${s.network.label()} ethernet=${s.network.ethernet}")
+    say("bluetooth ${s.bluetooth.bar_icon()} ${s.bluetooth.summary()}")
+    for d in s.bluetooth.rows() { say("device ${d.title()} ${d.state_text()} ${d.symbol()} battery=${d.battery} path=${d.path}") }
+}
+
+/// One line of stdin: a verb and its arguments.
+priv fn obey(line: str, mut s: services.Session, mut y: services.System) needs { std.sys.Stdio } {
+    let words = line.split(" ")
+    let arg = if words.len() > 1 { words[1].clone() } else { "" }
+    let number = std.num.parse_u64(arg) ?? 0
+    match words[0] {
+        "show" => { show_session(s); show_system(y); say("shown") }
+        "dismiss" => s.notifications.dismiss(mut s.bus, number.to_u32())
+        "expire" => s.notifications.expire(mut s.bus, number.to_u32())
+        "invoke" => s.notifications.invoke(mut s.bus, number.to_u32(), if words.len() > 2 { words[2].clone() } else { "default" })
+        "activate" => s.tray.activate(mut s.bus, arg, 1, 2)
+        "scroll" => s.tray.scroll(mut s.bus, arg, 120, false)
+        "menu" => s.tray.open_menu(mut s.bus, arg)
+        "submenu" => s.tray.open_submenu(mut s.bus, number.to_i64())
+        "click" => s.tray.click(mut s.bus, number.to_i64())
+        "close" => s.tray.close_menu(mut s.bus)
+        "next" => s.players.next(mut s.bus)
+        "previous" => s.players.previous(mut s.bus)
+        "toggle" => s.players.toggle(mut s.bus)
+        "wifi" => y.network.toggle_wifi(mut y.bus)
+        "power" => y.bluetooth.toggle_power(mut y.bus)
+        "scan" => y.bluetooth.toggle_scan(mut y.bus)
+        "device" => y.bluetooth.activate(mut y.bus, arg)
+        "forget" => y.bluetooth.forget(mut y.bus, arg)
+        _ => say("unknown command $line")
+    }
+}
+
+/// Usage: `probe UID [SESSION_ADDRESS [SYSTEM_ADDRESS]]`. Ends with its stdin.
+pub fn main() -> u8 {
+    provide { std.sys.Host, sys.Host } {
+        let args = std.os.args()
+        let uid = (std.num.parse_u64(if args.len() > 0 { args[0].clone() } else { "" }) ?? 0).to_u32()
+        let session_at = if args.len() > 1 { args[1].clone() } else { std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "" }
+        let system_at = if args.len() > 2 { args[2].clone() } else { dbus.SYSTEM_ADDRESS.clone() }
+        let s = services.Session.new(uid, "spotify")
+        let y = services.System.new(uid)
+        let (a, b) = (dial(session_at), dial(system_at))
+        if a.fd < 0 { say("no session bus"); s.bus.conn.tx.clear() }
+        if b.fd < 0 { say("no system bus"); y.bus.conn.tx.clear() }
+        let bytes = std.bytes.Bytes.new()
+        let typed = std.bytes.Bytes.new()
+        loop {
+            if a.fd >= 0 && !flush(a, mut s.bus.conn) { say("session bus lost"); sys.close(a.fd); a.fd = -1 }
+            if b.fd >= 0 && !flush(b, mut y.bus.conn) { say("system bus lost"); sys.close(b.fd); b.fd = -1 }
+            // a lost bus is tried again every second, as the shell will
+            let away = a.fd < 0 || b.fd < 0
+            let fds: Vec<sys.Poll> = [sys.Poll { fd, events: sys.POLLIN, revents: 0 } for fd in [0i32, a.fd, b.fd]]
+            sys.poll(mut fds, if away { 1000 } else { -1 })
+            if fds[0].revents != 0 {
+                if sys.read(0, mut typed) is .Closed { return 0 }
+                let at: u64 = 0
+                while at < typed.len() {
+                    let end = std.bytes.find_byte(typed, at, typed.len(), '\n')
+                    if end == typed.len() { break }
+                    obey(typed.to_str_range(at, end) ?? "", mut s, mut y)
+                    at = end + 1
+                }
+                typed.consume(at)
+            }
+            if a.fd >= 0 && fds[1].revents != 0 {
+                if pump(a, mut s.bus.conn, mut bytes) { s.receive(bytes) } else { say("session bus lost"); sys.close(a.fd); a.fd = -1 }
+            } else if a.fd < 0 {
+                a = dial(session_at)
+                if a.fd >= 0 { s.restart(uid); say("session bus back") }
+            }
+            if b.fd >= 0 && fds[2].revents != 0 {
+                if pump(b, mut y.bus.conn, mut bytes) { y.receive(bytes) } else { say("system bus lost"); sys.close(b.fd); b.fd = -1 }
+            } else if b.fd < 0 {
+                b = dial(system_at)
+                if b.fd >= 0 { y.restart(uid); say("system bus back") }
+            }
+            while s.next_event() is .Some(e) { say("event $e") }
+            while y.next_event() is .Some(e) {
+                say("event $e")
+                // the shell shows its own warnings through its own server
+                if e is .BatteryLow { title, body } {
+                    let _ = s.notifications.post(mut s.bus, .{ summary: title.clone(), body: body.clone(), app_icon: "battery-alert", urgency: .Critical })
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,76 @@
+/// Tries the client on a real daemon: prints the mixer, does what the arguments say, and reports the
+/// events of the next second.
+///
+///     probe [volume ID 0..1 | nudge ID STEP | mute ID | sink ID | source ID | route STREAM SINK | drag ID | watch SECONDS]
+namespace pipewire.probe
+
+pub fn main() -> u8 fails { std.os.Errno, std.sys.IoError } {
+    provide { std.sys.Host, sys.Host } {
+        let args = std.os.args()
+        let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+        let fd = sys.connect("$dir/${std.sys.Env.var("PIPEWIRE_REMOTE") ?? "pipewire-0"}")?
+        let c = pipewire.Client.new("angerspren-probe")
+        let ready = pump(mut c, fd, 2000)?
+        if !ready { std.sys.Stdio.eprintln(c.failed ?? "no answer"); return 1 }
+        show(c)?
+        if args.len() >= 2 { act(mut c, args) }
+        let seconds = if args.len() == 2 && args[0] == "watch" { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
+        let _ = pump(mut c, fd, std.num.min(seconds, 3600) * 1000)?
+        show(c)?
+        sys.close(fd)
+        if c.failed is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
+    }
+    0
+}
+
+/// Runs the connection for `ms`, or until it is ready the first time. True if `Ready` was seen.
+priv fn pump(mut c: pipewire.Client, fd: i32, ms: u64) -> bool needs { sys.Host, std.sys.Stdio } fails { std.sys.IoError } {
+    let end = std.perf.now_ns() + ms * 1000000
+    let chunk = std.bytes.Bytes.new()
+    let fds: Vec<i32> = []
+    while c.failed.is_none() {
+        while c.next_event() is .Some(e) {
+            std.sys.Stdio.write_out("$e\n")?
+            if e == .Ready { return true }
+        }
+        let now = std.perf.now_ns()
+        if now >= end { break }
+        if !c.tx.is_empty() {
+            match sys.send(fd, c.tx, []) { .Moved(n) => c.tx.consume(n), .Blocked => {}, .Closed => { c.failed = .Some("closed") } }
+        }
+        let waits: Vec<sys.Poll> = [sys.Poll { fd, events: if c.tx.is_empty() { sys.POLLIN } else { sys.POLLIN | sys.POLLOUT }, revents: 0 }]
+        sys.poll(mut waits, ((end - now) / 1000000 + 1).to_i32())
+        chunk.clear()
+        if sys.recv(fd, mut chunk, mut fds) == .Closed { c.failed = .Some("closed") }
+        for f in fds { sys.close(f) }
+        fds.clear()
+        c.receive(chunk)
+    }
+    false
+}
+
+priv fn act(mut c: pipewire.Client, args: [str]) {
+    let id = (std.num.parse_u64(args[1]) ?? 0).to_u32()
+    let value = if args.len() > 2 { std.num.parse_f64(args[2]) ?? 0.0 } else { 0.0 }
+    match args[0] {
+        "volume" => c.set_volume(id, value.to_f32())
+        "nudge" => c.nudge_volume(id, value.to_f32())
+        "mute" => c.set_muted(id, !c.muted(id))
+        "sink" => c.set_default_sink(id)
+        "source" => c.set_default_source(id)
+        "route" => c.route(id, value.to_u32())
+        // what a slider does, faster than the daemon answers
+        "drag" => for i in 0..101 { c.set_volume(id, i.to_f32() / 100.0) }
+        _ => {}
+    }
+}
+
+priv fn show(c: pipewire.Client) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for n in c.nodes {
+        let mark = if c.sink() == .Some(n.id) || c.source() == .Some(n.id) { "*" } else { " " }
+        let percent = (c.volume(n.id) * 100.0).round()
+        let muted = if c.muted(n.id) { " muted" } else { "" }
+        let target = if c.target(n.id) is .Some(id) { " -> $id" } else { "" }
+        std.sys.Stdio.write_out("$mark ${n.id} ${n.kind} ${n.title()} [${n.app_name}|${n.media_name}|${n.serial}] $percent%$muted$target\n")?
+    }
+}

@@ -1,0 +1,645 @@
+/// A client of the PipeWire daemon that keeps the audio mixer: sinks, sources and streams with their
+/// volumes, which sink each stream feeds, and the default devices.
+///
+/// **Whose volume wins.** A set goes out with a request to read the value back and a `sync`. The
+/// daemon takes them in order and waits for the owner of the node, so by the time `done` comes we have
+/// what the set led to. Until then the node shows what was asked for (`held`) and whatever arrives is
+/// only stored. Further sets meanwhile just replace the wish: a dragged slider has one set in flight,
+/// and its last value always goes out. When nothing is left to send the daemon's word shows again, be
+/// it a change made elsewhere during the drag, a refused set or a volume the hardware rounded.
+///
+/// **Reading.** `subscribe_params` would be less traffic, but the daemon loses the updates of objects
+/// that live in other processes, and the session manager's sound cards do. So every `info` that
+/// says the params changed is answered with `enum_params`.
+namespace pipewire
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Sink, Source, Duplex, OutputStream, InputStream }
+
+/// An audio device or stream. `id` is the daemon's, and may be reused once the node is gone.
+pub struct Node {
+    pub id: u32
+    pub kind: Kind
+    pub name: str = ""
+    pub description: str = ""
+    pub nick: str = ""
+    /// Never reused, unlike `id`. This is what `target.object` takes.
+    pub serial: str = ""
+    pub app_name: str = ""
+    pub media_name: str = ""
+    pub icon_name: str = ""
+    pub binary: str = ""
+    priv proxy: u32
+    /// The card this node belongs to and its place there. The volume of such a node is that of the
+    /// card's `Route`, where the hardware mixer is, and not that of its own `Props`.
+    priv device: Option<u32> = .None
+    priv port: Option<i32> = .None
+    priv level: Option<Level> = .None
+    priv held: Option<Level> = .None
+    /// The sync that will confirm the set in flight.
+    priv waiting: Option<u32> = .None
+    priv unsent_volumes: bool = false
+    priv unsent_mute: bool = false
+}
+
+/// What a person would call the node.
+pub fn Node.title(n: Node) -> str {
+    if !n.description.is_empty() { n.description.clone() } else if !n.nick.is_empty() { n.nick.clone() } else if !n.name.is_empty() { n.name.clone() } else { "Unknown" }
+}
+
+/// One factor per channel, linear as the daemon has them: 0.125 is what people see as 50%.
+@derive(Eq, Show)
+priv struct Level { volumes: Vec<f32>, muted: bool }
+
+/// The volume people see, averaged over the channels.
+priv fn Level.volume(l: Level) -> f32 {
+    if l.volumes.is_empty() { return 0.0 }
+    let sum: f32 = 0.0
+    for v in l.volumes { sum += std.f32.cbrt(v) }
+    sum / l.volumes.len().to_f32()
+}
+
+/// Moves every channel by the same ratio, so the balance stays. From silence there is no ratio.
+priv fn Level.with_volume(l: Level, volume: f32) -> Level {
+    let old = l.volume()
+    Level {
+        volumes: [cube(if old > 0.0 { std.f32.cbrt(v) * volume / old } else { volume }) for v in l.volumes]
+        muted: l.muted
+    }
+}
+
+/// Whether nobody could tell the two apart; daemons round.
+priv fn Level.looks_like(a: Level, b: Level) -> bool {
+    if a.muted != b.muted || a.volumes.len() != b.volumes.len() { return false }
+    for i in 0..a.volumes.len() {
+        if (std.f32.cbrt(a.volumes[i]) - std.f32.cbrt(b.volumes[i])).abs() > 0.001 { return false }
+    }
+    true
+}
+
+priv fn cube(x: f32) -> f32 { x * x * x }
+
+/// A card. Its routes hold the volumes of the nodes on it. They are listed one by one, and the routes
+/// that are not in the last `listing` go when `listed`, the sync behind it, is done.
+priv struct Device { id: u32, proxy: u32, listing: u32 = 0, listed: u32 = 0, routes: Vec<Route> = [] }
+
+/// `port` matches the nodes' `card.profile.device`.
+priv struct Route { index: i32, port: i32, level: Level, listing: u32 }
+
+@derive(Copy)
+priv struct Link { id: u32, output: u32, input: u32 }
+
+/// The `default` metadata object, where the session manager keeps the names of the default devices.
+/// Id 0, the core's, stands for none.
+priv struct Defaults { id: u32 = 0, proxy: u32 = 0, sink: str = "", source: str = "" }
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// Everything there was at the start is known. Nothing is reported before this.
+    Ready
+    /// Nodes came, went or changed their names.
+    NodesChanged
+    /// The volume or the mute of `node` changed, here or elsewhere.
+    VolumeChanged { node: u32 }
+    DefaultsChanged
+    /// Some stream feeds another sink.
+    LinksChanged
+}
+
+pub struct Client {
+    /// Bytes for the socket; the caller removes what it wrote.
+    pub tx: std.bytes.Bytes
+    /// Why the connection is unusable. A new client on a new socket starts clean.
+    pub failed: Option<str> = .None
+    pub nodes: Vec<Node> = []
+    priv devices: Vec<Device> = []
+    priv links: Vec<Link> = []
+    priv defaults: Defaults = .{}
+    priv rx: std.bytes.Bytes
+    priv events: Vec<Event> = []
+    priv ready: bool = false
+    /// The last sync of the start, see `on_done`.
+    priv start_sync: u32 = 0
+    priv seq: u32 = 0
+    /// The daemon numbers its registry's states in message footers, and wants to hear back which one
+    /// we act on: ids are reused, and this is how it knows which object an id of ours meant.
+    priv generation: i64 = 0
+    priv told_generation: i64 = 0
+    /// Proxy ids must stay dense, so freed ones are taken first.
+    priv next_proxy: u32 = 3
+    priv free_proxies: Vec<u32> = []
+}
+
+priv const CORE: u32 = 0
+priv const CLIENT: u32 = 1
+priv const REGISTRY: u32 = 2
+
+priv const OBJECT_PROPS: u32 = 0x40002
+priv const OBJECT_ROUTE: u32 = 0x40009
+priv const PARAM_PROPS: u32 = 2
+priv const PARAM_ROUTE: u32 = 13
+priv const PROP_MUTE: u32 = 0x10004
+priv const PROP_CHANNEL_VOLUMES: u32 = 0x10008
+priv const ROUTE_INDEX: u32 = 1
+priv const ROUTE_DEVICE: u32 = 3
+priv const ROUTE_PROPS: u32 = 10
+priv const ROUTE_SAVE: u32 = 13
+
+/// SPA refuses pods over 1 MiB, and a message is one pod and a small footer.
+priv const MAX_MESSAGE: u64 = 0x110000
+
+/// How many arguments the longest message this client reads has.
+priv const MAX_ARGS: u64 = 10
+
+/// Queues the handshake. `name` is what other mixers list this program as.
+pub fn Client.new(name: str) -> Client {
+    let c = Client { tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+    c.send(CORE, 1, [.Int(4)])
+    c.send(CLIENT, 2, [.Struct([.Int(1), .Str("application.name"), .Str(name.clone())])])
+    c.send(CORE, 5, [.Int(3), .Int(REGISTRY.to_i32())])
+    c.start_sync = c.sync()
+    c
+}
+
+priv fn Client.send(mut c: Client, id: u32, opcode: u32, move args: Vec<Pod>) {
+    let start = c.tx.len()
+    c.tx.push_u32_le(id)
+    c.tx.push_u32_le(0)
+    c.tx.push_u32_le(c.seq)
+    c.tx.push_u32_le(0)
+    let payload: Pod = .Struct(args)
+    payload.encode(mut c.tx)
+    if c.generation != c.told_generation {
+        let footer: Pod = .Struct([.Id(0), .Struct([.Long(c.generation)])])
+        footer.encode(mut c.tx)
+        c.told_generation = c.generation
+    }
+    let size = (c.tx.len() - start - 16).to_u32()
+    c.tx.put_u32_le(start + 4, opcode << 24 | size)
+    c.seq = (c.seq + 1) & 0x3fffffff
+}
+
+/// Names the next message in its answers. The daemon marks sequence numbers that will be answered
+/// with this bit.
+priv fn Client.ticket(c: Client) -> u32 { c.seq | 0x40000000 }
+
+/// Asks for a `done`, which comes after the effects of everything sent before.
+priv fn Client.sync(mut c: Client) -> u32 {
+    let ticket = c.ticket()
+    c.send(CORE, 2, [.Int(0), .Int(ticket.to_i32())])
+    ticket
+}
+
+/// Asks for all values of a param of a node or a device.
+priv fn Client.enumerate(mut c: Client, proxy: u32, param: u32) -> u32 {
+    let ticket = c.ticket()
+    c.send(proxy, 2, [.Int(ticket.to_i32()), .Id(param), .Int(0), .Int(-1), .None])
+    ticket
+}
+
+/// Lists the routes of device `d` again; the sync that ends the list.
+priv fn Client.list_routes(mut c: Client, d: u64) -> u32 {
+    let listing = c.enumerate(c.devices[d].proxy, PARAM_ROUTE)
+    let listed = c.sync()
+    c.devices[d].listing = listing
+    c.devices[d].listed = listed
+    listed
+}
+
+/// Takes bytes from the socket, split anywhere. No message for this client carries descriptors, so
+/// the caller closes any that arrive.
+pub fn Client.receive(mut c: Client, bytes: [u8]) {
+    c.rx.push_bytes(bytes)
+    let at: u64 = 0
+    while c.failed.is_none() && c.rx.len() - at >= 16 {
+        let id = std.bytes.load_u32_le(c.rx, at)
+        let word = std.bytes.load_u32_le(c.rx, at + 4)
+        let size = (word & 0xffffff).to_u64()
+        if size > MAX_MESSAGE { c.failed = .Some("message of $size bytes"); break }
+        if c.rx.len() - at - 16 < size { break }
+        let body = c.rx.view_range(at + 16, at + 16 + size)
+        let next: u64 = 0
+        let payload = Pod.decode(body, mut next)
+        let footer: Option<Pod> = if payload.is_some() { Pod.decode(body, mut next) } else { .None }
+        at += 16 + size
+        if footer is .Some(f) { c.on_footer(f) }
+        match move payload {
+            .Some(.Struct(args)) => {
+                // a missing argument reads as `None`, which no accessor accepts
+                args.reserve(MAX_ARGS)
+                while args.len() < MAX_ARGS { args.push(.None) }
+                c.on_message(id, word >> 24, args)
+            }
+            _ => {}
+        }
+    }
+    c.rx.consume(at)
+}
+
+priv fn Client.on_footer(mut c: Client, footer: Pod) {
+    if footer is .Struct(parts) {
+        if parts.len() >= 2 && parts[0] == .Id(0) && parts[1] is .Struct(state) {
+            if state.len() > 0 && state[0].as_long() is .Some(g) { c.generation = std.num.max(c.generation, g) }
+        }
+    }
+}
+
+priv fn Client.on_message(mut c: Client, id: u32, opcode: u32, args: [Pod]) {
+    if id == CORE { c.on_core(opcode, args); return }
+    if id == REGISTRY {
+        let .Some(global) = args[0].as_u32() else { return }
+        if opcode == 0 { c.on_global(global, args) } else if opcode == 1 { c.on_global_remove(global) }
+        return
+    }
+    if c.nodes.find_index({ n => n.proxy == id }) is .Some(i) {
+        if opcode == 0 { c.on_node_info(i, args) } else if opcode == 1 { c.on_node_param(i, args) }
+    } else if c.devices.find_index({ d => d.proxy == id }) is .Some(i) {
+        if opcode == 0 { c.on_device_info(i, args) } else if opcode == 1 { c.on_device_param(i, args) }
+    } else if opcode == 0 && c.defaults.proxy == id {
+        c.on_metadata(args)
+    }
+}
+
+priv fn Client.on_core(mut c: Client, opcode: u32, args: [Pod]) {
+    let .Some(id) = args[0].as_u32() else { return }
+    match opcode {
+        1 => if args[1].as_u32() is .Some(seq) { c.on_done(seq) }
+        2 => if args[1].as_int() is .Some(seq) { c.send(CORE, 3, [.Int(id.to_i32()), .Int(seq)]) }
+        // errors about any other object are a race with its removal, or a set that `done` undoes
+        3 => if id == CORE { c.failed = .Some(if args[3] is .Str(why) { why.clone() } else { "refused" }) }
+        4 => {
+            if id <= REGISTRY || id >= c.next_proxy || c.free_proxies.contains(id) { return }
+            // the object is gone, or was never ours to have; the registry says so next, if at all
+            if c.nodes.find_index({ n => n.proxy == id }) is .Some(i) {
+                c.on_global_remove(c.nodes[i].id)
+            } else if c.devices.find_index({ d => d.proxy == id }) is .Some(i) {
+                c.on_global_remove(c.devices[i].id)
+            } else if c.defaults.proxy == id {
+                c.on_global_remove(c.defaults.id)
+            }
+            c.free_proxies.push(id)
+        }
+        _ => {}
+    }
+}
+
+priv fn Client.on_done(mut c: Client, ticket: u32) {
+    if !c.ready && ticket == c.start_sync {
+        // what one round trip brings is answered with more questions; the one that raises none is the last
+        if c.ticket() == ticket + 1 { c.ready = true; c.push(.Ready) } else { c.start_sync = c.sync() }
+    }
+    if c.devices.find_index({ d => d.listed == ticket }) is .Some(d) {
+        let before = levels(c)
+        let listing = c.devices[d].listing
+        c.devices[d].routes.retain { r => r.listing == listing }
+        c.announce_all(before)
+    }
+    let .Some(i) = c.nodes.find_index { n => n.waiting == .Some(ticket) } else { return }
+    c.nodes[i].waiting = .None
+    if c.nodes[i].unsent_volumes || c.nodes[i].unsent_mute { c.flush(i); return }
+    let shown = level_at(c, i)
+    c.nodes[i].held = .None
+    c.announce(i, shown)
+}
+
+priv fn Client.push(mut c: Client, e: Event) {
+    if c.ready && !c.events.contains(e) { c.events.push(e) }
+}
+
+pub fn Client.next_event(mut c: Client) -> Option<Event> {
+    if c.events.is_empty() { .None } else { .Some(c.events.remove(0) ?? .Ready) }
+}
+
+priv fn Client.bind(mut c: Client, global: u32, interface: str) -> u32 {
+    let proxy = c.free_proxies.pop() catch { NotFound { .. } => {
+        c.next_proxy += 1
+        c.next_proxy - 1
+    } }
+    c.send(REGISTRY, 1, [.Int(global.to_i32()), .Str(interface.clone()), .Int(3), .Int(proxy.to_i32())])
+    proxy
+}
+
+priv fn Client.on_global(mut c: Client, id: u32, args: [Pod]) {
+    let .Str(interface) = args[2] else { return }
+    let props = args[4]
+    match interface {
+        "PipeWire:Interface:Node" => {
+            let kind: Kind = match lookup(props, "media.class") {
+                "Audio/Sink" => .Sink
+                "Audio/Source" | "Audio/Source/Virtual" => .Source
+                "Audio/Duplex" => .Duplex
+                "Stream/Output/Audio" => .OutputStream
+                "Stream/Input/Audio" => .InputStream
+                _ => { return }
+            }
+            let proxy = c.bind(id, interface)
+            let n = Node { id, kind, proxy }
+            n.read(props)
+            c.nodes.push(n)
+        }
+        "PipeWire:Interface:Device" => {
+            if lookup(props, "media.class") != "Audio/Device" { return }
+            let proxy = c.bind(id, interface)
+            c.devices.push(Device { id, proxy })
+        }
+        "PipeWire:Interface:Metadata" => {
+            if lookup(props, "metadata.name") != "default" { return }
+            c.defaults = Defaults { id, proxy: c.bind(id, interface) }
+        }
+        // the registry already says which nodes a link joins, and that never changes
+        "PipeWire:Interface:Link" => {
+            let link = Link { id, output: number(props, "link.output.node") ?? 0, input: number(props, "link.input.node") ?? 0 }
+            let feeds = c.is_stream(link.output)
+            c.links.push(link)
+            if feeds { c.push(.LinksChanged) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Client.on_global_remove(mut c: Client, id: u32) {
+    if c.nodes.find_index({ n => n.id == id }) is .Some(i) {
+        c.nodes.remove(i) catch { NotFound { .. } => { return } }
+        c.push(.NodesChanged)
+    } else if c.links.find_index({ l => l.id == id }) is .Some(i) {
+        let feeds = c.is_stream(c.links[i].output)
+        c.links.swap_remove(i) catch { NotFound { .. } => { return } }
+        if feeds { c.push(.LinksChanged) }
+    } else if c.defaults.id == id {
+        c.defaults = .{}
+        c.push(.DefaultsChanged)
+    } else {
+        c.devices.retain { d => d.id != id }
+    }
+}
+
+priv fn Client.is_stream(c: Client, id: u32) -> bool {
+    if c.node(id) is .Some(n) { n.kind == .OutputStream } else { false }
+}
+
+/// The value of `key` in a `Struct(count, key, value, key, value ..)`, or "".
+priv fn lookup(dict: Pod, key: str) -> view str from { dict } {
+    if dict is .Struct(items) {
+        let i: u64 = 1
+        while i + 1 < items.len() {
+            if items[i] is .Str(k) && k == key && items[i + 1] is .Str(v) { return v }
+            i += 2
+        }
+    }
+    ""
+}
+
+priv fn number(dict: Pod, key: str) -> Option<u32> {
+    let n = std.num.parse_u64(lookup(dict, key)) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
+}
+
+/// Takes the properties this client knows; true if anything a person sees changed.
+priv fn Node.read(mut n: Node, props: Pod) -> bool {
+    if number(props, "device.id") is .Some(id) { n.device = .Some(id) }
+    if number(props, "card.profile.device") is .Some(port) { n.port = .Some(port.to_i32()) }
+    let _ = take(mut n.serial, props, "object.serial")
+    let changed = take(mut n.name, props, "node.name")
+    changed = take(mut n.description, props, "node.description") || changed
+    changed = take(mut n.nick, props, "node.nick") || changed
+    changed = take(mut n.app_name, props, "application.name") || changed
+    changed = take(mut n.media_name, props, "media.name") || changed
+    changed = take(mut n.icon_name, props, "application.icon-name") || changed
+    take(mut n.binary, props, "application.process.binary") || changed
+}
+
+priv fn take(mut field: str, props: Pod, key: str) -> bool {
+    let value = lookup(props, key)
+    if value.is_empty() || value == field { return false }
+    field = value.to_owned()
+    true
+}
+
+priv fn Client.on_node_info(mut c: Client, i: u64, args: [Pod]) {
+    let before = level_at(c, i)
+    if c.nodes[i].read(args[8]) { c.push(.NodesChanged) }
+    // the first info is what says where on the card the node is
+    c.announce(i, before)
+    if says_changed(args[3], 16, args[9], PARAM_PROPS) { let _ = c.enumerate(c.nodes[i].proxy, PARAM_PROPS) }
+}
+
+/// Whether an info's mask has the bit for params, and `param` is one that can be read.
+priv fn says_changed(mask: Pod, bit: i64, params: Pod, param: u32) -> bool {
+    if (mask.as_long() ?? 0) & bit == 0 { return false }
+    if params is .Struct(items) {
+        let i: u64 = 1
+        while i + 1 < items.len() {
+            if items[i].as_u32() == .Some(param) { return (items[i + 1].as_u32() ?? 0) & 2 != 0 }
+            i += 2
+        }
+    }
+    false
+}
+
+priv fn Client.on_node_param(mut c: Client, i: u64, args: [Pod]) {
+    // an adapter answers with its own props first, then with those of what it wraps
+    if args[1].as_u32() != .Some(PARAM_PROPS) || args[2].as_u32() != .Some(0) { return }
+    let .Some(level) = read_level(args[4]) else { return }
+    let before = level_at(c, i)
+    c.nodes[i].level = .Some(level)
+    c.announce(i, before)
+}
+
+priv fn Client.on_device_info(mut c: Client, i: u64, args: [Pod]) {
+    if says_changed(args[1], 2, args[3], PARAM_ROUTE) { let _ = c.list_routes(i) }
+}
+
+priv fn Client.on_device_param(mut c: Client, i: u64, args: [Pod]) {
+    if args[1].as_u32() != .Some(PARAM_ROUTE) { return }
+    let .Some(route) = read_route(args[4], args[0].as_u32() ?? 0) else { return }
+    let before = levels(c)
+    c.devices[i].routes.retain { r => r.port != route.port }
+    c.devices[i].routes.push(route)
+    c.announce_all(before)
+}
+
+/// `.None` for a route without a mixer.
+priv fn read_route(param: Pod, listing: u32) -> Option<Route> {
+    .Some(Route {
+        index: param.prop(ROUTE_INDEX)?.as_int()?
+        port: param.prop(ROUTE_DEVICE)?.as_int()?
+        level: read_level(param.prop(ROUTE_PROPS)?)?
+        listing
+    })
+}
+
+/// The volumes of a `Props` object, `.None` if it has none.
+priv fn read_level(props: Pod) -> Option<Level> {
+    let .Some(.Array(items)) = props.prop(PROP_CHANNEL_VOLUMES) else { return .None }
+    let volumes: Vec<f32> = []
+    for item in items {
+        // the ceiling is far over any real gain and keeps the arithmetic finite
+        if item is .Float(v) { volumes.push(if v > 0.0 { std.f32.min(v, 1000.0) } else { 0.0 }) }
+    }
+    if volumes.is_empty() { return .None }
+    .Some(Level { volumes, muted: if props.prop(PROP_MUTE) is .Some(m) { m.as_bool() ?? false } else { false } })
+}
+
+/// The device and route that own the volume of node `i`.
+priv fn Client.route_of(c: Client, i: u64) -> Option<(u64, u64)> {
+    let .Some(device) = c.nodes[i].device else { return .None }
+    let .Some(port) = c.nodes[i].port else { return .None }
+    let .Some(d) = c.devices.find_index { d => d.id == device } else { return .None }
+    let .Some(r) = c.devices[d].routes.find_index { r => r.port == port } else { return .None }
+    .Some((d, r))
+}
+
+/// What node `i` shows; `.None` until the daemon has said.
+priv fn level_at(c: Client, i: u64) -> Option<Level> {
+    if c.nodes[i].held.is_some() { return c.nodes[i].held.clone() }
+    match c.route_of(i) {
+        .Some((d, r)) => .Some(c.devices[d].routes[r].level.clone())
+        .None => c.nodes[i].level.clone()
+    }
+}
+
+priv fn levels(c: Client) -> Vec<Option<Level>> { [level_at(c, i) for i in 0..c.nodes.len()] }
+
+priv fn Client.announce_all(mut c: Client, before: [Option<Level>]) {
+    for i in 0..before.len() { c.announce(i, before[i]) }
+}
+
+/// Reports what became of a node that showed `before`.
+priv fn Client.announce(mut c: Client, i: u64, before: Option<Level>) {
+    let .Some(now) = level_at(c, i) else { return }
+    if before is .Some(b) {
+        if !b.looks_like(now) { c.push(.VolumeChanged { node: c.nodes[i].id }) }
+    } else {
+        // its first volume completes a new node
+        c.push(.NodesChanged)
+    }
+}
+
+pub fn Client.node(c: Client, id: u32) -> Option<view Node> {
+    for n in c.nodes { if n.id == id { return .Some(n) } }
+    .None
+}
+
+priv fn Client.shown(c: Client, id: u32) -> Option<Level> {
+    level_at(c, c.nodes.find_index { n => n.id == id }?)
+}
+
+/// From 0 to 1 as people see it, more if something amplifies; 0 for a node that is not there.
+pub fn Client.volume(c: Client, id: u32) -> f32 { if c.shown(id) is .Some(l) { l.volume() } else { 0.0 } }
+
+pub fn Client.muted(c: Client, id: u32) -> bool { if c.shown(id) is .Some(l) { l.muted } else { false } }
+
+/// Whether the daemon has told the volume of `id`. It comes a little after the node.
+pub fn Client.heard(c: Client, id: u32) -> bool { c.shown(id).is_some() }
+
+/// The default sink's id.
+pub fn Client.sink(c: Client) -> Option<u32> { c.named(c.defaults.sink) }
+
+/// The default source's id.
+pub fn Client.source(c: Client) -> Option<u32> { c.named(c.defaults.source) }
+
+priv fn Client.named(c: Client, name: str) -> Option<u32> {
+    for n in c.nodes { if !name.is_empty() && n.name == name { return .Some(n.id) } }
+    .None
+}
+
+/// The sink a stream feeds, `.None` while it is not linked to any.
+pub fn Client.target(c: Client, stream: u32) -> Option<u32> {
+    for l in c.links {
+        if l.output == stream && c.node(l.input) is .Some(n) && n.kind == .Sink { return .Some(n.id) }
+    }
+    .None
+}
+
+/// Sets the volume people see, clamped to 0..1, keeping the balance between channels.
+pub fn Client.set_volume(mut c: Client, id: u32, volume: f32) {
+    if std.f32.is_nan(volume) { return }
+    let .Some(old) = c.shown(id) else { return }
+    let new = old.with_volume(std.f32.clamp(volume, 0.0, 1.0))
+    if new != old { c.set(id, new, volumes: true) }
+}
+
+/// A wheel notch or a key press: moves the volume and stops at 0 and 1.
+pub fn Client.nudge_volume(mut c: Client, id: u32, step: f32) { c.set_volume(id, c.volume(id) + step) }
+
+pub fn Client.set_muted(mut c: Client, id: u32, muted: bool) {
+    let .Some(old) = c.shown(id) else { return }
+    if old.muted != muted { c.set(id, Level { muted, ..old }, mute: true) }
+}
+
+@derive(Copy)
+priv struct Change { volumes: bool = false, mute: bool = false }
+
+priv fn Client.set(mut c: Client, id: u32, move level: Level, change: Change) {
+    let .Some(i) = c.nodes.find_index { n => n.id == id } else { return }
+    let before = level_at(c, i)
+    c.nodes[i].held = .Some(level)
+    c.nodes[i].unsent_volumes = c.nodes[i].unsent_volumes || change.volumes
+    c.nodes[i].unsent_mute = c.nodes[i].unsent_mute || change.mute
+    c.announce(i, before)
+    if c.nodes[i].waiting.is_none() { c.flush(i) }
+}
+
+/// Sends what node `i` was asked to be, to its card if it has one.
+priv fn Client.flush(mut c: Client, i: u64) {
+    let .Some(level) = c.nodes[i].held.clone() else { return }
+    let props: Vec<Prop> = []
+    if c.nodes[i].unsent_volumes { props.push(Prop { key: PROP_CHANNEL_VOLUMES, value: .Array([.Float(v) for v in level.volumes]) }) }
+    if c.nodes[i].unsent_mute { props.push(Prop { key: PROP_MUTE, value: .Bool(level.muted) }) }
+    c.nodes[i].unsent_volumes = false
+    c.nodes[i].unsent_mute = false
+    let object: Pod = .Object { kind: OBJECT_PROPS, id: PARAM_PROPS, props }
+    if c.route_of(i) is .Some((d, r)) {
+        let route: Pod = .Object { kind: OBJECT_ROUTE, id: PARAM_ROUTE, props: [
+            Prop { key: ROUTE_INDEX, value: .Int(c.devices[d].routes[r].index) }
+            Prop { key: ROUTE_DEVICE, value: .Int(c.devices[d].routes[r].port) }
+            Prop { key: ROUTE_PROPS, value: object }
+            Prop { key: ROUTE_SAVE, value: .Bool(true) }
+        ] }
+        c.send(c.devices[d].proxy, 3, [.Id(PARAM_ROUTE), .Int(0), route])
+        c.nodes[i].waiting = .Some(c.list_routes(d))
+    } else {
+        c.send(c.nodes[i].proxy, 3, [.Id(PARAM_PROPS), .Int(0), object])
+        let _ = c.enumerate(c.nodes[i].proxy, PARAM_PROPS)
+        c.nodes[i].waiting = .Some(c.sync())
+    }
+}
+
+/// The metadata value that names a node.
+@derive(std.Json)
+priv struct Named { name: str }
+
+priv fn Client.on_metadata(mut c: Client, args: [Pod]) {
+    if args[0].as_u32() != .Some(0) { return }
+    let name = ""
+    if args[3] is .Str(json) { name = try { std.json.decode<Named>(json)?.name } catch { std.json.Bad { .. } => { return } } }
+    // no key means that all of them are gone
+    let key = if args[1] is .Str(key) { key.clone() } else { "" }
+    let sink = key.is_empty() || key == "default.audio.sink"
+    let source = key.is_empty() || key == "default.audio.source"
+    if (sink && c.defaults.sink != name) || (source && c.defaults.source != name) { c.push(.DefaultsChanged) }
+    if sink { c.defaults.sink = name.clone() }
+    if source { c.defaults.source = name }
+}
+
+/// Prefers `id` as the default sink. The session manager decides, remembers it, and answers with a
+/// `DefaultsChanged`.
+pub fn Client.set_default_sink(mut c: Client, id: u32) { c.prefer(id, .Sink, "default.configured.audio.sink") }
+
+pub fn Client.set_default_source(mut c: Client, id: u32) { c.prefer(id, .Source, "default.configured.audio.source") }
+
+priv fn Client.prefer(mut c: Client, id: u32, kind: Kind, key: str) {
+    let name = if c.node(id) is .Some(n) && n.kind == kind { n.name.clone() } else { return }
+    c.set_metadata(0, key, "Spa:String:JSON", std.json.encode(Named { name }))
+}
+
+/// Sends a stream to a sink. The session manager relinks it, which shows as `LinksChanged`.
+pub fn Client.route(mut c: Client, stream: u32, sink: u32) {
+    let serial = if c.node(sink) is .Some(n) { n.serial.clone() } else { return }
+    c.set_metadata(stream, "target.object", "Spa:Id", serial)
+}
+
+priv fn Client.set_metadata(mut c: Client, subject: u32, key: str, kind: str, value: str) {
+    if c.defaults.proxy == 0 { return }
+    c.send(c.defaults.proxy, 1, [.Int(subject.to_i32()), .Str(key.clone()), .Str(kind.clone()), .Str(value.clone())])
+}

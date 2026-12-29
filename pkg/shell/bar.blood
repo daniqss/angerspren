@@ -1,0 +1,298 @@
+/// The bar on the left edge of every monitor.
+namespace shell
+
+@derive(Eq, Show)
+pub enum BarMsg {
+    /// A page of the menu: opens it, or closes the menu if it is already there.
+    Page { page: desk.Page }
+    /// A click on workspace `number` of the bar of `monitor`.
+    Workspace { number: u32, monitor: str }
+    /// Opens the app the user's Hyprland config has for the workspace.
+    DefaultApp { number: u32 }
+    TurnWorkspaces { monitor: str }
+    /// The speakers, or with `mic` the microphone.
+    Mute { mic: bool }
+    TurnVolume { mic: bool }
+    Program { name: str }
+    ToggleDictation
+    CancelDictation
+}
+
+pub struct Bar {
+    pub reveal: ui.Reveal = ui.Reveal.new()
+    priv wheel: hyprland.Wheel = hyprland.Wheel.new()
+    priv drag: Option<Resting> = .None
+}
+
+/// A drag over a workspace of the bar of `monitor`.
+@derive(Eq)
+priv struct Resting {
+    monitor: str
+    number: u32
+    /// when it has rested enough to switch, once
+    due: Option<u64>
+}
+
+priv const WORKSPACES: u32 = 9
+priv const KANJI: [str; 9] = ["一", "二", "三", "四", "五", "六", "七", "八", "九"]
+
+pub fn App.update_bar(mut a: App, move msg: BarMsg, info: ui.Info, now: u64) {
+    match move msg {
+        .Page(page) => a.toggle_menu(.Some(page), now)
+        .Workspace { number, monitor } => a.show_workspace(number, monitor)
+        .DefaultApp(number) => a.effects.push(.Hypr(hyprland.default_app(number)))
+        .TurnWorkspaces(monitor) => {
+            let current = a.hypr.active_number(monitor)
+            if a.bar.wheel.turn(info.delta.to_f64(), current, WORKSPACES) is .Some(number) { a.show_workspace(number, monitor) }
+        }
+        .Mute(mic) => if a.device(mic) is .Some(id) { a.audio.set_muted(id, !a.audio.muted(id)) }
+        // any movement is a step, as in mandra: `delta` only gives the direction
+        .TurnVolume(mic) => if a.device(mic) is .Some(id) && info.delta != 0.0 {
+            a.audio.nudge_volume(id, if info.delta < 0.0 { -pipewire.mixer.WHEEL_STEP } else { pipewire.mixer.WHEEL_STEP })
+        }
+        .Program(name) => a.launch_tui(name)
+        .ToggleDictation => a.launch([x.clone() for x in desk.DICTATION_TOGGLE])
+        .CancelDictation => a.launch([x.clone() for x in desk.DICTATION_CANCEL])
+    }
+}
+
+priv fn App.device(a: App, mic: bool) -> Option<u32> { if mic { a.audio.source() } else { a.audio.sink() } }
+
+/// Shows the workspace on `monitor`, pulling it over when another one has it.
+priv fn App.show_workspace(mut a: App, number: u32, monitor: str) {
+    a.effects.push(.Hypr(hyprland.focus_workspace(number, monitor, a.hypr.focused)))
+}
+
+/// Something is dragged over the bar at `at`, or left it. Resting on a workspace switches to it, so
+/// that it can be dropped on a window there.
+pub fn App.drag_bar(mut a: App, scene: ui.Scene<Msg>, monitor: str, at: Option<(f32, f32)>, now: u64) {
+    let over: Option<u32> = .None
+    if at is .Some((x, y)) {
+        for number in 1..=WORKSPACES {
+            if scene.rect("slide/bar/workspaces/$number") is .Some(r) && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { over = .Some(number) }
+        }
+    }
+    let .Some(number) = over else { a.bar.drag = .None; return }
+    if a.bar.drag is .Some(d) && d.number == number && d.monitor == monitor { return }
+    a.bar.drag = .Some(Resting { monitor: monitor.clone(), number, due: .Some(now + ui.kit.sizes.WORKSPACE_DRAG_MS) })
+}
+
+pub fn Bar.deadline(b: Bar) -> Option<u64> { if b.drag is .Some(d) { d.due } else { .None } }
+
+pub fn App.tick_bar(mut a: App, now: u64) {
+    let .Some(due) = a.bar.deadline() else { return }
+    if now < due { return }
+    let .Some(d) = std.mem.take(mut a.bar.drag) else { return }
+    if !a.hypr.is_active(d.number) { a.show_workspace(d.number, d.monitor) }
+    // it stays lit, but doesn't switch again before it has left
+    a.bar.drag = .Some(Resting { due: .None, ..d })
+}
+
+/// Draws the bar of `monitor`; the surface is wider than the bar by its corners.
+pub fn draw_bar(mut v: ui.View<Msg>, a: App, mut art: Art, monitor: str, scale: f32) {
+    let slide = a.bar.reveal.slide(v.now(), .Left, ui.kit.sizes.BAR_WIDTH + a.window.bar_corner())
+    v.moving(a.bar.reveal.moving(v.now()))
+    let inside = ui.Box {
+        // centered left of the border
+        w: .Px(ui.kit.sizes.BAR_WIDTH - ui.kit.sizes.BORDER), h: .Fill, align: .Center
+        pad: ui.Insets.xy(0.0, ui.kit.sizes.BAR_PADDING), gap: ui.kit.sizes.BAR_SPACING
+    }
+    v.stack("slide", ui.Box { w: .Fill, h: .Fill }.slid(slide)) { mut v =>
+        ui.kit.bar_outline(mut v, a.theme, a.window)
+        v.col("bar", inside) { mut v =>
+            os_icon(mut v, a, mut art, scale)
+            workspace_column(mut v, a, mut art, monitor, scale)
+            v.space()
+            status_section(mut v, a, mut art, monitor, scale)
+        }
+    }
+}
+
+/// `size` logical pixels as physical ones, for `Art`.
+priv fn bar_px(size: f32, scale: f32) -> u32 { (size * scale).round().to_u32() }
+
+priv fn os_icon(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let size = ui.kit.sizes.BAR_OS_ICON
+    let px = bar_px(size, scale)
+    let logo = logo_of(a.os.id)
+    v.stack("os", ui.Box { w: .Px(size), h: .Px(size), cursor: .Hand }) { mut v =>
+        if logo.is_empty() { v.image(art.icon(a, a.os.logo, "", px), ui.Picture {}) }
+        else { v.image(art.bytes(std.bytes.of_str(logo), px, .Contain), ui.Picture { tint: a.theme.accent() }) }
+    }
+    v.on_click(.Bar(.Page(.Launcher)))
+}
+
+priv fn workspace_column(mut v: ui.View<Msg>, a: App, mut art: Art, monitor: str, scale: f32) {
+    v.col("workspaces", ui.Box { gap: ui.kit.sizes.WORKSPACE_SPACING }) { mut v =>
+        for number in 1..=WORKSPACES {
+            workspace_tile(mut v, a, mut art, number, monitor, scale)
+            v.on_press(.Left, .Bar(.Workspace { number, monitor: monitor.clone() }))
+            v.on_press(.Right, .Bar(.DefaultApp(number)))
+        }
+    }
+    v.on_wheel(.Bar(.TurnWorkspaces(monitor.clone())))
+}
+
+/// A tile with the number and the icons of the windows there.
+priv fn workspace_tile(mut v: ui.View<Msg>, a: App, mut art: Art, number: u32, monitor: str, scale: f32) {
+    let key = "$number"
+    let t = a.theme
+    let ws = a.hypr.workspace(number)
+    let active = a.hypr.is_active(number)
+    let used = ws is .Some(w) && !w.toplevels.is_empty()
+    let second = ws is .Some(w) && a.hypr.monitor(w.monitor) is .Some(m) && m.id == 1
+    let dragged = a.bar.drag is .Some(d) && d.number == number && d.monitor == monitor
+    // on hover, a faint preview of the active tile hints where a click goes
+    let lit = if active { 1.0 } else if v.hovered(key) || dragged { ui.kit.sizes.WORKSPACE_HOVER_OPACITY } else { 0.0 }
+    let lit = v.animate(key, lit, ui.kit.sizes.ANIM_MS, .Linear)
+    let pad = ui.kit.sizes.WORKSPACE_ICON_PADDING
+    let size = ui.kit.sizes.WORKSPACE_SIZE
+    let ink = if active { t.on_primary } else { t.primary }
+    v.stack(key, ui.Box { w: .Px(size), min_h: size, align: .Center, justify: .Center, cursor: .Hand }) { mut v =>
+        if lit > 0.0 {
+            v.rect("", ui.Box { w: .Fill, h: .Fill, float: .Some(ui.Float {}), bg: t.accent(second), radius: paint.Radii.all(ui.kit.sizes.RADIUS_TILE), opacity: lit })
+        }
+        v.col("", ui.Box { pad: ui.Insets.xy(0.0, if used { pad } else { 0.0 }), gap: pad, align: .Center }) { mut v =>
+            // a pixel more to the sides where Qt rounds to when it can't center on whole pixels
+            v.stack("", ui.Box { pad: ui.Insets { l: 1.0, b: if used { 0.0 } else { 1.0 } } }) { mut v =>
+                v.text(KANJI[number.to_u64() - 1], ui.Text {
+                    family: ui.CJK, size: ui.kit.sizes.TEXT_WORKSPACE, weight: 900
+                    color: if used && !active { t.accent() } else { .Color(ink) }
+                    opacity: if used || active { 1.0 } else { ui.kit.sizes.WORKSPACE_EMPTY_OPACITY }
+                })
+            }
+            if ws is .Some(w) { for window in w.toplevels { app_icon(mut v, a, mut art, window, ink, scale) } }
+        }
+    }
+}
+
+priv fn app_icon(mut v: ui.View<Msg>, a: App, mut art: Art, window: hyprland.Toplevel, ink: paint.Color, scale: f32) {
+    let size = ui.kit.sizes.WORKSPACE_ICON
+    let px = bar_px(size, scale)
+    let path = a.icons.for_window(a.apps, window.class, window.title, "", px)
+    v.stack("", ui.Box { w: .Px(size), h: .Px(size), align: .Center, justify: .Center }) { mut v =>
+        match path {
+            .Some(path) => v.image(art.file(path, px, .Contain), ui.Picture {})
+            // the theme's own icon for unknown apps looks out of place
+            .None => v.icon("web_asset", ui.Icon { size, fill: true, color: .Color(ink) })
+        }
+    }
+}
+
+/// A box that folds in and out as `shown` changes. `.None` while there is nothing to see of it.
+priv fn folding(mut v: ui.View<Msg>, key: str, shown: bool) -> Option<ui.Box> {
+    let open = v.animate(key, if shown { 1.0 } else { 0.0 }, ui.kit.sizes.ANIM_MS, .OutCubic)
+    if open > 0.0 { .Some(ui.Box { unfold: open, opacity: open, clip: open < 1.0, align: .Center }) } else { .None }
+}
+
+/// What is at the bottom. Parts that come and go hold the gaps and separators that go with them.
+priv fn status_section(mut v: ui.View<Msg>, a: App, mut art: Art, monitor: str, scale: f32) {
+    let t = a.theme
+    let gap = ui.kit.sizes.BAR_SPACING
+    let below = ui.Insets { b: gap }
+    v.col("status", ui.Box { align: .Center }) { mut v =>
+        if folding(mut v, "tray", a.session.tray.items.any({ i => !i.hidden() })) is .Some(box) {
+            v.col("tray", ui.Box { pad: below, gap, ..box }) { mut v =>
+                tray_icons(mut v, a, mut art, monitor, scale)
+                ui.kit.separator(mut v, t)
+            }
+        }
+        indicators(mut v, a)
+        v.col("", ui.Box { pad: ui.Insets.xy(0.0, gap) }) { mut v => ui.kit.separator(mut v, t) }
+        let battery = a.system.power.display
+        if folding(mut v, "battery", battery is .Some(b) && b.is_laptop()) is .Some(box) {
+            v.col("battery", ui.Box { pad: below, gap, ..box }) { mut v =>
+                if battery is .Some(b) {
+                    let low = b.is_low()
+                    let label = "${b.level()}%"
+                    ui.kit.bar_indicator(mut v, t, "icon", ui.kit.Indicator {
+                        icon: b.bar_icon(), label, show: low, color: if low { .Some(t.error) } else { .None }
+                    })
+                    any_click(mut v, .Program("btm"))
+                }
+                ui.kit.separator(mut v, t)
+            }
+        }
+        clock_text(mut v, a)
+        v.col("", ui.Box { pad: ui.Insets.xy(0.0, gap) }) { mut v => ui.kit.separator(mut v, t) }
+        ui.kit.bar_indicator(mut v, t, "power", ui.kit.Indicator { icon: "power_settings_new", weight: 600, color: .Some(t.error) })
+        any_click(mut v, .Page(.Power))
+    }
+}
+
+/// The indicators without a separator between them.
+priv fn indicators(mut v: ui.View<Msg>, a: App) {
+    let t = a.theme
+    let above = ui.Insets { t: ui.kit.sizes.BAR_GROUP_SPACING }
+    volume_indicator(mut v, a, "sound", false)
+    v.rect("", ui.Box { h: .Px(ui.kit.sizes.BAR_GROUP_SPACING) })
+    volume_indicator(mut v, a, "mic", true)
+    let network = a.system.network
+    if folding(mut v, "network", network.connected()) is .Some(box) {
+        v.col("network", ui.Box { pad: above, ..box }) { mut v =>
+            ui.kit.bar_indicator(mut v, t, "icon", ui.kit.Indicator { icon: network.icon(), label: network.label(), vertical: true })
+            any_click(mut v, .Program("nmtui"))
+        }
+    }
+    let bluetooth = a.system.bluetooth
+    if folding(mut v, "bluetooth", bluetooth.adapter().is_some()) is .Some(box) {
+        v.col("bluetooth", ui.Box { pad: above, ..box }) { mut v =>
+            ui.kit.bar_indicator(mut v, t, "icon", ui.kit.Indicator { icon: bluetooth.bar_icon(), label: bluetooth.bar_label(), vertical: true })
+            any_click(mut v, .Page(.Bluetooth))
+        }
+    }
+    if folding(mut v, "vpn", !a.vpn.is_empty()) is .Some(box) {
+        v.col("vpn", ui.Box { pad: above, ..box }) { mut v =>
+            let name = if a.vpn.is_empty() { "" } else { a.vpn[0].clone() }
+            ui.kit.bar_indicator(mut v, t, "icon", ui.kit.Indicator { icon: "vpn_lock", label: name, vertical: true, cursor: .Arrow })
+        }
+    }
+    if folding(mut v, "dictation", a.dictation != .Off) is .Some(box) {
+        v.col("dictation", ui.Box { pad: above, ..box }) { mut v => dictation_indicator(mut v, a) }
+    }
+}
+
+priv fn volume_indicator(mut v: ui.View<Msg>, a: App, key: str, mic: bool) {
+    let (level, muted) = if a.device(mic) is .Some(id) { (a.audio.volume(id), a.audio.muted(id)) } else { (0.0f32, false) }
+    let icon = if mic { pipewire.mixer.source_icon(muted) } else { pipewire.mixer.sink_icon(level, muted) }
+    let label = "${pipewire.mixer.percent(level)}%"
+    ui.kit.bar_indicator(mut v, a.theme, key, ui.kit.Indicator { icon, weight: 600, label })
+    v.on_click(.Bar(.Mute(mic)))
+    v.on_click_of(.Right, .Bar(.Page(.Sound)))
+    v.on_wheel(.Bar(.TurnVolume(mic)))
+}
+
+/// Lit up while it listens or transcribes. The label tells them apart at a glance, so it stays out then.
+priv fn dictation_indicator(mut v: ui.View<Msg>, a: App) {
+    let t = a.theme
+    let on = a.dictation == .Recording
+    let (icon, label, color) = match a.dictation {
+        .Recording => ("graphic_eq", "rec", t.error)
+        .Transcribing => ("hourglass_top", "...", t.primary)
+        .Off | .Idle => ("record_voice_over", "stt", t.on_background)
+    }
+    let opacity = ui.pulse(v.cycle("pulse", on, 1200), 0.35, .InOutSine)
+    ui.kit.bar_indicator(mut v, t, "icon", ui.kit.Indicator {
+        icon, label, color: .Some(color), weight: 600, vertical: true, show: on || a.dictation == .Transcribing, opacity
+    })
+    v.on_click(.Bar(.ToggleDictation))
+    v.on_click_of(.Right, .Bar(.CancelDictation))
+}
+
+/// Most indicators do the same with both buttons.
+priv fn any_click(mut v: ui.View<Msg>, move msg: BarMsg) {
+    v.on_click(.Bar(msg.clone()))
+    v.on_click_of(.Right, .Bar(move msg))
+}
+
+/// Hours over minutes; the date unfolds below while hovered.
+priv fn clock_text(mut v: ui.View<Msg>, a: App) {
+    let color = a.theme.on_background
+    let shown = v.hovered("clock")
+    v.col("clock", ui.Box { align: .Center }) { mut v =>
+        let digits = ui.Text { size: ui.kit.sizes.TEXT_LARGE, color: .Color(color) }
+        v.text(a.now.hours, digits)
+        v.text(a.now.minutes, digits)
+        ui.kit.reveal_text(mut v, "date", a.now.day_month, ui.kit.RevealText { shown, color, vertical: true })
+    }
+}

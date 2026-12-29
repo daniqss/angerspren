@@ -1,0 +1,64 @@
+/// Which node is under the pointer.
+namespace ui
+
+/// The topmost node that keeps the pointer from everything declared before it; the root if none does.
+fn Tree.blocker(t: Tree, x: f32, y: f32) -> u64 {
+    let i = t.nodes.len()
+    while i > 1 {
+        i -= 1
+        if t.nodes[i].box.block && t.nodes[i].touches(x, y) { return i }
+    }
+    0
+}
+
+/// The topmost node touching the point with a handler `want` accepts.
+fn Tree.target(t: Tree, x: f32, y: f32, want: On -> bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = t.blocker(x, y)
+    for h in t.handlers {
+        let i = h.node.to_u64()
+        if i >= least && want(h.on) && t.nodes[i].touches(x, y) { best = .Some(i); least = i }
+    }
+    best
+}
+
+/// Collects the ids of everything the pointer is over, scrollbars included.
+fn Tree.under(t: Tree, x: f32, y: f32, mut out: Vec<u64>) {
+    let least = t.blocker(x, y)
+    for i in 1..t.nodes.len() {
+        // a blocker's ancestors contain it, so the pointer is over them too
+        if i < least && t.nodes[i].end.to_u64() <= least { continue }
+        if t.nodes[i].touches(x, y) { out.push(t.nodes[i].id) }
+    }
+    if t.bar_at(x, y) is .Some(i) { out.push(mix(t.nodes[i].id, BAR)) }
+}
+
+/// The scroll container whose bar is at the point.
+fn Tree.bar_at(t: Tree, x: f32, y: f32) -> Option<u64> {
+    let i = t.nodes.len()
+    let least = t.blocker(x, y)
+    while i > least {
+        i -= 1
+        if t.nodes[i].content is .Group(kind) && kind is .Scroll(state) && t.nodes[i].touches(x, y) {
+            if t.bar(i, state) is .Some(both) && Px.around(both.0).holds(x, y) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// The nearest cursor around node `i`.
+fn Tree.cursor_of(t: Tree, i: u64) -> Cursor {
+    let at = i
+    while t.nodes[at].box.cursor == .Inherit && t.nodes[at].parent != NONE { at = t.nodes[at].parent.to_u64() }
+    if t.nodes[at].box.cursor == .Inherit { .Arrow } else { t.nodes[at].box.cursor }
+}
+
+fn Tree.cursor_at(t: Tree, x: f32, y: f32) -> Cursor {
+    let i = t.nodes.len()
+    let least = t.blocker(x, y)
+    while i > least + 1 {
+        i -= 1
+        if t.nodes[i].box.cursor != .Inherit && t.nodes[i].touches(x, y) { return t.nodes[i].box.cursor }
+    }
+    t.cursor_of(least)
+}

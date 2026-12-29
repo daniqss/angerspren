@@ -1,0 +1,193 @@
+namespace ui
+
+/// Random numbers without the VM, which can't call FreeType.
+struct Dice { x: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.x ^= d.x << 13
+    d.x ^= d.x >> 7
+    d.x ^= d.x << 17
+    (d.x >> 11) % n
+}
+fn dice(seed: u64) -> Dice { let d = Dice { x: seed * 0x2545_f491 + 0x9e37_79b9 }; for _ in 0..9u64 { let _ = d.roll(2) }; d }
+fn Dice.span(mut d: Dice, lo: i64, hi: i64) -> f32 { (lo + d.roll((hi - lo + 1).to_u64()).to_i64()).to_f32() }
+fn Dice.color(mut d: Dice) -> paint.Color {
+    let a: [u8; 4] = [255, 255, 128, 0]
+    paint.Color { r: (d.roll(4) * 85).to_u8(), g: (d.roll(4) * 85).to_u8(), b: (d.roll(4) * 85).to_u8(), a: a[d.roll(4)] }
+}
+
+@derive(Copy)
+struct Thing { kind: u64, id: u64, x: f32, y: f32, w: f32, h: f32, a: paint.Color, b: paint.Color, r: f32, opacity: f32, clip: bool, inside: u64 }
+
+fn Dice.thing(mut d: Dice, id: u64) -> Thing {
+    let faint: [f32; 4] = [1.0, 1.0, 0.5, 0.0]
+    Thing {
+        kind: d.roll(8), id, x: d.span(-20, 120), y: d.span(-20, 90), w: d.span(0, 70), h: d.span(0, 60)
+        a: d.color(), b: d.color(), r: d.span(0, 20), opacity: faint[d.roll(4)], clip: d.roll(2) == 0, inside: d.roll(3)
+    }
+}
+
+/// Everything that ends up as a drawing operation, some of it moving and some reacting to the pointer.
+fn draw_thing(mut v: View<Say>, t: Thing, image: ImageId, f: TextField) {
+    let spot = Float { x: t.x, y: t.y }
+    let key = "t${t.id}"
+    let hot = v.hovered(key)
+    let gradient = Fill.Accent { from: t.a, via: t.b, to: paint.Color { r: 255, a: 255 } }
+    let x = v.animate("x${t.id}", t.x, 150, .OutCubic)
+    let box = Box {
+        w: .Px(t.w), h: .Px(t.h), float: .Some(Float { x, ..spot }), opacity: t.opacity, clip: t.clip
+        bg: if t.kind == 0 { gradient } else { .Color(if hot { t.b } else { t.a }) }
+        border: if t.kind < 3 { 1.0 } else { 0.0 }, border_color: t.b, radius: paint.Radii { tl: t.r, br: t.r / 2.0 }
+        crop: if t.kind == 1 { Crop { r: at(0.5), t: at(1.0, -9.0) } } else { Crop {} }
+        snap: t.kind != 2
+    }
+    v.stack(key, box) { mut v =>
+        match t.kind {
+            0 | 1 | 2 => for i in 0..t.inside {
+                v.rect("", Box { w: .Px(t.w / 2.0), h: .Px(t.h), bg: .Color(t.b), opacity: 0.7, float: .Some(Float { x: i.to_f32() * 12.0, y: 5.0 }) })
+            }
+            3 => {
+                v.text("Ág fi $key", Text { size: 12.0, w: .Fill, lines: 3, color: if t.inside == 0 { gradient } else { .Color(t.b) }, italic: t.inside == 1, vertical: t.inside == 2 })
+                v.icon("radar", Icon { size: 14.0, color: .Color(t.a), turn: x / 90.0, float: .Some(Float.center()) })
+            }
+            4 => v.image(image, Picture { fit: .Cover, radius: paint.Radii.all(t.r), tint: if t.inside == 0 { gradient } else { .None } })
+            5 => {
+                let segs = [Seg.Move { x: at(0.0), y: at(1.0) }, .Arc { x: at(0.0, 9.0), y: at(1.0, -9.0), r: 9.0, cw: false }, .Line { x: at(0.0, 9.0), y: at(0.0) }, .Line { x: at(1.0), y: at(0.3) }, .Close]
+                v.shape(segs, Shape { fill: t.a, stroke: t.b, width: t.inside.to_f32() })
+            }
+            6 => v.scroll("s", Box { w: .Fill, h: .Fill }, Scroll { bar: .Some(ScrollBar { gap: 8.0, thumb: t.b, hover: t.a, track: t.a }) }) { mut v =>
+                for i in 0..9u64 { v.text("row $i", Text { size: 11.0, color: .Color(t.b) }) }
+            }
+            _ => v.field("f", f, "placeholder", FieldLook { size: 12.0, color: t.b, focused: t.inside == 0 }, .Hi)
+        }
+    }
+    v.on_enter(.In)
+}
+
+fn world_frame(mut s: Stage, scale: f32, now: u64, things: Vec<Thing>, m: Morph, image: ImageId, f: TextField) -> Output needs { paint.Fonts } {
+    s.scene.render(mut s.canvas, mut s.engine, s.images, scale, 130.0, 100.0, now) { mut v =>
+        for t in things { if t.id % 5 != 4 { draw_thing(mut v, t, image, f) } }
+        v.morph("m", m, Box { bg: .Color(paint.Color { b: 90, a: 90 }), dx: 20.0 }) { mut v, page =>
+            v.stack("", Box { w: .Px(60.0), h: .Px(30.0 + 20.0 * page.to_f32()) }) { mut v =>
+                for t in things { if t.id % 5 == 4 { draw_thing(mut v, t, image, f) } }
+            }
+        }
+    }
+}
+
+fn same(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn wander(seed: u64, boxes: bool, steps: u64) -> bool needs { paint.Fonts } {
+    let d = dice(seed)
+    let s = stage()
+    s.scene.boxes = boxes
+    let img = paint.Image { w: 5, h: 4 }
+    for i in 0..20u32 { img.px.push(if i % 3 == 0 { 0 } else { 0xff00_0000 | (i * 0x0c_0705) }) }
+    let image = s.images.add(move img)
+    let scale = [1.0f32, 1.25, 1.5, 2.0][seed % 4]
+    let things: Vec<Thing> = []
+    let next: u64 = 0
+    let now: u64 = 1000
+    let m = Morph.new(0)
+    let f = TextField.new()
+    f.insert("some text")
+    let _ = world_frame(mut s, scale, now, things, m, image, f)
+    for _ in 0..steps {
+        let n = things.len()
+        match d.roll(12) {
+            0 | 1 | 2 => { next += 1; let _ = things.insert(d.roll(n + 1), d.thing(next)) ?? {} }
+            3 => if n > 0 { let _ = things.try_remove(d.roll(n)) }
+            4 => if n > 1 { things.swap(d.roll(n), d.roll(n)) }
+            5 | 6 => if n > 0 { let i = d.roll(n); things[i] = d.thing(things[i].id) }
+            7 => if n > 0 { let i = d.roll(n); things[i].x += 13.0 }
+            8 => s.scene.pointer_move(d.span(0, 130), d.span(0, 100))
+            9 => s.scene.pointer_wheel(d.span(-240, 240), now)
+            10 => m.go(d.roll(2).to_u32(), now)
+            _ => { let _ = f.key(if d.roll(2) == 0 { .Left } else { .Char('w') }, Mods { shift: d.roll(2) == 0 }) }
+        }
+        now += d.roll(90)
+        let _ = world_frame(mut s, scale, now, things, m, image, f)
+        let shown = s.canvas.px.clone()
+        // nothing changed, so nothing is painted
+        if !world_frame(mut s, scale, now, things, m, image, f).damage.is_empty() { return false }
+        s.scene.invalidate()
+        let whole = world_frame(mut s, scale, now, things, m, image, f)
+        if whole.damage.len() != 1 || !same(shown, s.canvas.px) { return false }
+        while s.scene.next_event() is .Some(_) {}
+    }
+    true
+}
+
+test "painting only the damage gives the pixels of painting everything" (seed: u64) {
+    provide { paint.Fonts } { assert wander(seed + 1, true, 150) }
+}
+
+test "the same holds for real glyphs" (seed: u64) {
+    provide { paint.Fonts } { assert wander(seed + 100, false, 60) }
+}
+
+fn blocks(mut s: Stage, a: f32, b: Option<paint.Color>, now: u64) -> Output needs { paint.Fonts } {
+    s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 100.0, 100.0, now) { mut v =>
+        v.rect("a", Box { w: .Px(10.0), h: .Px(10.0), bg: .Color(paint.Color { r: 9, a: 255 }), float: .Some(Float { x: a, y: 0.0 }) })
+        if b is .Some(c) { v.rect("b", Box { w: .Px(10.0), h: .Px(10.0), bg: .Color(c), float: .Some(Float { x: 80.0, y: 80.0 }) }) }
+    }
+}
+
+test "damage is where something was or is now, and nowhere else" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let red = paint.Color { r: 200, a: 255 }
+        assert blocks(mut s, 0.0, .None, 0).damage == [paint.Rect { w: 100.0, h: 100.0 }]
+        assert blocks(mut s, 0.0, .None, 0).damage.is_empty()
+        assert blocks(mut s, 0.0, .Some(red), 0).damage == [paint.Rect { x: 80.0, y: 80.0, w: 10.0, h: 10.0 }]
+        assert blocks(mut s, 5.0, .Some(red), 0).damage == [paint.Rect { w: 15.0, h: 10.0 }]
+        assert blocks(mut s, 5.0, .None, 0).damage == [paint.Rect { x: 80.0, y: 80.0, w: 10.0, h: 10.0 }]
+        assert !s.scene.needs_frame()
+    }
+}
+
+test "layers exist only while something fades as a group" {
+    provide { paint.Fonts } {
+        let s = stage()
+        for (opacity, layers) in [(0.5f32, 1u64), (1.0, 0)] {
+            let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 50.0, 50.0, 0) { mut v =>
+                v.stack("", Box { w: .Fill, h: .Fill, opacity }) { mut v =>
+                    for i in 0..2u64 { v.rect("", Box { w: .Px(20.0), h: .Px(20.0), bg: .Color(paint.Color { g: 255, a: 255 }), dx: i.to_f32() * 10.0 }) }
+                }
+            }
+            assert s.scene.display.layers.len() == layers
+            // where they overlap the back one doesn't shine through
+            assert s.canvas.px[15] == s.canvas.px[5]
+        }
+    }
+}
+
+fn radar(mut s: Stage, turn: f32) -> Output needs { paint.Fonts } {
+    s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 100.0, 100.0, 0) { mut v =>
+        v.icon("radar", Icon { size: 20.0, color: .Color(paint.Color { r: 255, a: 255 }), turn, float: .Some(Float.center()) })
+    }
+}
+
+test "a spinning icon keeps its place and repaints only itself, with nothing left behind" {
+    provide { paint.Fonts } {
+        let s = stage()
+        s.scene.boxes = false
+        s.engine = paint.TextEngine.new(["monospace", "sans", "Material Symbols Rounded", "emoji"])
+        let _ = radar(mut s, 0.0)
+        let still = s.canvas.px.clone()
+        for turn in [0.2f32, 0.45, 0.9] {
+            let out = radar(mut s, turn)
+            assert out.damage.len() == 1 && !same(still, s.canvas.px)
+            let d = out.damage[0]
+            assert d.x > 20.0 && d.y > 20.0 && d.x + d.w < 80.0 && d.y + d.h < 80.0
+            assert radar(mut s, turn).damage.is_empty()
+        }
+        let _ = radar(mut s, 0.0)
+        assert same(still, s.canvas.px)
+    }
+}

@@ -1,0 +1,140 @@
+namespace wayland
+
+/// Just enough of a keymap: a letter with two levels, a dead key, Escape and Shift.
+priv const KEYMAP: str = """
+xkb_keymap {
+xkb_keycodes { minimum = 8; maximum = 255; <ESC> = 9; <AC01> = 38; <AC11> = 48; <LFSH> = 50; };
+xkb_types {
+    type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+    type "ALPHABETIC" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Caps"; };
+};
+xkb_compatibility { interpret Any + AnyOf(all) { action = NoAction(); }; };
+xkb_symbols {
+    key <ESC> { [ Escape ] };
+    key <AC01> { type = "ALPHABETIC", [ a, A ] };
+    key <AC11> { [ dead_acute ] };
+    key <LFSH> { repeat = No, [ Shift_L ] };
+};
+};
+"""
+
+/// Evdev codes of the keys above.
+priv const ESC: u32 = 1
+priv const LETTER_A: u32 = 30
+priv const ACUTE: u32 = 40
+priv const SHIFT: u32 = 42
+
+/// A client whose surface has the keyboard, with the keymap loaded.
+priv fn typing(mut f: Fake) -> (Client, SurfaceId) needs { std.test.Asserts, Xkb, sys.Host } fails { std.os.Errno } {
+    let c = ready(mut f)
+    c.keys.locale = "en_US.UTF-8"
+    let id = mapped(mut f, mut c, BAR, 48, 1080)
+    let fd = sys.memfd("keymap", KEYMAP.len() + 1)?
+    sys.write_at(fd, std.bytes.of_str(KEYMAP), 0)?
+    let k = newest(f, .Keyboard)
+    f.fds = [fd]
+    event(mut f, k, 0, [1, KEYMAP.len().to_u32() + 1])
+    event(mut f, k, 5, [25, 600])
+    event(mut f, k, 1, [1, newest(f, .Surface), 0])
+    talk(mut f, mut c)
+    assert drain(mut c) == [Event.KeyboardEnter { surface: id }]
+    assert c.keys.state != 0
+    (move c, id)
+}
+
+priv fn press(mut f: Fake, code: u32, down: bool) { event(mut f, newest(f, .Keyboard), 3, [2, 0, code, if down { 1 } else { 0 }]) }
+
+/// The text and keysym of each key event waiting.
+priv fn typed(mut c: Client) -> Vec<(str, u32)> needs { Xkb, sys.Host } {
+    let out: Vec<(str, u32)> = []
+    for e in drain(mut c) { if e is .Key { text, keysym, .. } { out.push((text.clone(), keysym)) } }
+    out
+}
+
+test "keys become text with the modifiers that were down" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let (c, id) = typing(mut f)?
+        press(mut f, LETTER_A, true)
+        press(mut f, LETTER_A, false)
+        event(mut f, newest(f, .Keyboard), 4, [2, 1, 0, 0, 0])
+        press(mut f, LETTER_A, true)
+        press(mut f, ESC, true)
+        talk(mut f, mut c)
+        let events = drain(mut c)
+        assert events[0] == .Key { surface: id, code: 38, keysym: 0x61, text: "a", mods: Mods {}, pressed: true, repeat: false }
+        assert events[1] == .Key { surface: id, code: 38, keysym: 0x61, text: "", mods: Mods {}, pressed: false, repeat: false }
+        assert events[2] == .Key { surface: id, code: 38, keysym: 0x41, text: "A", mods: Mods { shift: true }, pressed: true, repeat: false }
+        assert events[3] == .Key { surface: id, code: 9, keysym: KEY_ESCAPE, text: "", mods: Mods { shift: true }, pressed: true, repeat: false }
+    }
+}
+
+test "a held key repeats after the delay, until it is released or the keyboard leaves" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let (c, id) = typing(mut f)?
+        press(mut f, LETTER_A, true)
+        talk(mut f, mut c)
+        assert typed(mut c) == [("a", 0x61u32)] && c.next_deadline() == .Some(1600)
+        // a modifier doesn't repeat, nor does it stop the letter
+        press(mut f, SHIFT, true)
+        talk(mut f, mut c)
+        let _ = drain(mut c)
+        c.tick(1599)
+        assert drain(mut c) == []
+        c.tick(1700)
+        assert drain(mut c) == [Event.Key { surface: id, code: 38, keysym: 0x61, text: "a", mods: Mods {}, pressed: true, repeat: true }]
+        assert c.next_deadline() == .Some(1740)
+        press(mut f, LETTER_A, false)
+        talk(mut f, mut c)
+        let _ = drain(mut c)
+        assert c.next_deadline() == .None
+        press(mut f, LETTER_A, true)
+        event(mut f, newest(f, .Keyboard), 2, [3, newest(f, .Surface)])
+        talk(mut f, mut c)
+        let events = drain(mut c)
+        assert events[1] == .KeyboardLeave { surface: id } && c.next_deadline() == .None
+    }
+}
+
+test "destroying the surface with the keyboard stops its repeats" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let (c, id) = typing(mut f)?
+        press(mut f, LETTER_A, true)
+        talk(mut f, mut c)
+        let _ = drain(mut c)
+        c.destroy(id)
+        assert drain(mut c) == [Event.KeyboardLeave { surface: id }] && c.next_deadline() == .None
+    }
+}
+
+test "a keymap that can't be read or parsed leaves the last one working" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let (c, _) = typing(mut f)?
+        let junk = sys.memfd("junk", 32)?
+        sys.write_at(junk, b"xkb_keymap { nonsense", 0)?
+        let k = newest(f, .Keyboard)
+        f.fds = [junk, 901, 902]
+        event(mut f, k, 0, [1, 32])
+        event(mut f, k, 0, [1, 32])
+        event(mut f, k, 0, [1, std.u32.MAX])
+        press(mut f, LETTER_A, true)
+        talk(mut f, mut c)
+        assert typed(mut c) == [("a", 0x61u32)]
+        assert c.fds_to_close[1..] == [junk, 901, 902]
+    }
+}
+
+test "a dead key waits for the letter it accents" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let (c, _) = typing(mut f)?
+        for code in [ACUTE, LETTER_A, LETTER_A, ACUTE, ESC] { press(mut f, code, true); press(mut f, code, false) }
+        talk(mut f, mut c)
+        let pressed = [text.clone() for (text, _) in typed(mut c)]
+        // each key is a press and a release, and a sequence that leads nowhere types nothing
+        assert pressed == ["", "", "á", "", "a", "", "", "", "", ""]
+    }
+}

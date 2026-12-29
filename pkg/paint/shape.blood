@@ -1,0 +1,99 @@
+/// Coverage of rounded rectangles, and the pixel bounds everything is clipped to.
+namespace paint
+
+/// Whole pixels, `x1` and `y1` exclusive.
+@derive(Copy, Eq, Show)
+priv struct Bounds { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+/// Positions past this are off any screen; it keeps `f32` arithmetic finite and exact enough.
+priv const FAR: f32 = 1_000_000.0
+
+/// `v` made safe to compute with: NaN is 0, infinities are far away.
+priv fn tame(v: f32) -> f32 { if v.is_nan() { 0.0 } else { v.clamp(-FAR, FAR) } }
+
+priv fn unit(v: f32) -> f32 { v.clamp(0.0, 1.0) }
+
+/// A coverage or opacity in 0..=1 as a byte; NaN is 0.
+priv fn byte(v: f32) -> u8 { (v * 255.0 + 0.5).to_u8() }
+
+priv fn edges(r: Rect) -> (f32, f32, f32, f32) {
+    let sane = r.w > 0.0 && r.h > 0.0 && !r.x.is_nan() && !r.y.is_nan()
+    if !sane { return (0.0, 0.0, 0.0, 0.0) }
+    let x = tame(r.x)
+    let y = tame(r.y)
+    // infinite rectangles start at -inf, where adding the width would be NaN
+    (x, y, x + r.w.clamp(0.0, 2.0 * FAR), y + r.h.clamp(0.0, 2.0 * FAR))
+}
+
+/// The pixels a shape spanning these edges can touch, inside the clip.
+priv fn bounds(c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32) -> Bounds {
+    let (cx0, cy0, cx1, cy1) = edges(c.clip)
+    let w = c.w.to_f32()
+    let h = c.h.to_f32()
+    let lo_x = x0.floor().max(cx0.round()).clamp(0.0, w).to_u64()
+    let lo_y = y0.floor().max(cy0.round()).clamp(0.0, h).to_u64()
+    let hi_x = x1.ceil().min(cx1.round()).clamp(0.0, w).to_u64()
+    let hi_y = y1.ceil().min(cy1.round()).clamp(0.0, h).to_u64()
+    Bounds { x0: lo_x, y0: lo_y, x1: std.num.max(lo_x, hi_x), y1: std.num.max(lo_y, hi_y) }
+}
+
+priv fn each(r: Radii, f: f32 -> f32) -> Radii { Radii { tl: f(r.tl), tr: f(r.tr), br: f(r.br), bl: f(r.bl) } }
+
+/// A rounded rectangle by its edges, radii already limited to half the shorter side.
+@derive(Copy)
+priv struct Round { x0: f32, y0: f32, x1: f32, y1: f32, r: Radii }
+
+priv fn round(rect: Rect, radii: Radii) -> Round {
+    let (x0, y0, x1, y1) = edges(rect)
+    let most = (x1 - x0).min(y1 - y0) / 2.0
+    Round { x0, y0, x1, y1, r: each(radii) { x => if x > 0.0 { x.min(most) } else { 0.0 } } }
+}
+
+/// The same shape with every side moved in by `d`, corners staying concentric.
+priv fn inset(s: Round, d: f32) -> Round {
+    Round {
+        x0: s.x0 + d, y0: s.y0 + d, x1: s.x1 - d, y1: s.y1 - d
+        r: each(s.r) { x => (x - d).max(0.0) }
+    }
+}
+
+/// How much of the pixel (x, y) is inside, 0..=1: exact along straight edges, the
+/// distance to the circle in corners.
+@inline
+priv fn cover(s: Round, px: u64, py: u64) -> f32 {
+    let x = px.to_f32() + 0.5
+    let y = py.to_f32() + 0.5
+    let w = unit((x + 0.5).min(s.x1) - (x - 0.5).max(s.x0))
+    let h = unit((y + 0.5).min(s.y1) - (y - 0.5).max(s.y0))
+    let left = x < (s.x0 + s.x1) / 2.0
+    let top = y < (s.y0 + s.y1) / 2.0
+    let r = if top { if left { s.r.tl } else { s.r.tr } } else { if left { s.r.bl } else { s.r.br } }
+    let dx = if left { s.x0 + r - x } else { x - (s.x1 - r) }
+    let dy = if top { s.y0 + r - y } else { y - (s.y1 - r) }
+    if dx <= 0.0 || dy <= 0.0 { return w * h }
+    (w * h).min(unit(r + 0.5 - (dx * dx + dy * dy).sqrt()))
+}
+
+/// How far a corner of radius `r` reaches into the row `dy` beyond its centre before pixels are
+/// fully covered.
+priv fn reach(r: f32, dy: f32) -> f32 {
+    if dy <= 0.0 { return 0.0 }
+    let inner = r - 0.5
+    if dy >= inner { return r }
+    r - (inner * inner - dy * dy).sqrt()
+}
+
+/// Columns of row `y` that are certainly covered whole, limited to `b`. Empty when `start == end`.
+priv fn solid(s: Round, y: u64, b: Bounds) -> (u64, u64) {
+    let top = y.to_f32()
+    if top < s.y0 || top + 1.0 > s.y1 { return (b.x0, b.x0) }
+    let mid = top + 0.5
+    let left = reach(s.r.tl, s.y0 + s.r.tl - mid).max(reach(s.r.bl, mid - (s.y1 - s.r.bl)))
+    let right = reach(s.r.tr, s.y0 + s.r.tr - mid).max(reach(s.r.br, mid - (s.y1 - s.r.br)))
+    // a corner is measured at pixel centres, so it ends up to half a pixel earlier than an edge
+    let from = (s.x0 + left - 0.5).max(s.x0).ceil()
+    let to = (s.x1 - right + 0.5).min(s.x1).floor()
+    let x0 = from.clamp(b.x0.to_f32(), b.x1.to_f32()).to_u64()
+    let x1 = to.clamp(b.x0.to_f32(), b.x1.to_f32()).to_u64()
+    if x0 < x1 { (x0, x1) } else { (b.x0, b.x0) }
+}

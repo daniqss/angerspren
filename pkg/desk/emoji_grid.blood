@@ -1,0 +1,133 @@
+namespace desk
+
+/// The emoji page: sections of emojis as rows to scroll through, and the one selected.
+pub struct EmojiGrid {
+    pub sections: Vec<str> = []
+    pub rows: Vec<EmojiRow> = []
+    /// what every place of the grid holds, as indices of `Emojis.all`
+    pub cells: Vec<u64> = []
+    /// index into `cells`
+    pub selected: u64 = 0
+    priv query: str = ""
+    priv columns: u64 = 1
+}
+
+/// A section's header, or `len` cells from `start`.
+@derive(Copy, Eq, Show)
+pub struct EmojiRow { pub section: u64, pub header: bool = false, pub start: u64 = 0, pub len: u64 = 0 }
+
+/// Pixels a row takes.
+@derive(Copy, Eq, Show)
+pub struct RowHeights { pub header: f32, pub cells: f32 }
+
+/// The material symbol of a section.
+pub fn emoji_section_icon(section: str) -> str {
+    match section {
+        "Recent" => "schedule"
+        "Smileys & Emotion" => "mood"
+        "People & Body" => "emoji_people"
+        "Animals & Nature" => "pets"
+        "Food & Drink" => "restaurant"
+        "Travel & Places" => "flight"
+        "Activities" => "sports_soccer"
+        "Objects" => "lightbulb"
+        "Symbols" => "emoji_symbols"
+        "Flags" => "flag"
+        _ => "category"
+    }
+}
+
+/// An empty page; `update` fills it.
+pub fn EmojiGrid.new() -> EmojiGrid { EmojiGrid {} }
+
+/// Lays out what `query` finds or, without one, the recent emojis and every group. True when the
+/// query changed: the selection is back at the start, and the scroll should be too.
+pub fn EmojiGrid.update(mut g: EmojiGrid, emojis: Emojis, recents: Recents, query: str, columns: u64) -> bool {
+    let wanted = query.trim().clone()
+    let changed = wanted != g.query
+    g.columns = std.num.max(columns, 1)
+    g.sections.clear()
+    g.rows.clear()
+    g.cells.clear()
+    if !wanted.is_empty() {
+        g.add_section("Results", emojis.search(wanted))
+    } else {
+        let recent: Vec<u64> = []
+        for used in recents.used {
+            if emojis.all.find_index({ e => e.text == used }) is .Some(i) { recent.push(i) }
+        }
+        if !recent.is_empty() { g.add_section("Recent", recent) }
+        for group in emojis.groups { g.add_section(group.name, Vec.from_fn(group.len) { i => group.start + i }) }
+    }
+    g.query = wanted
+    g.selected = if changed { 0 } else { std.num.min(g.selected, g.last()) }
+    changed
+}
+
+priv fn EmojiGrid.add_section(mut g: EmojiGrid, name: str, cells: Vec<u64>) {
+    let section = g.sections.len()
+    g.sections.push(name.clone())
+    g.rows.push(EmojiRow { section, header: true })
+    let at: u64 = 0
+    while at < cells.len() {
+        let len = std.num.min(g.columns, cells.len() - at)
+        g.rows.push(EmojiRow { section, start: g.cells.len() + at, len })
+        at += len
+    }
+    g.cells.append_copy(cells)
+}
+
+priv fn EmojiGrid.last(g: EmojiGrid) -> u64 { if g.cells.is_empty() { 0 } else { g.cells.len() - 1 } }
+
+/// The selected emoji, as an index of `Emojis.all`.
+pub fn EmojiGrid.current(g: EmojiGrid) -> Option<u64> { g.cells.get_cloned(g.selected) }
+
+/// Moves the selection sideways, on to other rows, and by whole rows, stopping at both ends.
+pub fn EmojiGrid.move_by(mut g: EmojiGrid, sideways: i32, down: i32) {
+    let to = g.selected.to_i64() + sideways.to_i64() + down.to_i64() * std.num.min(g.columns, 1000).to_i64()
+    g.selected = std.num.clamp(to, 0, g.last().to_i64()).to_u64()
+}
+
+/// The row that shows the selection; keep it in view with `scroll_to`.
+pub fn EmojiGrid.selected_row(g: EmojiGrid) -> Option<u64> {
+    g.rows.find_index { r => g.selected >= r.start && g.selected < r.start + r.len }
+}
+
+/// Where row `row` starts, from the top of the first.
+pub fn EmojiGrid.top(g: EmojiGrid, row: u64, h: RowHeights) -> f32 {
+    let y: f32 = 0.0
+    for i in 0..std.num.min(row, g.rows.len()) { y += g.rows[i].height(h) }
+    y
+}
+
+priv fn EmojiRow.height(r: EmojiRow, h: RowHeights) -> f32 { if r.header { h.header } else { h.cells } }
+
+/// Which row has the pixel `y` below the top of the first.
+pub fn EmojiGrid.row_at(g: EmojiGrid, y: f32, h: RowHeights) -> Option<u64> {
+    let bottom: f32 = 0.0
+    for i in 0..g.rows.len() {
+        bottom += g.rows[i].height(h)
+        if y < bottom { return .Some(i) }
+    }
+    .None
+}
+
+/// The section at the top of the page when scrolled by `scroll`, lit up in the category bar.
+pub fn EmojiGrid.visible_section(g: EmojiGrid, scroll: f32, h: RowHeights) -> u64 {
+    // one pixel in, so that a section just jumped to is the visible one
+    match g.row_at(scroll + 1.0, h) { .Some(row) => g.rows[row].section, .None => 0 }
+}
+
+/// How far to scroll a page `page` pixels tall, now scrolled by `scroll`, to see all of row `row`.
+pub fn EmojiGrid.scroll_to(g: EmojiGrid, row: u64, scroll: f32, page: f32, h: RowHeights) -> f32 {
+    if row >= g.rows.len() { return scroll }
+    let top = g.top(row, h)
+    let bottom = top + g.rows[row].height(h)
+    if top < scroll { top } else if bottom > scroll + page { bottom - page } else { scroll }
+}
+
+/// How far to scroll so that `section` starts the page, if there is enough below it.
+pub fn EmojiGrid.jump(g: EmojiGrid, section: u64, page: f32, h: RowHeights) -> f32 {
+    let row = g.rows.find_index { r => r.header && r.section == section } ?? 0
+    std.num.max(std.num.min(g.top(row, h), g.top(g.rows.len(), h) - page), 0.0)
+}

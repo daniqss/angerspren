@@ -1,0 +1,123 @@
+/// A stand-in shell for live tests: it prints every event, and `live_test.sh` checks what it drew.
+///
+/// A red bar on the left reserves 40 pixels. The global shortcut raises a hidden full screen menu,
+/// which shows a blue card until Escape. Clicking the bar opens a green popup; pressing the right
+/// button on it starts a drag.
+namespace wayland.probe
+
+priv const RED: u32 = 0xffff0000
+priv const GREEN: u32 = 0xff00ff00
+priv const BLUE: u32 = 0xff0000ff
+
+priv const CLOSED: wayland.LayerStyle = wayland.LayerStyle {
+    layer: .Background
+    anchors: wayland.Anchors { top: true, bottom: true, left: true, right: true }
+    exclusive_zone: -1
+}
+
+priv struct Probe {
+    priv client: wayland.Client
+    priv bar: wayland.SurfaceId
+    priv menu: wayland.SurfaceId
+    priv popup: Option<wayland.SurfaceId> = .None
+    priv open: bool = false
+    /// The menu's last configure, to draw it when it opens.
+    priv size: (u32, u32, u32)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { sys.Host, wayland.Xkb, wayland.Pixels } {
+        try { run()?; 0 } catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("probe: errno $code"); 1 } }
+    }
+}
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+/// Runs until the compositor hangs up.
+priv fn run() needs { std.sys.Stdio, std.sys.Env, sys.Host, wayland.Xkb, wayland.Pixels } fails { std.os.Errno } {
+    let socket = wayland.connect()?
+    let c = wayland.Client.new(std.sys.Env.var("LANG") ?? "C")
+    let ready = false
+    while !ready && c.failed.is_none() {
+        turn(mut c, socket)
+        while c.next_event() is .Some(e) { if e is .Ready { ready = true } }
+    }
+    let _ = c.register_shortcut("quickshell", "menu-toggle-launcher", "open the probe's menu")
+    let bar = c.layer_surface(.None, "probe:bar", wayland.LayerStyle {
+        anchors: wayland.Anchors { top: true, bottom: true, left: true }, width: 40, exclusive_zone: 40
+    })
+    c.set_cursor(bar, .Pointer)
+    let menu = c.layer_surface(.None, "probe:menu", CLOSED)
+    c.set_input_region(menu, .Nothing)
+    let p = Probe { client: move c, bar, menu, size: (0, 0, 0) }
+    while p.client.failed.is_none() {
+        while p.client.next_event() is .Some(event) {
+            std.sys.Stdio.eprintln("$event")
+            handle(mut p, event)?
+        }
+        turn(mut p.client, socket)
+    }
+    std.sys.Stdio.eprintln("probe: ${p.client.failed.clone() ?? ""}")
+}
+
+/// Sends what is queued and waits for the compositor or a key repeat.
+priv fn turn(mut c: wayland.Client, socket: i32) needs { sys.Host } {
+    c.flush(socket)
+    let events = if c.tx.is_empty() { sys.POLLIN } else { sys.POLLIN | sys.POLLOUT }
+    let wait: i32 = if c.next_deadline() is .Some(at) { std.num.min(at.saturating_sub(now_ms()), 10000).to_i32() } else { -1 }
+    let ready: Vec<sys.Poll> = [sys.Poll { fd: socket, events, revents: 0 }]
+    sys.poll(mut ready, wait)
+    if ready[0].revents & (sys.POLLIN | sys.POLLHUP | sys.POLLERR) != 0 { c.read_from(socket, now_ms()) }
+    c.tick(now_ms())
+}
+
+priv fn handle(mut p: Probe, event: wayland.Event) needs { sys.Host, wayland.Pixels } fails { std.os.Errno } {
+    match event {
+        .Configure { surface, width, height, scale } => {
+            if surface == p.menu { p.size = (width, height, scale); return draw_menu(mut p)? }
+            fill(mut p.client, surface, width, height, scale, if surface == p.bar { RED } else { GREEN })?
+        }
+        .Shortcut { pressed, .. } => if pressed { set_open(mut p, !p.open)? }
+        .Key { keysym, pressed, .. } => if pressed && keysym == wayland.KEY_ESCAPE { set_open(mut p, false)? }
+        .Button { surface, y, button, pressed, .. } => {
+            if surface != p.bar || !pressed { return }
+            if button == wayland.BUTTON_RIGHT {
+                let icon = p.client.drag_icon(32, 32, 16, 16)
+                fill(mut p.client, icon, 32, 32, 120, GREEN)?
+                let _ = p.client.start_drag(p.bar, ["text/uri-list"], .Some(icon))
+            } else if p.popup.is_none() {
+                let at = wayland.Rect { x: 0, y: y.to_i32(), w: 40, h: 1 }
+                p.popup = p.client.popup(p.bar, wayland.PopupOptions { at, anchor: .Right, gravity: .BottomRight, width: 200, height: 100, grab: true })
+            }
+        }
+        .PopupDone { surface } => { p.client.destroy(surface); p.popup = .None }
+        .DragSend { fd, .. } => { let _ = sys.write(fd, b"file:///tmp/probe\r\n"); sys.close(fd) }
+        _ => {}
+    }
+}
+
+priv fn set_open(mut p: Probe, open: bool) needs { sys.Host, wayland.Pixels } fails { std.os.Errno } {
+    p.open = open
+    p.client.set_style(p.menu, if open { wayland.LayerStyle { layer: .Overlay, keyboard: .Exclusive, ..CLOSED } } else { CLOSED })
+    p.client.set_input_region(p.menu, if open { .Everything } else { .Nothing })
+    draw_menu(mut p)?
+}
+
+/// A card over the middle half of the screen, or nothing.
+priv fn draw_menu(mut p: Probe) needs { sys.Host, wayland.Pixels } fails { std.os.Errno } {
+    if !p.open { return p.client.clear(p.menu)? }
+    let width = wayland.physical(p.size.0, p.size.2)
+    let height = wayland.physical(p.size.1, p.size.2)
+    let pixels = Vec.filled(width.to_u64() * height.to_u64(), 0u32)
+    for y in height / 4..height * 3 / 4 {
+        for x in width / 4..width * 3 / 4 { pixels[y.to_u64() * width.to_u64() + x.to_u64()] = BLUE }
+    }
+    let all = wayland.Rect { x: 0, y: 0, w: width.to_i32(), h: height.to_i32() }
+    let _ = p.client.present(p.menu, pixels, width, height, [all])?
+}
+
+priv fn fill(mut c: wayland.Client, id: wayland.SurfaceId, width: u32, height: u32, scale: u32, color: u32) needs { sys.Host, wayland.Pixels } fails { std.os.Errno } {
+    let w = wayland.physical(width, scale)
+    let h = wayland.physical(height, scale)
+    let _ = c.present(id, Vec.filled(w.to_u64() * h.to_u64(), color), w, h, [])?
+}

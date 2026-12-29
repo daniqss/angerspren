@@ -1,0 +1,75 @@
+namespace desk
+
+test "the vpn is any wireguard interface ip knows" {
+    assert parse_vpn("[{\"ifindex\": 9, \"ifname\": \"home\"}, {}, {\"ifname\": \"\"}, 3, {\"ifname\": \"work\"}]") == ["home", "work"]
+    for none in ["", "[]", "{}", "[", "null"] { assert parse_vpn(none).is_empty() }
+}
+
+test "dictation is off without its file" {
+    provide { std.sys.MemFs } {
+        let d = home()
+        assert Dictation.load(d) == .Off
+        put("/run/user/1/voxtype/state", "recording\n")?
+        assert Dictation.load(d) == .Recording
+    }
+    assert Dictation.parse("stopped") == .Off && Dictation.parse("transcribing") == .Transcribing && Dictation.parse("idle") == .Idle
+}
+
+test "cava's frames become levels, however its output is cut" {
+    let c = Cava.new()
+    assert !c.receive(b"12;1")
+    assert c.receive(b"00;0;999;\n5")
+    assert c.levels == [0.12, 1.0, 0.0, 1.0]
+    assert c.receive(b"0;\n25;75;\n1") && c.levels == [0.25, 0.75]
+    let frames = b"0;50;100;1;2;3;4;5;\n9;8;7;6;5;4;3;2;\n;;x;\n"
+    verify.property(seed: 12, trials: 200) { mut t =>
+        let whole = Cava.new()
+        let cut = Cava.new()
+        let at: u64 = 0
+        while at < frames.len() {
+            let n = std.num.min(t.pick(7), frames.len() - at)
+            cut.receive(frames[at..at + n])
+            at += n
+        }
+        whole.receive(frames)
+        whole.levels == cut.levels
+    }
+}
+
+test "output that isn't cava's neither piles up nor traps" {
+    let c = Cava.new()
+    for _ in 0..100 { c.receive(Vec.filled<u8>(1000, '9')) }
+    assert c.line.len() == MAX_FRAME
+    verify.property(seed: 13, trials: 200) { mut t =>
+        let noise = Cava.new()
+        noise.receive(t.bytes(40))
+        noise.receive(b"\n")
+        noise.levels.find_index { l => l < 0.0 || l > 1.0 }.is_none()
+    }
+}
+
+test "os-release is read like a shell does" {
+    let os = OsRelease.parse("NAME=\"Some OS\"\nID=nixos\nLOGO=\"nix-snow\\$$flake\"\nID_LIKE=x\nbroken\n")
+    assert os == OsRelease { id: "nixos", logo: "nix-snow$$flake" }
+    provide { std.sys.MemFs } {
+        assert OsRelease.load() == OsRelease {}
+        put("/usr/lib/os-release", "ID='arch'")?
+        assert OsRelease.load().id == "arch"
+    }
+}
+
+test "random output of programs and random zone files never trap" {
+    let valid = zone(3600, "CET", "CET-1CEST,M3.5.0,M10.5.0/3")
+    verify.property(seed: 14, trials: 400) { mut t =>
+        let text = ["", "[{\"ifname\":", "ID=\"", "LOGO=\\"][t.pick(4)].clone()
+        text.push(std.text.from_utf8_lossy(t.bytes(12)))
+        let _ = parse_vpn(text)
+        let _ = OsRelease.parse(text)
+        let _ = Dictation.parse(text)
+        let broken = valid.clone()
+        broken[t.pick(broken.len())] = t.pick(256).to_u8()
+        let zone: Option<time.TimeZone> = try time.TimeZone.parse(broken)
+        if move zone is .Some(zone) { let _ = Clock { zone: move zone }.at(std.time.Timestamp { ns: t.draw<i64>() }) }
+        true
+    }
+}

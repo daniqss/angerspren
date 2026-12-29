@@ -1,0 +1,101 @@
+/// The clipboard history, kept by cliphist: how to ask for it and what it answers.
+namespace desk
+
+pub struct Clip {
+    /// cliphist's number for it; digits only, so it's safe in a path
+    pub id: str
+    /// the start of the text, or what cliphist says about an image
+    pub text: str
+    /// `png`, `jpg`, ... for an image, empty for text
+    pub ext: str
+}
+
+pub const CLIPBOARD_LIST: [str; 2] = ["cliphist", "list"]
+pub const CLIPBOARD_WIPE: [str; 2] = ["cliphist", "wipe"]
+
+/// Reads what `CLIPBOARD_LIST` prints, newest first: lines of `id<TAB>preview`. Previews hold any
+/// bytes; what isn't UTF-8 is replaced.
+pub fn parse_clips(output: [u8]) -> Vec<Clip> {
+    let clips: Vec<Clip> = []
+    for line in std.text.from_utf8_lossy(output).lines_views() {
+        let tab = line.find_byte_in(0, line.len(), '\t')
+        if tab == 0 || tab == line.len() { continue }
+        let digits = line.skip_bytes(0) { b => std.text.is_ascii_digit(b) }
+        if digits != tab { continue }
+        let text = line[tab + 1..line.len()].clone()
+        clips.push(Clip { id: line[0..tab].clone(), ext: image_ext(text), text })
+    }
+    clips
+}
+
+priv const IMAGE_PREFIX: str = "[[ binary data "
+
+/// The format in `[[ binary data 52 KiB png 800x600 ]]`, or empty.
+priv fn image_ext(text: str) -> str {
+    if !text.starts_with(IMAGE_PREFIX) { return "" }
+    let ext = ""
+    for word in text[IMAGE_PREFIX.len()..text.len()].words_views() {
+        match word {
+            "png" | "jpg" | "webp" | "gif" | "bmp" => { ext = word.to_owned() }
+            "jpeg" => { ext = "jpg" }
+            _ => {}
+        }
+    }
+    ext
+}
+
+pub fn Clip.is_image(c: Clip) -> bool { !c.ext.is_empty() }
+
+/// `52 KiB png 800x600`, what the row of an image says under its title.
+pub fn Clip.image_details(c: Clip) -> str {
+    let details = std.text.strip_prefix(c.text, IMAGE_PREFIX) ?? c.text.clone()
+    std.text.strip_suffix(details, " ]]") ?? details.clone()
+}
+
+/// Whether the entry has `query` in it, in any case.
+pub fn Clip.matches(c: Clip, query: str) -> bool { std.text.lower(c.text).contains(std.text.lower(query)) }
+
+/// Where an image is decoded to, for its thumbnail, preview and drag and drop. It has the real
+/// extension, so the app it's dropped on knows what it is.
+pub fn Clip.image_path(c: Clip, d: Dirs) -> str { "${d.cache}/angerspren/clipboard/clipboard-${c.id}.${c.ext}" }
+
+/// Decodes an image to `image_path`, unless it's there. The thumbnail and the preview may do it at
+/// once, so the file gets its name when it's whole.
+pub fn Clip.decode_argv(c: Clip, d: Dirs) -> Vec<str> {
+    let script = r#"mkdir -p "$(dirname "$2")" && [ -s "$2" ] || { printf '%s' "$1" | cliphist decode > "$2.$$" && mv "$2.$$" "$2"; }"#
+    ["sh", "-c", script, "sh", c.key(), c.image_path(d)]
+}
+
+/// Puts the entry on the clipboard again.
+pub fn Clip.copy_argv(c: Clip) -> Vec<str> { ["sh", "-c", r#"printf '%s' "$1" | cliphist decode | wl-copy"#, "sh", c.key()] }
+
+/// Removes the entry from the history.
+pub fn Clip.delete_argv(c: Clip) -> Vec<str> { ["sh", "-c", r#"printf '%s' "$1" | cliphist delete"#, "sh", c.key()] }
+
+/// What cliphist needs to know an entry by. The preview after the tab is for people, and may have
+/// bytes no argument can hold.
+priv fn Clip.key(c: Clip) -> str { "${c.id}\t" }
+
+/// Entries marked with ctrl+click, to drag together.
+@derive(Eq, Show)
+pub struct Marks { pub ids: Vec<str> = [] }
+
+/// Marks or unmarks `clip`. The first mark also takes the entry `current`, like file managers do.
+pub fn Marks.toggle(mut m: Marks, clip: Clip, current: Option<str>) {
+    if m.ids.contains(clip.id) {
+        m.ids.retain { id => id != clip.id }
+        return
+    }
+    if m.ids.is_empty() && current is .Some(id) && id != clip.id { m.ids.push(id.clone()) }
+    m.ids.push(clip.id.clone())
+}
+
+/// The `text/uri-list` for dragging `clip`: with every marked image when it's marked, else alone.
+pub fn Marks.drag_uris(m: Marks, clips: Vec<Clip>, clip: Clip, d: Dirs) -> str {
+    if !m.ids.contains(clip.id) { return "${file_uri(clip.image_path(d))}\r\n" }
+    let out = ""
+    for c in clips {
+        if c.is_image() && m.ids.contains(c.id) { out.push("${file_uri(c.image_path(d))}\r\n") }
+    }
+    out
+}

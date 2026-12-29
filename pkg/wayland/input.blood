@@ -1,0 +1,296 @@
+/// The seat: pointer, keyboard focus and drag and drop.
+namespace wayland
+
+/// One scroll axis between two `frame` events.
+@derive(Copy)
+priv struct Scroll {
+    /// 120ths of a notch reported by a wheel.
+    priv notches: i32 = 0
+    /// Touchpad motion not reported yet, in the same unit.
+    priv smooth: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Pointer {
+    priv object: u32 = 0
+    priv device: u32 = 0
+    /// The surface under it, 0 for none.
+    priv focus: u64 = 0
+    /// The serial of the last enter, which setting the cursor needs.
+    priv entered: u32 = 0
+    /// The serial of the last press, which popups and drags need.
+    priv press: u32 = 0
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv across: Scroll = Scroll {}
+    priv down: Scroll = Scroll {}
+}
+
+@derive(Copy)
+priv struct Drag {
+    /// The `wl_data_device`.
+    priv device: u32 = 0
+    /// What is being dragged over `over`.
+    priv offer: u32 = 0
+    priv over: u64 = 0
+    /// Our own drag, 0 when there is none.
+    priv source: u32 = 0
+    priv icon: u64 = 0
+}
+
+/// A wheel turns 15 degrees per notch, and compositors scale touchpad motion to match.
+priv const UNITS_PER_NOTCH: f32 = 15.0
+
+priv fn on_seat(mut c: Client, opcode: u32, mut a: Args) {
+    if opcode != 0 { return }
+    let has = uint(mut a)
+    let seat = c.globals.seat
+    if has & 1 == 0 { drop_pointer(mut c) } else if c.pointer.object == 0 {
+        c.pointer.object = create(mut c, seat, SEAT_GET_POINTER, .Pointer, 0, [])
+        bind_cursor(mut c)
+    }
+    if has & 2 == 0 { drop_keyboard(mut c) } else if c.keyboard == 0 { c.keyboard = create(mut c, seat, SEAT_GET_KEYBOARD, .Keyboard, 0, []) }
+}
+
+priv fn drop_seat(mut c: Client) {
+    drop_pointer(mut c)
+    drop_keyboard(mut c)
+    end_drag(mut c)
+    retire(mut c, c.drag.device, DEVICE_RELEASE)
+    c.drag = Drag {}
+    retire(mut c, c.globals.seat, SEAT_RELEASE)
+    c.globals.seat = 0
+}
+
+priv fn drop_pointer(mut c: Client) {
+    if c.pointer.focus != 0 { emit(mut c, .PointerLeave { surface: SurfaceId { n: c.pointer.focus } }) }
+    retire(mut c, c.pointer.device, CURSOR_DEVICE_DESTROY)
+    retire(mut c, c.pointer.object, POINTER_RELEASE)
+    c.pointer = Pointer {}
+}
+
+priv fn drop_keyboard(mut c: Client) {
+    retire(mut c, c.keyboard, KEYBOARD_RELEASE)
+    c.keyboard = 0
+    unfocus_keyboard(mut c)
+}
+
+priv fn unfocus_keyboard(mut c: Client) {
+    let n = std.mem.replace(mut c.keyboard_focus, 0)
+    if n != 0 { c.steps.push_back(.Unfocus { surface: SurfaceId { n } }) }
+}
+
+// ---- pointer
+
+/// The pointer and the cursor manager arrive in any order.
+priv fn bind_cursor(mut c: Client) {
+    if c.globals.cursors == 0 || c.pointer.object == 0 || c.pointer.device != 0 { return }
+    c.pointer.device = create(mut c, c.globals.cursors, CURSOR_GET_POINTER, .CursorDevice, 0, [c.pointer.object])
+}
+
+priv fn show_cursor(mut c: Client) {
+    let .Some(i) = surface_index(c, c.pointer.focus) else { return }
+    if c.pointer.device == 0 { return }
+    let shape: u32 = match c.surfaces[i].cursor {
+        .Default => 1, .Pointer => 4, .Text => 9, .Copy => 12, .NotAllowed => 15
+        .Grab => 16, .Grabbing => 17, .ColumnResize => 30, .RowResize => 31
+    }
+    request(mut c.tx, c.pointer.device, CURSOR_SET_SHAPE, [c.pointer.entered, shape])
+}
+
+priv fn on_pointer(mut c: Client, opcode: u32, mut a: Args) {
+    match opcode {
+        0 => {
+            c.pointer.entered = uint(mut a)
+            c.pointer.focus = surface_named(c, uint(mut a))
+            c.pointer.x = fixed(mut a)
+            c.pointer.y = fixed(mut a)
+            c.pointer.across = Scroll {}
+            c.pointer.down = Scroll {}
+            show_cursor(mut c)
+        }
+        2 => {
+            let _ = uint(mut a)
+            c.pointer.x = fixed(mut a)
+            c.pointer.y = fixed(mut a)
+        }
+        4 => {
+            let _ = uint(mut a)
+            let vertical = uint(mut a) == 0
+            let motion = fixed(mut a) * 120.0 / UNITS_PER_NOTCH
+            if vertical { c.pointer.down.smooth += motion } else { c.pointer.across.smooth += motion }
+        }
+        // axis_discrete counts whole notches, axis_value120 replaced it
+        8 | 9 => {
+            let vertical = uint(mut a) == 0
+            let notches = std.num.clamp(int(mut a), -1000, 1000) * (if opcode == 8 { 120 } else { 1 })
+            if vertical { c.pointer.down.notches = notches } else { c.pointer.across.notches = notches }
+        }
+        _ => {}
+    }
+    let p = c.pointer
+    if p.focus == 0 { return }
+    let surface = SurfaceId { n: p.focus }
+    match opcode {
+        0 => emit(mut c, .PointerEnter { surface, x: p.x, y: p.y })
+        1 => { c.pointer.focus = 0; emit(mut c, .PointerLeave { surface }) }
+        2 => emit(mut c, .PointerMove { surface, x: p.x, y: p.y })
+        3 => {
+            let serial = uint(mut a)
+            let _ = uint(mut a)
+            let button = uint(mut a)
+            let pressed = uint(mut a) != 0
+            if pressed { c.pointer.press = serial }
+            emit(mut c, .Button { surface, x: p.x, y: p.y, button, pressed, mods: c.mods })
+        }
+        5 => wheel(mut c, surface)
+        _ => {}
+    }
+}
+
+/// A `frame` ends a group of axis events: a wheel reports both notches and motion for the same turn.
+priv fn wheel(mut c: Client, surface: SurfaceId) {
+    let precise = c.pointer.down.notches == 0 && c.pointer.across.notches == 0
+    let dx = take_scroll(mut c.pointer.across, precise)
+    let dy = take_scroll(mut c.pointer.down, precise)
+    if dx != 0 || dy != 0 { emit(mut c, .Wheel { surface, dx, dy, precise }) }
+}
+
+/// Whole 120ths; a slow touchpad keeps the rest for the next frame.
+priv fn take_scroll(mut s: Scroll, precise: bool) -> i32 {
+    if !precise { s.smooth = 0.0; return std.mem.replace(mut s.notches, 0) }
+    let whole = std.num.clamp(s.smooth, -120000.0, 120000.0).to_i32()
+    s.smooth = if whole.to_f32() == s.smooth { 0.0 } else { std.num.clamp(s.smooth - whole.to_f32(), -1.0, 1.0) }
+    whole
+}
+
+// ---- keyboard
+
+priv fn on_keyboard(mut c: Client, opcode: u32, mut a: Args, fd: i32) {
+    match opcode {
+        0 => {
+            // format 1 is an xkb keymap, the only one there is
+            let format = uint(mut a)
+            let size = uint(mut a)
+            if format == 1 { c.steps.push_back(.Keymap { fd, size }) } else { c.fds_to_close.push(fd) }
+        }
+        1 => {
+            let _ = uint(mut a)
+            c.keyboard_focus = surface_named(c, uint(mut a))
+            if c.keyboard_focus != 0 { emit(mut c, .KeyboardEnter { surface: SurfaceId { n: c.keyboard_focus } }) }
+        }
+        2 => unfocus_keyboard(mut c)
+        3 => {
+            for _ in 0..2 { let _ = uint(mut a) }
+            let code = uint(mut a)
+            let pressed = uint(mut a) == 1
+            // xkb counts from 8, as X11 did
+            if c.keyboard_focus == 0 || code > 0xffff { return }
+            c.steps.push_back(.Key { surface: SurfaceId { n: c.keyboard_focus }, code: code + 8, pressed, repeat: false, mods: c.mods, now: c.now })
+        }
+        4 => {
+            let _ = uint(mut a)
+            let depressed = uint(mut a)
+            let latched = uint(mut a)
+            let locked = uint(mut a)
+            // these four sit at the same bits in every keymap
+            let held = depressed | latched
+            c.mods = Mods { shift: held & 1 != 0, ctrl: held & 4 != 0, alt: held & 8 != 0, logo: held & 64 != 0 }
+            c.steps.push_back(.Locks { depressed, latched, locked, group: uint(mut a) })
+        }
+        _ => { let rate = int(mut a); c.steps.push_back(.RepeatInfo { rate, delay: int(mut a) }) }
+    }
+}
+
+// ---- drag and drop
+
+/// The seat and the data device manager arrive in any order.
+priv fn bind_drag(mut c: Client) {
+    if c.globals.data == 0 || c.globals.seat == 0 || c.drag.device != 0 { return }
+    c.drag.device = create(mut c, c.globals.data, DATA_GET_DEVICE, .DataDevice, 0, [c.globals.seat])
+}
+
+/// A surface to `present` an icon in, once, and give to `start_drag`, which then owns it. Its top left
+/// corner starts at `-hot_x, -hot_y` from the pointer.
+pub fn Client.drag_icon(mut c: Client, width: u32, height: u32, hot_x: i32, hot_y: i32) -> SurfaceId {
+    let n = next_number(mut c)
+    let i = add_surface(mut c, n, .Icon, std.num.clamp(width, 1, MAX_SIDE), std.num.clamp(height, 1, MAX_SIDE), 120)
+    c.surfaces[i].configured = true
+    c.surfaces[i].offset = .Some((0 - hot_x, 0 - hot_y))
+    SurfaceId { n }
+}
+
+/// Starts dragging a copy of something from `origin`, offered as `mimes`. Only works while a button
+/// pressed on `origin` is down; from then on the pointer belongs to the drag, so the button's
+/// release never arrives. False when it can't start, and then the icon is destroyed.
+pub fn Client.start_drag(mut c: Client, origin: SurfaceId, mimes: [str], icon: Option<SurfaceId>) -> bool {
+    let from = surface_index(c, origin.n)
+    if c.drag.device == 0 || c.drag.source != 0 || c.pointer.press == 0 || from.is_none() {
+        if icon is .Some(id) { c.destroy(id) }
+        return false
+    }
+    let source = create(mut c, c.globals.data, DATA_CREATE_SOURCE, .DataSource, 0, [])
+    for mime in mimes {
+        let at = begin(mut c.tx, source, SOURCE_OFFER)
+        push_text(mut c.tx, mime)
+        finish(mut c.tx, at)
+    }
+    // copy is the only action offered
+    request(mut c.tx, source, SOURCE_SET_ACTIONS, [1])
+    let picture: u32 = 0
+    if icon is .Some(id) && surface_index(c, id.n) is .Some(i) {
+        picture = c.surfaces[i].object
+        c.drag.icon = id.n
+    }
+    request(mut c.tx, c.drag.device, DEVICE_START_DRAG, [source, c.surfaces[from ?? 0].object, picture, c.pointer.press])
+    c.drag.source = source
+    true
+}
+
+priv fn end_drag(mut c: Client) {
+    retire(mut c, c.drag.source, SOURCE_DESTROY)
+    c.drag.source = 0
+    c.destroy(SurfaceId { n: std.mem.replace(mut c.drag.icon, 0) })
+}
+
+priv fn on_data_source(mut c: Client, opcode: u32, mut a: Args, fd: i32) {
+    match opcode {
+        1 => emit(mut c, .DragSend { mime: text(mut a), fd })
+        2 => { end_drag(mut c); emit(mut c, .DragCancelled) }
+        3 => emit(mut c, .DragDropped)
+        4 => { end_drag(mut c); emit(mut c, .DragFinished) }
+        _ => {}
+    }
+}
+
+/// Other clients' data is never read: offers are only tracked to be destroyed.
+priv fn on_data_device(mut c: Client, opcode: u32, mut a: Args) {
+    match opcode {
+        0 => adopt(mut c, uint(mut a), .DataOffer, false)
+        1 => {
+            let _ = uint(mut a)
+            c.drag.over = surface_named(c, uint(mut a))
+            let x = fixed(mut a)
+            let y = fixed(mut a)
+            drop_offer(mut c, std.mem.replace(mut c.drag.offer, uint(mut a)))
+            if c.drag.over != 0 { emit(mut c, .DragEnter { surface: SurfaceId { n: c.drag.over }, x, y }) }
+        }
+        3 => {
+            let _ = uint(mut a)
+            let x = fixed(mut a)
+            if c.drag.over != 0 { emit(mut c, .DragMove { surface: SurfaceId { n: c.drag.over }, x, y: fixed(mut a) }) }
+        }
+        // a drop we didn't accept is as good as leaving
+        2 | 4 => {
+            let n = std.mem.replace(mut c.drag.over, 0)
+            drop_offer(mut c, std.mem.replace(mut c.drag.offer, 0))
+            if n != 0 { emit(mut c, .DragLeave { surface: SurfaceId { n } }) }
+        }
+        // the clipboard
+        _ => drop_offer(mut c, uint(mut a))
+    }
+}
+
+priv fn drop_offer(mut c: Client, id: u32) {
+    if id >= SERVER_IDS && owner_of(c, id, .DataOffer) is .Some(_) { retire(mut c, id, OFFER_DESTROY) }
+}

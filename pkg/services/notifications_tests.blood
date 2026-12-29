@@ -1,0 +1,124 @@
+namespace services
+
+priv fn notify(replaces: u32, summary: str, move hints: Vec<(str, dbus.Value)>, timeout: i32) -> std.bytes.Bytes {
+    method(":1.3", NOTIFICATIONS_PATH, NOTIFICATIONS, "Notify", [
+        dbus.Value.str("tester"), .U32(replaces), dbus.Value.str("icon"), dbus.Value.str(summary), dbus.Value.str("body")
+        dbus.Value.strs(["yes", "Yes", "no", "No"]), dbus.Value.props(hints), .I32(timeout)
+    ])
+}
+
+test "a notification arrives with everything the app said" {
+    let (s, calls) = session()
+    assert calls.any { m => m.member == "RequestName" && m.str_at(0) == "org.freedesktop.Notifications" }
+    s.receive(notify(0, "Hi", [("urgency", .Byte(2)), ("desktop-entry", dbus.Value.str("app")), ("transient", .Bool(true)), ("image-path", dbus.Value.str("/a.png"))], 1500))
+    assert session_events(mut s) == [.NotificationAdded(1)]
+    let .Some(n) = s.notifications.find(1) else { assert false; return }
+    assert n.app_name == "tester" && n.app_icon == "icon" && n.summary == "Hi" && n.body == "body"
+    assert n.urgency is .Critical && n.desktop_entry == "app" && n.transient && !n.resident && n.image_path == "/a.png"
+    assert n.actions == [Action { key: "yes", label: "Yes" }, Action { key: "no", label: "No" }] && n.duration() == 1500
+    let back = sent(mut s.bus)
+    assert back.len() == 1 && back[0].kind is .Reply && back[0].reply_to == 99 && back[0].dest == ":1.3" && back[0].body == [.U32(1)]
+}
+
+test "a replacement keeps its id and place, an unknown id gets a new one" {
+    let (s, _) = session()
+    s.receive(notify(0, "one", [], -1))
+    s.receive(notify(0, "two", [], 0))
+    let _ = session_events(mut s)
+    s.receive(notify(1, "one again", [], -1))
+    assert session_events(mut s) == [.NotificationReplaced(1)]
+    s.receive(notify(40, "three", [], -1))
+    assert session_events(mut s) == [.NotificationAdded(3)]
+    assert [n.summary.clone() for n in s.notifications.list] == ["one again", "two", "three"]
+    // neither "never" nor "up to you" lasts longer than the default, as in mandra
+    assert s.notifications.list.all { n => n.duration() == 5000 }
+}
+
+test "closing says why, and only once" {
+    let (s, _) = session()
+    for _ in 0..4 { s.receive(notify(0, "n", [], -1)) }
+    let _ = sent(mut s.bus)
+    let _ = session_events(mut s)
+    s.notifications.expire(mut s.bus, 1)
+    s.notifications.dismiss(mut s.bus, 2)
+    s.receive(method(":1.3", NOTIFICATIONS_PATH, NOTIFICATIONS, "CloseNotification", [.U32(3)]))
+    s.notifications.dismiss(mut s.bus, 2)
+    let closed = [(m.i64_at(0), m.i64_at(1)) for m in sent(mut s.bus) if m.is_signal(NOTIFICATIONS, "NotificationClosed")]
+    assert closed == [(1, 1), (2, 2), (3, 3)]
+    assert session_events(mut s) == [.NotificationClosed(1), .NotificationClosed(2), .NotificationClosed(3)]
+    assert s.notifications.list.len() == 1
+}
+
+test "an action is reported and closes its notification unless it is resident" {
+    let (s, _) = session()
+    s.receive(notify(0, "a", [], -1))
+    s.receive(notify(0, "b", [("resident", .Bool(true))], -1))
+    let _ = sent(mut s.bus)
+    s.notifications.invoke(mut s.bus, 1, "yes")
+    s.notifications.invoke(mut s.bus, 2, "no")
+    s.notifications.invoke(mut s.bus, 9, "no")
+    let out = sent(mut s.bus)
+    assert members(out) == ["ActionInvoked", "NotificationClosed", "ActionInvoked"]
+    assert out[0].i64_at(0) == 1 && out[0].str_at(1) == "yes" && out[1].i64_at(1) == 2
+    assert s.notifications.find(1).is_none() && s.notifications.find(2).is_some()
+}
+
+test "the server introduces itself, and refuses what it doesn't have" {
+    let (s, _) = session()
+    for member in ["GetCapabilities", "GetServerInformation", "Frobnicate"] {
+        s.receive(method(":1.3", NOTIFICATIONS_PATH, NOTIFICATIONS, member, []))
+    }
+    s.receive(method(":1.3", NOTIFICATIONS_PATH, INTROSPECTABLE, "Introspect", []))
+    let out = sent(mut s.bus)
+    let .Some(can) = out[0].arg(0) else { assert false; return }
+    assert can.to_strs() == ["persistence", "body", "actions", "icon-static"]
+    assert out[1].body.len() == 4 && out[1].str_at(3) == "1.2"
+    assert out[2].error == "org.freedesktop.DBus.Error.UnknownMethod"
+    assert out[3].str_at(0).contains("a{sv}")
+}
+
+test "the shell posts its own, and they survive a reconnection" {
+    let (s, _) = session()
+    let id = s.notifications.post(mut s.bus, Notification { summary: "Battery Low", urgency: .Critical })
+    assert id == 1 && session_events(mut s) == [.NotificationAdded(1)]
+    s.restart(1000)
+    assert s.notifications.list.len() == 1 && s.tray.items.is_empty()
+}
+
+priv fn image_hint(w: i32, h: i32, stride: i32, channels: i32, move data: Vec<u8>) -> dbus.Value {
+    .Struct([.I32(w), .I32(h), .I32(stride), .Bool(channels == 4), .I32(8), .I32(channels), .Bytes(data)])
+}
+
+test "raw images become RGBA, with row padding skipped" {
+    let rgb = Pixels.from_hint(image_hint(1, 2, 4, 3, [1, 2, 3, 0, 4, 5, 6]))
+    assert rgb == .Some(Pixels { w: 1, h: 2, rgba: [1, 2, 3, 255, 4, 5, 6, 255] })
+    let rgba = Pixels.from_hint(image_hint(2, 1, 8, 4, [1, 2, 3, 4, 5, 6, 7, 8]))
+    assert rgba == .Some(Pixels { w: 2, h: 1, rgba: [1, 2, 3, 4, 5, 6, 7, 8] })
+    let argb = Pixels.from_argb(.Struct([.I32(1), .I32(1), .Bytes([9, 1, 2, 3])]))
+    assert argb == .Some(Pixels { w: 1, h: 1, rgba: [1, 2, 3, 9] })
+}
+
+test "an image whose numbers don't add up is no image" {
+    for bad in [
+        image_hint(1, 2, 4, 3, [1, 2, 3, 0, 4, 5]), image_hint(0, 1, 4, 4, []), image_hint(-1, 1, 4, 4, [1, 2, 3, 4])
+        image_hint(2, 1, 4, 4, [1, 2, 3, 4]), image_hint(1, 1, 4, 5, [1, 2, 3, 4, 5]), image_hint(2147483647, 2147483647, 2147483647, 4, [1])
+        dbus.Value.str("x")
+    ] { assert Pixels.from_hint(bad).is_none() }
+    assert Pixels.from_argb(.Struct([.I32(2), .I32(2), .Bytes([1, 2, 3])])).is_none()
+}
+
+test "the image hints go before the icon data, whichever parses" {
+    let (s, _) = session()
+    s.receive(notify(0, "a", [("icon_data", image_hint(1, 1, 4, 4, [1, 1, 1, 1])), ("image-data", image_hint(1, 1, 4, 4, [2, 2, 2, 2]))], -1))
+    s.receive(notify(0, "b", [("image-data", image_hint(5, 1, 4, 4, [])), ("icon_data", image_hint(1, 1, 4, 4, [3, 3, 3, 3]))], -1))
+    let shown = [if n.image is .Some(p) { p.rgba[0] } else { 0 } for n in s.notifications.list]
+    assert shown == [2, 3]
+}
+
+test "of many sizes the smallest that covers wins, or the biggest" {
+    let sizes = [Pixels { w, h: w, rgba: [] } for w in [16u32, 48, 22, 32]]
+    for (side, want) in [(22u32, 22u32), (23, 32), (1, 16), (64, 48)] {
+        assert best_size(sizes, side) is .Some(p) && p.w == want
+    }
+    assert best_size([], 16).is_none()
+}

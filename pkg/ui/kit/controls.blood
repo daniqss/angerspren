@@ -1,0 +1,208 @@
+/// mandra's shared controls. Each declares one node with the key it's given and leaves it the last one
+/// declared, so reactions go right after: `ui.kit.icon_button(..); v.on_click(msg)`.
+namespace ui.kit
+
+priv fn plain(c: paint.Color) -> ui.Fill { .Color(c) }
+
+/// menu/IconButton.qml
+@derive(Copy)
+pub struct IconButton {
+    pub size: f32 = 34.0
+    pub active: bool = false
+    /// takes no clicks, so it doesn't look like it would
+    pub disabled: bool = false
+    pub color: Option<paint.Color> = .None
+    /// spins the icon, see `ui.Icon.turn`
+    pub turn: f32 = 0.0
+}
+
+/// A round Material Symbol button, filled with the accent when `active`.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, icon: str, b: IconButton) {
+    let bg = if b.active { plain(t.primary) } else if !b.disabled && v.hovered(key) { plain(t.surface_container_highest) } else { ui.Fill.None }
+    let box = ui.Box {
+        w: .Px(b.size), h: .Px(b.size), align: .Center, justify: .Center
+        bg, radius: paint.Radii.all(b.size / 2.0), cursor: if b.disabled { .Inherit } else { .Hand }
+    }
+    v.stack(key, box) { mut v =>
+        let color = if b.active { t.on_primary } else { b.color ?? t.on_surface }
+        v.icon(icon, ui.Icon { size: sizes.ICON_NORMAL, weight: 600, fill: b.active, turn: b.turn, color: .Color(color) })
+    }
+}
+
+/// What a list row starts with.
+@derive(Copy)
+pub enum Leading {
+    None
+    /// a rounded thumbnail
+    Thumbnail { image: ui.ImageId }
+    /// an app icon as it is
+    Icon { image: ui.ImageId }
+    /// a symbol in a round badge; its color defaults to `on_surface`
+    Symbol { color: Option<paint.Color> }
+}
+
+/// menu/ListRow.qml. `symbol` names what `Leading.Symbol` shows.
+@derive(Copy)
+pub struct ListRow {
+    pub title: view str
+    pub subtitle: view str = ""
+    pub leading: Leading = .None
+    pub symbol: view str = ""
+    pub selected: bool = false
+    /// part of a multiple selection
+    pub marked: bool = false
+    pub height: f32 = sizes.MENU_ROW
+}
+
+pub fn list_row<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, r: ListRow) {
+    v.row(key, row_box(mut v, t, key, r)) { mut v => row_content(mut v, t, r) }
+}
+
+/// A list row with more at its right end: `trailing` declares it, 8 pixels apart.
+@inline
+pub fn list_row_with<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, r: ListRow, trailing: (mut ui.View<Msg>) -> ()) {
+    v.row(key, row_box(mut v, t, key, r)) { mut v =>
+        row_content(mut v, t, r)
+        v.row("", ui.Box { gap: 8.0 }) { mut v => trailing(mut v) }
+    }
+}
+
+/// The frame of a list row, for `list_row_with`.
+pub fn row_box<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, r: ListRow) -> ui.Box {
+    let bg = if r.marked { plain(t.secondary_container) }
+        else if r.selected { plain(t.surface_container_highest) }
+        else if v.hovered(key) { plain(t.surface_container_high) }
+        else { ui.Fill.None }
+    ui.Box {
+        w: .Fill, h: .Px(r.height), pad: ui.Insets.xy(10.0, 0.0), gap: 14.0, bg
+        radius: paint.Radii.all(sizes.RADIUS), border: if r.selected { sizes.BORDER } else { 0.0 }
+        border_color: if r.marked { t.primary } else { t.outline_variant }, cursor: .Hand
+    }
+}
+
+/// Leading picture, title and subtitle of a list row, for `list_row_with`.
+pub fn row_content<Msg>(mut v: ui.View<Msg>, t: Theme, r: ListRow) {
+    let size = sizes.MENU_ROW_ICON.min(r.height - 12.0)
+    let box = ui.Box { w: .Px(size), h: .Px(size), align: .Center, justify: .Center }
+    match r.leading {
+        .None => {}
+        .Thumbnail(image) => {
+            let radius = paint.Radii.all(sizes.RADIUS)
+            v.stack("", ui.Box { bg: .Color(t.surface_container_high), radius, ..box }) { mut v => v.image(image, ui.Picture { fit: .Cover, radius }) }
+        }
+        .Icon(image) => v.stack("", box) { mut v => v.image(image, ui.Picture {}) }
+        .Symbol(color) => {
+            let bg = plain(if r.selected { t.surface_bright } else { t.surface_container_high })
+            v.stack("", ui.Box { bg, radius: paint.Radii.all(size / 2.0), ..box }) { mut v =>
+                v.icon(r.symbol, ui.Icon { size: (size * 0.55).round(), color: .Color(color ?? t.on_surface) })
+            }
+        }
+    }
+    v.col("", ui.Box { w: .Fill }) { mut v =>
+        let color = if r.marked { t.on_secondary_container } else { t.on_surface }
+        v.text(r.title, ui.Text { size: sizes.TEXT_MEDIUM, weight: if r.selected { 700 } else { 400 }, color: .Color(color), w: .Fill })
+        if !r.subtitle.is_empty() {
+            let below = if r.marked { t.on_secondary_container } else { t.on_surface_variant }
+            v.text(r.subtitle, ui.Text { size: sizes.TEXT_SMALL, color: .Color(below), w: .Fill })
+        }
+    }
+}
+
+/// menu/SectionHeader.qml, with the space above that its place asks for (6 by default in mandra).
+pub fn section_header<Msg>(mut v: ui.View<Msg>, t: Theme, text: str, pad: ui.Insets) {
+    v.col("", ui.Box { w: .Fill, pad }) { mut v =>
+        v.text(text.upper(), ui.Text { size: sizes.TEXT_SMALL, weight: 700, spacing: 1.0, color: .Color(t.primary), w: .Fill })
+    }
+}
+
+/// common/VolumeSlider.qml
+@derive(Copy)
+pub struct Slider {
+    pub value: f32
+    pub muted: bool = false
+    /// fills from the bottom up
+    pub vertical: bool = false
+    pub thickness: f32 = 14.0
+    pub length: ui.Size = .Fill
+    pub color: Option<paint.Color> = .None
+}
+
+/// A rounded track to drag, click or scroll: `msg` arrives with the value in `Info.value`.
+pub fn volume_slider<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, s: Slider, move msg: Msg) {
+    track(mut v, t, key, s, .Hand)
+    v.on_slide(s.value, s.vertical, move msg)
+}
+
+/// The same track only to look at, such as a battery's.
+pub fn meter<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, s: Slider) { track(mut v, t, key, s, .Inherit) }
+
+priv fn track<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, s: Slider, cursor: ui.Cursor) {
+    let wanted = if s.value.is_nan() { 0.0 } else { s.value.clamp(0.0, 1.0) }
+    let ms = if v.pressed(key) { 0 } else { sizes.ANIM_MS }
+    let radius = paint.Radii.all(s.thickness / 2.0)
+    let bar = ui.Box {
+        w: if s.vertical { .Px(s.thickness) } else { s.length }, h: if s.vertical { s.length } else { .Px(s.thickness) }
+        justify: .End, bg: .Color(t.surface_container_high), radius, cursor
+    }
+    v.stack(key, bar) { mut v =>
+        let part = v.animate("part", wanted, ms, .OutCubic)
+        // never shorter than it's thick, so that its ends stay round
+        let fill = ui.Box { bg: .Color(if s.muted { t.outline } else { s.color ?? t.primary }), radius, ..ui.Box {} }
+        let size = if s.vertical { ui.Box { w: .Fill, h: .Part(part), min_h: s.thickness, ..fill } }
+            else { ui.Box { w: .Part(part), min_w: s.thickness, h: .Fill, ..fill } }
+        if part > 0.0 { v.rect("", size) }
+    }
+}
+
+/// common/NodeVolume.qml
+@derive(Copy)
+pub struct NodeVolume {
+    pub volume: f32
+    pub muted: bool = false
+    /// `volume_up` or `volume_off` when empty
+    pub icon: view str = ""
+    /// the device's name, above the slider
+    pub label: view str = ""
+}
+
+/// An icon that sends `mute`, a slider that sends `slide`, and the percentage.
+pub fn node_volume<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, n: NodeVolume, move mute: Msg, move slide: Msg) {
+    v.row(key, ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        let icon: view str = if !n.icon.is_empty() { n.icon } else if n.muted { "volume_off" } else { "volume_up" }
+        v.stack("mute", ui.Box { w: .Px(sizes.ICON_MEDIUM), cursor: .Hand }) { mut v =>
+            v.icon(icon, ui.Icon { size: sizes.ICON_MEDIUM, weight: 600, color: .Color(if n.muted { t.outline } else { t.on_surface }) })
+        }
+        v.on_click(move mute)
+        v.col("", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            if !n.label.is_empty() { v.text(n.label, ui.Text { size: sizes.TEXT_SMALL, color: .Color(t.on_surface_variant), w: .Fill, lines: 2 }) }
+            volume_slider(mut v, t, "slider", Slider { value: n.volume, muted: n.muted }, move slide)
+        }
+        v.text(percent(n.volume), ui.Text { size: sizes.TEXT_MEDIUM, color: .Color(t.on_surface_variant), w: .Px(30.0), align: .End, own: .End })
+    }
+}
+
+/// `Math.round(x * 100)`
+pub fn percent(x: f32) -> str { "${(x * 100.0 + 0.5).floor().to_i64()}" }
+
+/// menu/SearchField.qml: the frame, the icon and the text. `msg` is the one of `ui.View.field`.
+pub fn search_field<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, f: ui.TextField, placeholder: str, icon: str, focused: bool, move msg: Msg) {
+    let box = ui.Box {
+        w: .Fill, h: .Px(40.0), pad: ui.Insets.xy(12.0, 0.0), gap: 10.0, bg: .Color(t.surface_container_lowest)
+        radius: paint.Radii.all(sizes.RADIUS), border: sizes.BORDER, border_color: if focused { t.primary } else { t.outline_variant }
+    }
+    v.row(key, box) { mut v =>
+        v.icon(icon, ui.Icon { size: sizes.ICON_NORMAL, color: .Color(t.on_surface_variant) })
+        let look = ui.FieldLook {
+            size: sizes.TEXT_MEDIUM, focused, color: t.on_surface, placeholder: t.outline, selection: t.primary, selected: t.on_primary
+        }
+        v.field("text", f, placeholder, look, move msg)
+    }
+}
+
+/// menu/MenuScrollBar.qml, for `ui.Scroll.bar`.
+pub fn Theme.scroll_bar(t: Theme) -> ui.ScrollBar {
+    ui.ScrollBar {
+        width: sizes.MENU_SCROLLBAR, gap: sizes.MENU_SCROLL_GAP, track: t.surface_container_lowest
+        thumb: t.outline_variant, hover: t.outline, press: t.primary
+    }
+}

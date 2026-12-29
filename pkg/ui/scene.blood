@@ -1,0 +1,489 @@
+/// A surface: what it shows, what it remembers between frames, and what the pointer does to it.
+namespace ui
+
+/// Views are redrawn from scratch into the scene whenever the app's state changes; the scene keeps
+/// hover, animations and scrolling, and repaints only what differs.
+///
+/// ```
+/// let out = scene.render(mut canvas, mut engine, images, scale, w, h, now) { mut v => draw(state, mut v) }
+/// // give out.damage to the compositor; if out.animating, render again at the next frame callback
+/// while scene.next_event() is .Some(e) { update(mut state, e.msg, e.info) }
+/// ```
+///
+/// Rendering can produce events too: content that moves under a still pointer enters and leaves it.
+pub struct Scene<Msg> {
+    /// Held modifier keys. Keep it up to date: events carry it.
+    pub mods: Mods
+    /// Shows every character as a box 0.6 em wide on lines 1.2 em high, so that tests can work out
+    /// geometry by hand without fonts.
+    pub boxes: bool
+    priv v: View<Msg>
+    priv display: Display
+    priv events: std.VecDeque<Event<Msg>>
+    priv x: f32
+    priv y: f32
+    /// the pointer is on the surface
+    priv over: bool
+    priv under: Vec<u64>
+    /// hovered nodes that react to it, with the message for when the pointer goes
+    priv inside: Vec<Inside<Msg>>
+    /// nodes with `on_shown` of the last frame
+    priv shown: Vec<u64>
+    priv grab: Option<Grab>
+    priv last: Press
+    /// wheel movement that didn't make a notch yet, and over what
+    priv wheel: f32
+    priv wheel_on: u64
+    priv carets: Vec<Pick>
+    priv dirty: bool
+    priv repaint: bool
+    priv pass: u32
+}
+
+/// What a frame did.
+pub struct Output {
+    /// what changed, in physical pixels; empty when nothing did
+    pub damage: Vec<paint.Rect>
+    /// something moves: render again for the next frame
+    pub animating: bool
+}
+
+struct Inside<Msg> { id: u64, leave: Option<Msg> }
+
+/// A held button. The node keeps getting events wherever the pointer goes.
+@derive(Copy)
+struct Grab {
+    id: u64
+    button: Button
+    x: f32
+    y: f32
+    dragging: bool = false
+    /// can still become a click
+    click: bool = true
+    /// holding a scrollbar's thumb, this far from its top
+    thumb: Option<f32> = .None
+}
+
+@derive(Copy)
+struct Press { id: u64 = 0, button: Button = .Left, at: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, count: u32 = 0 }
+
+/// A place picked in a text field, looked up when fonts are at hand.
+@derive(Copy)
+struct Pick { id: u64, x: f32, presses: u32, mods: Mods }
+
+/// Qt's defaults: two presses this close in time and space are a double click.
+priv const DOUBLE_MS: u64 = 400
+priv const DOUBLE_SLACK: f32 = 5.0
+/// How far a notch scrolls.
+priv const NOTCH: f32 = 72.0
+priv const SLIDE_STEP: f32 = 0.05
+/// Draws a frame may take to settle: hover and list heights are only known after layout.
+priv const MOST_PASSES: u32 = 3
+
+pub fn Scene.new<Msg: std.Clone>() -> Scene<Msg> {
+    Scene<Msg> {
+        mods: Mods {}, boxes: false
+        v: View<Msg> { t: Tree {}, msgs: [] }
+        display: Display {}, events: std.VecDeque.new()
+        x: 0.0, y: 0.0, over: false, under: [], inside: [], shown: [], grab: .None, last: Press {}
+        wheel: 0.0, wheel_on: 0, carets: [], dirty: true, repaint: true, pass: 0
+    }
+}
+
+/// Draws a frame of `w` by `h` logical pixels at `scale`. The canvas is resized to fit, must be the
+/// same one every time, and keeps what didn't change. `draw` may run up to three times, so it must
+/// only read.
+@inline
+pub fn Scene.render<Msg: std.Clone>(
+    mut s: Scene<Msg>, mut canvas: paint.Canvas, mut engine: paint.TextEngine, images: Images
+    scale: f32, w: f32, h: f32, now: u64, draw: (mut View<Msg>) -> ()
+) -> Output needs { paint.Fonts } {
+    s.start(scale, w, h, now)
+    while s.pass < MOST_PASSES {
+        draw(mut s.v)
+        s.built(mut engine)
+    }
+    s.finish(mut canvas, mut engine, images)
+}
+
+/// The size the content would like within a surface of `w` by `h`, for surfaces that fit their
+/// content. Paints nothing. Use a scene of its own, or the one about to be rendered.
+@inline
+pub fn Scene.measure<Msg: std.Clone>(
+    mut s: Scene<Msg>, mut engine: paint.TextEngine, scale: f32, w: f32, h: f32, now: u64, draw: (mut View<Msg>) -> ()
+) -> (f32, f32) needs { paint.Fonts } {
+    s.start(scale, w, h, now)
+    while s.pass < MOST_PASSES {
+        draw(mut s.v)
+        s.built(mut engine)
+    }
+    s.v.t.content_size()
+}
+
+fn Tree.content_size(t: Tree) -> (f32, f32) { (t.want_group(0, 0, .Stack), t.want_group(0, 1, .Stack)) }
+
+fn Scene.start<Msg: std.Clone>(mut s: Scene<Msg>, scale: f32, w: f32, h: f32, now: u64) {
+    s.pass = 0
+    s.v.msgs.clear()
+    s.v.t.boxes = s.boxes
+    s.v.t.begin(w, h, scale, now)
+}
+
+/// Lays out what was just drawn, and has it drawn again if the layout answers a question the view
+/// asked differently: what is hovered, or how many rows fit.
+fn Scene.built<Msg: std.Clone>(mut s: Scene<Msg>, mut engine: paint.TextEngine) needs { paint.Fonts } {
+    s.v.t.close(0)
+    s.v.t.layout(mut engine)
+    let hover = s.hover()
+    let again = (hover && s.v.t.asked) || s.v.t.lists_changed()
+    s.pass += 1
+    if !again || s.pass == MOST_PASSES { s.pass = MOST_PASSES; return }
+    let moving = s.v.t.tracks.moving
+    let (w, h, scale, now) = (s.v.t.w, s.v.t.h, s.v.t.scale, s.v.t.now)
+    s.v.msgs.clear()
+    s.v.t.begin(w, h, scale, now)
+    // a scroll that began in the discarded pass still runs
+    s.v.t.tracks.moving = moving
+}
+
+/// Whether a list turned out to have another height than its rows were chosen for.
+fn Tree.lists_changed(mut t: Tree) -> bool {
+    let changed = false
+    for i in 0..t.scrolls.len() {
+        if !t.scrolls[i].listed || t.scrolls[i].seen != t.tracks.pass { continue }
+        if t.scrolls[i].told is .Some(row) && row != t.scrolls[i].top_row { changed = true }
+        if (t.scrolls[i].view.min(MOST_VIEW) - t.scrolls[i].assumed).abs() > 0.5 { changed = true } else { t.scrolls[i].goal = .None }
+    }
+    changed
+}
+
+fn Scene.finish<Msg: std.Clone>(mut s: Scene<Msg>, mut canvas: paint.Canvas, mut engine: paint.TextEngine, images: Images) -> Output needs { paint.Fonts } {
+    s.pick(mut engine)
+    s.show()
+    s.display.compose(mut s.v.t, mut engine)
+    s.v.t.tracks.sweep()
+    let t = s.v.t.scale
+    let (w, h) = ((s.v.t.w * t).round().min(16384.0).to_u32(), (s.v.t.h * t).round().min(16384.0).to_u32())
+    let areas: Vec<Px> = []
+    if s.repaint || canvas.w != w || canvas.h != h {
+        if canvas.w != w || canvas.h != h { canvas.resize(w, h) }
+        damage(mut areas, Px { x1: w.to_i32(), y1: h.to_i32() })
+        s.repaint = false
+    } else {
+        s.display.changes(mut areas)
+    }
+    s.display.paint(s.v.t, images, mut engine, mut canvas, areas)
+    s.display.remember()
+    s.dirty = false
+    Output { damage: [a.rect() for a in areas], animating: s.v.t.tracks.moving }
+}
+
+/// Makes the next frame repaint everything, for a canvas that lost its content.
+pub fn Scene.invalidate<Msg: std.Clone>(mut s: Scene<Msg>) { s.repaint = true; s.dirty = true }
+
+/// Input changed something the scene itself draws, such as hover: render soon, even if no event came.
+pub fn Scene.needs_frame<Msg: std.Clone>(s: Scene<Msg>) -> bool { s.dirty }
+
+/// Takes the oldest event not handled yet.
+pub fn Scene.next_event<Msg: std.Clone>(mut s: Scene<Msg>) -> Option<Event<Msg>> { s.events.pop_front() }
+
+/// Where a node with a key is, in logical pixels on the surface: for input regions and popups.
+pub fn Scene.rect<Msg: std.Clone>(s: Scene<Msg>, path: str) -> Option<paint.Rect> { s.v.t.place(path_id(path)) }
+
+/// The cursor to show where the pointer is.
+pub fn Scene.cursor<Msg: std.Clone>(s: Scene<Msg>) -> Cursor {
+    if s.v.t.nodes.is_empty() { return .Arrow }
+    if s.grab is .Some(g) && g.thumb is .None && s.v.t.find(g.id) is .Some(i) { return s.v.t.cursor_of(i) }
+    if s.over { s.v.t.cursor_at(s.px(), s.py()) } else { .Arrow }
+}
+
+// ---- scrolling
+
+/// Scrolls a container to `y` pixels from the top of its content.
+pub fn Scene.scroll_to<Msg: std.Clone>(mut s: Scene<Msg>, path: str, y: f32) {
+    let i = s.v.t.scrolled(path_id(path))
+    let (now, smooth) = (s.v.t.now, s.v.t.scrolls[i].smooth)
+    s.v.t.scrolls[i].go(y, now, smooth)
+    s.dirty = true
+}
+
+/// Brings a row of a list into view, or with `top` to the top.
+pub fn Scene.scroll_to_row<Msg: std.Clone>(mut s: Scene<Msg>, path: str, row: u64, top: bool) {
+    let i = s.v.t.scrolled(path_id(path))
+    s.v.t.scrolls[i].goal = .Some(RowGoal { row, top })
+    s.dirty = true
+}
+
+/// Scrolls the container around a node in the next frame so that it can be seen.
+pub fn Scene.scroll_into_view<Msg: std.Clone>(mut s: Scene<Msg>, path: str) {
+    s.v.t.show_ids.push(path_id(path))
+    s.dirty = true
+}
+
+// ---- input
+
+fn Scene.px<Msg: std.Clone>(s: Scene<Msg>) -> f32 { s.x * s.v.t.scale }
+fn Scene.py<Msg: std.Clone>(s: Scene<Msg>) -> f32 { s.y * s.v.t.scale }
+
+/// Details of something happening to node `i`, or to one that's gone.
+fn Scene.info<Msg: std.Clone>(s: Scene<Msg>, what: Happened, i: Option<u64>) -> Info {
+    let r = if i is .Some(at) { s.v.t.nodes[at].r } else { paint.Rect {} }
+    let k = s.v.t.scale
+    Info { what, mods: s.mods, x: s.x - r.x / k, y: s.y - r.y / k, w: r.w / k, h: r.h / k, surface_x: s.x, surface_y: s.y }
+}
+
+fn Scene.send<Msg: std.Clone>(mut s: Scene<Msg>, handler: u64, info: Info) {
+    s.events.push_back(Event<Msg> { msg: s.v.msgs[handler].clone(), info })
+}
+
+/// Works out what the pointer is over, and says whether that changed. A held button keeps things as
+/// they were when it went down.
+fn Scene.hover<Msg: std.Clone>(mut s: Scene<Msg>) -> bool {
+    if s.grab is .Some(_) { return false }
+    s.under.clear()
+    if s.over { s.v.t.under(s.px(), s.py(), mut s.under) }
+    let changed = s.under.len() != s.v.t.hovered.len()
+    for i in 0..s.under.len() { if !changed && s.under[i] != s.v.t.hovered[i] { changed = true } }
+    if changed { std.mem.swap(mut s.under, mut s.v.t.hovered) }
+    let i: u64 = 0
+    while i < s.inside.len() {
+        if s.v.t.hovered.contains(s.inside[i].id) { i += 1; continue }
+        let info = s.info(.Leave, s.v.t.find(s.inside[i].id))
+        if s.inside.try_remove(i) is .Some(gone) && gone.leave is .Some(msg) { s.events.push_back(Event<Msg> { msg: msg.clone(), info }) }
+    }
+    let known = s.inside.len()
+    for h in 0..s.v.t.handlers.len() {
+        let on = s.v.t.handlers[h].on
+        if !(on is .Enter | .Leave) { continue }
+        let node = s.v.t.handlers[h].node.to_u64()
+        let id = s.v.t.nodes[node].id
+        if !s.v.t.hovered.contains(id) { continue }
+        let at = match s.inside.find_index({ x => x.id == id }) {
+            .Some(at) => at
+            .None => { s.inside.push(Inside<Msg> { id, leave: .None }); s.inside.len() - 1 }
+        }
+        // the message to leave with is always the latest one
+        if on is .Leave { s.inside[at].leave = .Some(s.v.msgs[h].clone()) }
+        else if at >= known { s.send(h, s.info(.Enter, .Some(node))) }
+    }
+    if changed { s.dirty = true }
+    changed
+}
+
+/// The pointer is at (x, y), logical pixels on the surface.
+pub fn Scene.pointer_move<Msg: std.Clone>(mut s: Scene<Msg>, x: f32, y: f32) {
+    s.x = tame(x)
+    s.y = tame(y)
+    s.over = true
+    if s.v.t.nodes.is_empty() { return }
+    let .Some(g) = s.grab else { let _ = s.hover(); return }
+    if g.thumb is .Some(from) { s.drag_thumb(g.id, from); return }
+    let .Some(node) = s.v.t.find(g.id) else { return }
+    let far = ((s.x - g.x) * (s.x - g.x) + (s.y - g.y) * (s.y - g.y)).sqrt()
+    for h in 0..s.v.t.handlers.len() {
+        if s.v.t.handlers[h].node.to_u64() != node || g.button != .Left { continue }
+        match s.v.t.handlers[h].on {
+            .Drag(slack) => {
+                if !g.dragging && far < slack { continue }
+                if !g.dragging { s.send(h, s.info(.DragStart, .Some(node))) }
+                s.grab = .Some(Grab { dragging: true, click: g.click && slack == 0.0, ..g })
+                s.send(h, s.info(.Drag, .Some(node)))
+            }
+            .Slide { vertical, .. } => s.slide(h, node, vertical)
+            .Caret => s.carets.push(Pick { id: g.id, x: s.x, presses: 0, mods: s.mods })
+            _ => {}
+        }
+    }
+    if !s.carets.is_empty() { s.dirty = true }
+}
+
+/// The pointer left the surface. A held button stays held: the compositor sends its release.
+pub fn Scene.pointer_leave<Msg: std.Clone>(mut s: Scene<Msg>) {
+    s.over = false
+    if !s.v.t.nodes.is_empty() { let _ = s.hover() }
+}
+
+/// Forgets a held button without a release or a click, because the compositor took the pointer: a
+/// drag to another app started, or the surface lost it.
+pub fn Scene.pointer_cancel<Msg: std.Clone>(mut s: Scene<Msg>) {
+    s.grab = .None
+    s.v.t.pressed = 0
+    s.dirty = true
+    s.pointer_leave()
+}
+
+pub fn Scene.pointer_button<Msg: std.Clone>(mut s: Scene<Msg>, button: Button, down: bool, now: u64) {
+    if s.v.t.nodes.is_empty() { return }
+    if down { s.press(button, now) } else { s.release(button) }
+}
+
+fn Scene.press<Msg: std.Clone>(mut s: Scene<Msg>, button: Button, now: u64) {
+    if s.grab is .Some(_) || !s.over { return }
+    if button == .Left && s.v.t.bar_at(s.px(), s.py()) is .Some(i) { s.press_bar(i); return }
+    let .Some(node) = s.v.t.target(s.px(), s.py()) { on => on.takes(button) } else { return }
+    let id = s.v.t.nodes[node].id
+    let near = (s.x - s.last.x).abs() <= DOUBLE_SLACK && (s.y - s.last.y).abs() <= DOUBLE_SLACK
+    let quick = id == s.last.id && button == s.last.button && near && now.saturating_sub(s.last.at) <= DOUBLE_MS
+    let count = if quick { s.last.count.wrapping_add(1) } else { 1 }
+    s.last = Press { id, button, at: now, x: s.x, y: s.y, count }
+    let g = Grab { id, button, x: s.x, y: s.y }
+    for h in 0..s.v.t.handlers.len() {
+        if s.v.t.handlers[h].node.to_u64() != node { continue }
+        match s.v.t.handlers[h].on {
+            .Press(b) => if b == button { s.send(h, Info { button, ..s.info(.Press, .Some(node)) }) }
+            .DoubleClick => if button == .Left && count % 2 == 0 {
+                g.click = false
+                s.send(h, s.info(.DoubleClick, .Some(node)))
+            }
+            .Drag(slack) => if button == .Left && slack == 0.0 {
+                g.dragging = true
+                s.send(h, s.info(.DragStart, .Some(node)))
+            }
+            .Slide { vertical, .. } => if button == .Left { s.slide(h, node, vertical) }
+            .Caret => if button == .Left { s.carets.push(Pick { id, x: s.x, presses: count, mods: s.mods }) }
+            .Click(_) | .Enter | .Leave | .Wheel | .Shown => {}
+        }
+    }
+    s.grab = .Some(g)
+    s.v.t.pressed = id
+    s.dirty = true
+}
+
+fn Scene.release<Msg: std.Clone>(mut s: Scene<Msg>, button: Button) {
+    let .Some(g) = s.grab else { return }
+    if g.button != button { return }
+    s.grab = .None
+    s.v.t.pressed = 0
+    s.dirty = true
+    if g.thumb is .None && s.v.t.find(g.id) is .Some(node) {
+        let on_it = s.over && s.v.t.target(s.px(), s.py()) { on => on.takes(button) } == .Some(node)
+        for h in 0..s.v.t.handlers.len() {
+            if s.v.t.handlers[h].node.to_u64() != node { continue }
+            match s.v.t.handlers[h].on {
+                .Drag(_) => if g.dragging { s.send(h, s.info(.DragEnd, .Some(node))) }
+                .Click(b) => if b == button && g.click && on_it { s.send(h, Info { button, ..s.info(.Click, .Some(node)) }) }
+                _ => {}
+            }
+        }
+    }
+    let _ = s.hover()
+}
+
+/// The wheel moved by `delta` 120ths of a notch, positive away from the user.
+pub fn Scene.pointer_wheel<Msg: std.Clone>(mut s: Scene<Msg>, delta: f32, now: u64) {
+    if s.v.t.nodes.is_empty() || !s.over { return }
+    let (x, y) = (s.px(), s.py())
+    let target = s.v.t.target(x, y) { on => on is .Wheel | .Slide { .. } }
+    let scroll = s.v.t.scroll_at(x, y)
+    let i = match (target, scroll) {
+        (.Some(a), .Some(b)) => std.num.max(a, b)
+        (.Some(a), .None) => a
+        (.None, .Some(b)) => b
+        (.None, .None) => return
+    }
+    let moved = tame(delta).clamp(-120_000.0, 120_000.0)
+    if target != .Some(i) { s.v.t.wheel(i, moved, now); s.dirty = true; return }
+    let id = s.v.t.nodes[i].id
+    if id != s.wheel_on { s.wheel = 0.0; s.wheel_on = id }
+    s.wheel += moved
+    let steps = (s.wheel / 120.0).trunc()
+    s.wheel -= steps * 120.0
+    for h in 0..s.v.t.handlers.len() {
+        if s.v.t.handlers[h].node.to_u64() != i { continue }
+        let info = Info { delta: moved, steps: steps.to_i32(), ..s.info(.Wheel, .Some(i)) }
+        match s.v.t.handlers[h].on {
+            .Wheel => s.send(h, info)
+            .Slide { value, vertical } => if steps != 0.0 {
+                let next = (value + steps * SLIDE_STEP).clamp(0.0, 1.0)
+                // more notches may come before the app has drawn this one
+                s.v.t.handlers[h].on = .Slide { value: next, vertical }
+                s.send(h, Info { what: .Slide, value: next, ..info })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The topmost container at the point that has something to scroll.
+fn Tree.scroll_at(t: Tree, x: f32, y: f32) -> Option<u64> {
+    let i = t.nodes.len()
+    let least = t.blocker(x, y)
+    while i > least {
+        i -= 1
+        if t.nodes[i].content is .Group(kind) && kind is .Scroll(state) && t.scrolls[state].most() > 0.5 && t.nodes[i].touches(x, y) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whole notches glide, a touchpad's small steps follow the fingers.
+fn Tree.wheel(mut t: Tree, i: u64, delta: f32, now: u64) {
+    let .Group(kind) = t.nodes[i].content else { return }
+    let .Scroll(state) = kind else { return }
+    t.scrolls[state].go(t.scrolls[state].to - delta / 120.0 * NOTCH, now, delta.abs() >= 120.0)
+    t.scrolls[state].limit()
+}
+
+/// A slider's new value for where the pointer is.
+fn Scene.slide<Msg: std.Clone>(mut s: Scene<Msg>, handler: u64, node: u64, vertical: bool) {
+    let info = s.info(.Slide, .Some(node))
+    let at = if vertical { 1.0 - info.y / info.h } else { info.x / info.w }
+    let value = if at.is_nan() { 0.0 } else { at.clamp(0.0, 1.0) }
+    s.v.t.handlers[handler].on = .Slide { value, vertical }
+    s.send(handler, Info { value, ..info })
+}
+
+/// Grabs the thumb, or brings it to where the track was pressed first.
+fn Scene.press_bar<Msg: std.Clone>(mut s: Scene<Msg>, i: u64) {
+    let .Group(kind) = s.v.t.nodes[i].content else { return }
+    let .Scroll(state) = kind else { return }
+    let .Some(both) = s.v.t.bar(i, state) else { return }
+    let thumb = both.1
+    let on_thumb = s.py() >= thumb.y && s.py() < thumb.y + thumb.h
+    let from = if on_thumb { s.py() - thumb.y } else { thumb.h / 2.0 }
+    let id = s.v.t.nodes[i].id
+    s.grab = .Some(Grab { id, button: .Left, x: s.x, y: s.y, thumb: .Some(from) })
+    s.v.t.pressed = mix(id, BAR)
+    s.dirty = true
+    if !on_thumb { s.drag_thumb(id, from) }
+}
+
+fn Scene.drag_thumb<Msg: std.Clone>(mut s: Scene<Msg>, id: u64, from: f32) {
+    let .Some(i) = s.v.t.find(id) else { return }
+    let .Group(kind) = s.v.t.nodes[i].content else { return }
+    let .Scroll(state) = kind else { return }
+    let .Some(both) = s.v.t.bar(i, state) else { return }
+    let room = both.0.h - both.1.h
+    if !(room > 0.0) { return }
+    let part = ((s.py() - from - both.0.y) / room).clamp(0.0, 1.0)
+    s.v.t.scrolls[state].go(part * s.v.t.scrolls[state].most(), s.v.t.now, false)
+    s.dirty = true
+}
+
+/// Tells about nodes that weren't there in the last frame.
+fn Scene.show<Msg: std.Clone>(mut s: Scene<Msg>) {
+    let before = std.mem.take(mut s.shown)
+    for h in 0..s.v.t.handlers.len() {
+        if !(s.v.t.handlers[h].on is .Shown) { continue }
+        let node = s.v.t.handlers[h].node.to_u64()
+        let id = s.v.t.nodes[node].id
+        if !before.contains(id) { s.send(h, s.info(.Shown, .Some(node))) }
+        s.shown.push(id)
+    }
+}
+
+/// Turns places picked in text fields into offsets in their text.
+fn Scene.pick<Msg: std.Clone>(mut s: Scene<Msg>, mut engine: paint.TextEngine) needs { paint.Fonts } {
+    for k in 0..s.carets.len() {
+        let pick = s.carets[k]
+        let .Some(i) = s.v.t.find(pick.id) else { continue }
+        let .Field(f) = s.v.t.nodes[i].content else { continue }
+        let field = s.v.t.fields[f]
+        let x = pick.x * s.v.t.scale - s.v.t.nodes[i].r.x.round() + s.v.t.scrolls[field.state].from
+        let index = s.v.t.caret_at(mut engine, field.text, x, field_font(field.look, s.v.t.scale))
+        let info = Info { index, presses: pick.presses, mods: pick.mods, ..s.info(.Caret, .Some(i)) }
+        for h in 0..s.v.t.handlers.len() {
+            if s.v.t.handlers[h].node.to_u64() == i && s.v.t.handlers[h].on is .Caret { s.send(h, info) }
+        }
+    }
+    s.carets.clear()
+}

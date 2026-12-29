@@ -1,0 +1,106 @@
+/// Where files are: the XDG base directories, ours and mandra's.
+namespace desk
+
+pub struct Dirs {
+    pub home: str
+    /// `$XDG_CONFIG_HOME`
+    pub config: str
+    /// `$XDG_DATA_HOME`
+    pub data: str
+    /// `$XDG_CACHE_HOME`
+    pub cache: str
+    /// `$XDG_RUNTIME_DIR`, or empty
+    pub runtime: str
+    /// every directory shared data is looked up in, `data` first, each once
+    pub data_dirs: Vec<str>
+}
+
+pub fn Dirs.from_env() -> Dirs needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let data = xdg("XDG_DATA_HOME") ?? "$home/.local/share"
+    let data_dirs: Vec<str> = [data.clone()]
+    for dir in (std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share").split(":") {
+        if dir.starts_with("/") && !data_dirs.contains(dir) { data_dirs.push(dir.clone()) }
+    }
+    Dirs {
+        config: xdg("XDG_CONFIG_HOME") ?? "$home/.config"
+        cache: xdg("XDG_CACHE_HOME") ?? "$home/.cache"
+        runtime: xdg("XDG_RUNTIME_DIR") ?? ""
+        data
+        data_dirs
+        home
+    }
+}
+
+/// The spec tells to ignore relative paths.
+priv fn xdg(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name).filter { path => path.starts_with("/") }
+}
+
+/// Where we keep `name` (`launches.json`, `emoji.json`).
+pub fn Dirs.data_file(d: Dirs, name: str) -> str { "${d.data}/angerspren/$name" }
+
+/// Our `name`, or the one mandra left while we have none, so nothing is lost by switching.
+pub fn Dirs.existing_data_file(d: Dirs, name: str) -> str needs { std.sys.Fs } {
+    let ours = d.data_file(name)
+    let mandras = "${d.data}/quickshell/mandra/$name"
+    if !exists(ours) && exists(mandras) { mandras } else { ours }
+}
+
+/// `~/...` and `file://...` to a plain path.
+pub fn Dirs.expand(d: Dirs, path: str) -> str {
+    let plain = if path.starts_with("file://") { percent_decoded(path[7..path.len()]) } else { path.clone() }
+    if plain == "~" || plain.starts_with("~/") { "${d.home}${plain[1..plain.len()]}" } else { plain }
+}
+
+/// `%20` to a space and so on; a `%` that isn't one of those stays.
+priv fn percent_decoded(s: str) -> str {
+    let from: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(from.len())
+    let i: u64 = 0
+    while i < from.len() {
+        if from[i] == '%' && i + 2 < from.len() && hex(from[i + 1]) is .Some(high) && hex(from[i + 2]) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            i += 3
+        } else {
+            out.push_byte(from[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A `file://` URI for a plain path.
+pub fn file_uri(path: str) -> str {
+    let out = "file://"
+    let bytes: [u8] = path
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_hex_u64_upper(b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let letter = std.text.ascii_lower(b)
+    if letter >= 'a' && letter <= 'f' { .Some(letter - 'a' + 10) } else { .None }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The whole file as text, with what isn't UTF-8 replaced. `.None` when it can't be read.
+priv fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    .Some(std.text.from_utf8_lossy(bytes?))
+}
+
+/// Parses `text` as a JSON object; `.None` for anything else.
+priv fn json_object(text: str) -> Option<std.json.Value> {
+    let value: Option<std.json.Value> = try std.json.Value.parse(text)
+    value.filter { v => v.is_object() }
+}

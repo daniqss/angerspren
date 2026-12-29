@@ -1,0 +1,233 @@
+namespace services
+
+priv const WATCH_NAME: str = "org.kde.StatusNotifierWatcher"
+
+/// A session whose bus gave us the watcher's name, or told us to wait in line for it.
+priv fn tray_session(ours: bool) -> (Session, Vec<dbus.Message>) needs { std.test.Asserts } {
+    let (s, calls) = session()
+    let ask = calls.filter { m => m.member == "RequestName" && m.str_at(0) == WATCH_NAME }
+    s.receive(reply(ask[0], dbus.BUS, [.U32(if ours { 1 } else { 2 })]))
+    let next = sent(mut s.bus)
+    (s, next)
+}
+
+priv fn register(mut s: Session, sender: str, given: str) {
+    s.receive(method(sender, WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem", [dbus.Value.str(given)]))
+}
+
+priv fn pixmaps(sides: [i32]) -> dbus.Value {
+    .Array { of: "(iiay)", items: [.Struct([.I32(n), .I32(n), .Bytes(Vec.filled((n * n * 4).to_u64(), 7))]) for n in sides] }
+}
+
+/// What a small Electron-like app answers to GetAll.
+priv fn item_props(icon: str) -> dbus.Value {
+    dbus.Value.props([
+        ("Id", dbus.Value.str("app")), ("Title", dbus.Value.str("App")), ("Status", dbus.Value.str("Active")), ("IconName", dbus.Value.str(icon))
+        ("IconPixmap", pixmaps([16, 32])), ("IconThemePath", dbus.Value.str("/opt/app")), ("ItemIsMenu", .Bool(false)), ("Menu", dbus.Value.path("/Menu"))
+    ])
+}
+
+/// A tray holding one item from `:1.20`, and the calls since.
+priv fn with_item() -> Session needs { std.test.Asserts } {
+    let (s, _) = tray_session(true)
+    register(mut s, ":1.20", "/item")
+    s.receive(reply(call_to(sent(mut s.bus), "GetAll", "/item"), ":1.20", [item_props("app-icon")]))
+    let _ = session_events(mut s)
+    let _ = sent(mut s.bus)
+    s
+}
+
+test "items register by path or by name and show once they describe themselves" {
+    let (s, hello) = tray_session(true)
+    assert members(hello) == ["StatusNotifierHostRegistered"]
+    register(mut s, ":1.20", "/item")
+    register(mut s, ":1.21", "org.kde.StatusNotifierItem-5-1")
+    register(mut s, ":1.21", "org.kde.StatusNotifierItem-5-1")
+    let calls = sent(mut s.bus)
+    assert calls.count({ m => m.member == "GetAll" }) == 2 && calls.count({ m => m.kind is .Reply }) == 3
+    assert [i.address.clone() for i in s.tray.items] == [":1.20/item", "org.kde.StatusNotifierItem-5-1/StatusNotifierItem"]
+    assert session_events(mut s).is_empty() && s.tray.items.all { i => i.hidden() }
+    s.receive(reply(call_to(calls, "GetAll", "/item"), ":1.20", [item_props("app-icon")]))
+    assert session_events(mut s) == [.TrayChanged]
+    let .Some(i) = s.tray.find(":1.20/item") else { assert false; return }
+    assert i.ready && !i.hidden() && i.id == "app" && i.title == "App" && i.theme_path == "/opt/app" && i.has_menu() && !i.only_menu
+    assert i.shown().name == "app-icon" && [p.w for p in i.shown().sizes] == [16, 32]
+}
+
+test "nonsense isn't registered, nor called" {
+    let (s, _) = tray_session(true)
+    for given in ["", "/", "no spaces allowed", "a.b//x", "/bad-path", "org.x/"] { register(mut s, ":1.20", given) }
+    let calls = sent(mut s.bus)
+    // the root is a valid object path, alone or after a name
+    assert calls.count({ m => m.kind is .Error }) == 4 && s.tray.items.len() == 2
+}
+
+test "an item that can't describe itself is dropped" {
+    let (s, _) = tray_session(true)
+    register(mut s, ":1.20", "/item")
+    s.receive(failure(call_to(sent(mut s.bus), "GetAll", "/item")))
+    assert s.tray.items.is_empty() && session_events(mut s).is_empty()
+}
+
+test "a new icon is fetched again, and changes during the fetch aren't lost" {
+    let s = with_item()
+    s.receive(signal(":1.20", "/item", ITEM, "NewIcon", []))
+    s.receive(signal(":1.20", "/item", ITEM, "NewStatus", [dbus.Value.str("Active")]))
+    s.receive(signal(":1.99", "/item", ITEM, "NewIcon", []))
+    let calls = sent(mut s.bus)
+    assert members(calls) == ["GetAll"]
+    s.receive(reply(calls[0], ":1.20", [item_props("spotify-linux-32")]))
+    assert session_events(mut s) == [.TrayChanged] && s.tray.items[0].hidden()
+    let again = sent(mut s.bus)
+    assert members(again) == ["GetAll"]
+    s.receive(reply(again[0], ":1.20", [item_props("spotify-linux-32")]))
+    assert session_events(mut s).is_empty() && sent(mut s.bus).is_empty()
+}
+
+test "attention shows its own icon, if there is one" {
+    let i = TrayItem { address: "a", dest: "a", path: "/", status: .NeedsAttention, icon: Icon { name: "calm" } }
+    assert i.shown().name == "calm"
+    i.attention = Icon { sizes: [Pixels { w: 1, h: 1, rgba: [] }] }
+    assert i.shown().name == "" && i.shown().sizes.len() == 1
+    i.status = .Active
+    assert i.shown().name == "calm"
+    for (path, has) in [("", false), ("/NO_DBUSMENU", false), ("/M", true)] { i.menu_path = path.clone(); assert i.has_menu() == has }
+}
+
+test "an item goes when its app does" {
+    let s = with_item()
+    register(mut s, ":1.21", "org.kde.StatusNotifierItem-5-1")
+    s.receive(owner_changed("org.kde.StatusNotifierItem-5-1", "", ":1.21"))
+    assert s.tray.items.len() == 2
+    s.receive(owner_changed(":1.20", ":1.20", ""))
+    assert s.tray.items.len() == 1 && session_events(mut s) == [.TrayChanged]
+    s.receive(owner_changed("org.kde.StatusNotifierItem-5-1", ":1.21", ""))
+    assert s.tray.items.is_empty()
+    assert members(sent(mut s.bus)).contains("StatusNotifierItemUnregistered")
+}
+
+test "clicks reach the item, and unknown items get none" {
+    let s = with_item()
+    let at = ":1.20/item"
+    s.tray.activate(mut s.bus, at, 3, 4)
+    s.tray.secondary_activate(mut s.bus, at, 0, 0)
+    s.tray.context_menu(mut s.bus, at, 0, 0)
+    s.tray.scroll(mut s.bus, at, -120, false)
+    s.tray.activate(mut s.bus, "gone", 0, 0)
+    let calls = sent(mut s.bus)
+    assert members(calls) == ["Activate", "SecondaryActivate", "ContextMenu", "Scroll"]
+    assert calls[0].dest == ":1.20" && calls[0].path == "/item" && calls[0].i64_at(1) == 4 && calls[0].no_reply
+    assert calls[3].i64_at(0) == -120 && calls[3].str_at(1) == "vertical"
+}
+
+test "the watcher's properties list the items" {
+    let s = with_item()
+    s.receive(method(":1.3", WATCHER_PATH, dbus.PROPERTIES, "Get", [dbus.Value.str(WATCHER), dbus.Value.str("RegisteredStatusNotifierItems")]))
+    s.receive(method(":1.3", WATCHER_PATH, dbus.PROPERTIES, "GetAll", [dbus.Value.str(WATCHER)]))
+    s.receive(method(":1.3", WATCHER_PATH, dbus.PROPERTIES, "Get", [dbus.Value.str(WATCHER), dbus.Value.str("Nope")]))
+    s.receive(method(":1.3", WATCHER_PATH, WATCHER, "RegisterStatusNotifierHost", [dbus.Value.str("x")]))
+    let out = sent(mut s.bus)
+    let .Some(items) = out[0].arg(0) else { assert false; return }
+    let .Some(all) = out[1].arg(0) else { assert false; return }
+    assert items.to_strs() == [":1.20/item"] && all.get_bool("IsStatusNotifierHostRegistered")
+    assert out[2].kind is .Error && out[4].member == "StatusNotifierHostRegistered"
+}
+
+test "behind another watcher we are its host, until its name is ours" {
+    let (s, calls) = tray_session(false)
+    assert members(calls) == ["RegisterStatusNotifierHost", "Get"]
+    s.receive(reply(calls[1], ":1.2", [dbus.Value.variant(dbus.Value.strs([":1.20/item", "junk"]))]))
+    s.receive(signal(":1.2", WATCHER_PATH, WATCHER, "StatusNotifierItemRegistered", [dbus.Value.str("org.b.C")]))
+    assert s.tray.items.len() == 2
+    s.receive(signal(":1.2", WATCHER_PATH, WATCHER, "StatusNotifierItemUnregistered", [dbus.Value.str(":1.20/item")]))
+    assert s.tray.items.len() == 1
+    let _ = sent(mut s.bus)
+    s.receive(owner_changed(WATCH_NAME, ":1.2", ""))
+    s.receive(owner_changed(WATCH_NAME, "", US))
+    assert members(sent(mut s.bus)) == ["StatusNotifierHostRegistered"]
+    register(mut s, ":1.30", "/x")
+    assert s.tray.items.len() == 2 && members(sent(mut s.bus)).contains("StatusNotifierItemRegistered")
+}
+
+priv fn entry(id: i32, move props: Vec<(str, dbus.Value)>, move children: Vec<dbus.Value>) -> dbus.Value {
+    .Struct([.I32(id), dbus.Value.props(props), .Array { of: "v", items: [dbus.Value.variant(c.clone()) for c in children] }])
+}
+
+/// `with_item` with its menu open and loaded.
+priv fn with_menu() -> Session needs { std.test.Asserts } {
+    let s = with_item()
+    s.tray.open_menu(mut s.bus, ":1.20/item")
+    let calls = sent(mut s.bus)
+    assert members(calls) == ["AddMatch", "AboutToShow", "Event"]
+    // an app that never heard of AboutToShow still has a menu
+    s.receive(failure(calls[1]))
+    let layout = call_to(sent(mut s.bus), "GetLayout", "/Menu")
+    assert layout.i64_at(1) == -1
+    s.receive(reply(layout, ":1.20", [.U32(1), entry(0, [("children-display", dbus.Value.str("submenu"))], [
+        entry(1, [("label", dbus.Value.str("_Open__it")), ("icon-name", dbus.Value.str("open")), ("icon-data", .Bytes([1, 2]))], [])
+        entry(2, [("type", dbus.Value.str("separator"))], [])
+        entry(3, [("label", dbus.Value.str("Mute")), ("enabled", .Bool(false)), ("toggle-type", dbus.Value.str("checkmark")), ("toggle-state", .I32(1))], [])
+        entry(4, [("label", dbus.Value.str("More")), ("children-display", dbus.Value.str("submenu"))], [
+            entry(5, [("visible", .Bool(false)), ("toggle-type", dbus.Value.str("radio")), ("toggle-state", .I32(0))], [])
+        ])
+    ])]))
+    s
+}
+
+test "an open menu loads with everything an entry can have" {
+    let s = with_menu()
+    assert session_events(mut s) == [.MenuChanged]
+    let .Some(menu) = s.tray.menu else { assert false; return }
+    let top = menu.root.children.clone()
+    assert menu.loaded && menu.item == ":1.20/item" && [i.id for i in top] == [1, 2, 3, 4]
+    assert top[0].label == "Open_it" && top[0].enabled && top[0].visible && top[0].icon_name == "open" && top[0].icon_png == [1, 2]
+    assert top[1].separator && top[2].label == "Mute" && !top[2].enabled && top[2].toggle is .Check && top[2].checked
+    assert top[3].submenu && top[3].children.len() == 1
+    let inner = top[3].children[0].clone()
+    assert !inner.visible && inner.toggle is .Radio && !inner.checked
+}
+
+test "an open menu follows its app" {
+    let s = with_menu()
+    let _ = session_events(mut s)
+    let updated: dbus.Value = .Array { of: "(ia{sv})", items: [.Struct([.I32(5), dbus.Value.props([("label", dbus.Value.str("Deep")), ("visible", .Bool(true))])])] }
+    let removed: dbus.Value = .Array { of: "(ias)", items: [.Struct([.I32(3), dbus.Value.strs(["enabled", "label", "toggle-type", "toggle-state"])])] }
+    s.receive(signal(":1.20", "/Menu", DBUSMENU, "ItemsPropertiesUpdated", [updated, removed]))
+    assert session_events(mut s) == [.MenuChanged]
+    let .Some(menu) = s.tray.menu else { assert false; return }
+    let (mute, more) = (menu.root.children[2].clone(), menu.root.children[3].clone())
+    assert more.children[0].label == "Deep" && more.children[0].visible && more.label == "More"
+    assert mute.enabled && mute.label == "" && mute.toggle is .None && !mute.checked
+    for _ in 0..3 { s.receive(signal(":1.20", "/Menu", DBUSMENU, "LayoutUpdated", [.U32(2), .I32(0)])) }
+    s.receive(signal(":1.66", "/Menu", DBUSMENU, "LayoutUpdated", [.U32(2), .I32(0)]))
+    let first = sent(mut s.bus)
+    assert members(first) == ["GetLayout"]
+    s.receive(reply(first[0], ":1.20", [.U32(2), entry(0, [], [])]))
+    assert members(sent(mut s.bus)) == ["GetLayout"]
+}
+
+test "clicking, opening a submenu and closing tell the app" {
+    let s = with_menu()
+    s.tray.click(mut s.bus, 1)
+    s.tray.open_submenu(mut s.bus, 4)
+    s.tray.close_menu(mut s.bus)
+    s.tray.click(mut s.bus, 1)
+    s.tray.close_menu(mut s.bus)
+    let calls = sent(mut s.bus)
+    assert members(calls) == ["Event", "AboutToShow", "Event", "Event", "RemoveMatch"]
+    assert [m.str_at(1) for m in calls if m.member == "Event"] == ["clicked", "opened", "closed"]
+    assert calls[0].i64_at(0) == 1 && calls[1].i64_at(0) == 4 && s.tray.menu.is_none()
+}
+
+test "a menu closes with its app" {
+    let s = with_menu()
+    let _ = session_events(mut s)
+    s.receive(owner_changed(":1.20", ":1.20", ""))
+    assert s.tray.menu.is_none() && session_events(mut s) == [.TrayChanged, .MenuChanged]
+}
+
+test "labels lose their mnemonics" {
+    for (raw, want) in [("_File", "File"), ("Save _as", "Save as"), ("a__b", "a_b"), ("___x", "_x"), ("end_", "end_"), ("", ""), ("_ñu", "ñu")] {
+        assert plain_label(raw) == want
+    }
+}

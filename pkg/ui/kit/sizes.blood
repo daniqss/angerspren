@@ -1,0 +1,76 @@
+/// mandra's config/Sizes.qml and the sizes of config/Fonts.qml, in logical pixels and milliseconds.
+/// What follows the compositor (gaps, rounding, border) is in `Window`.
+namespace ui.kit.sizes
+
+pub const RADIUS: f32 = 10.0
+pub const RADIUS_TILE: f32 = 4.0
+pub const RADIUS_SMALL: f32 = 8.0
+pub const BORDER: f32 = 1.0
+pub const ANIM_MS: u64 = 150
+
+/// The compositor's window geometry, from settings.
+@derive(Copy, Eq, Show)
+pub struct Window { pub gaps: f32 = 0.0, pub rounding: f32 = 0.0, pub border: f32 = 0.0 }
+
+/// Radius of the bar's concave corners. Hyprland draws the border outside the rounded window.
+pub fn Window.bar_corner(w: Window) -> f32 { w.gaps + w.rounding + w.border }
+
+pub const WORKSPACE_ICON: f32 = 24.0
+pub const WORKSPACE_ICON_PADDING: f32 = 2.0
+pub const WORKSPACE_SIZE: f32 = 28.0
+pub const WORKSPACE_SPACING: f32 = 6.0
+pub const WORKSPACE_EMPTY_OPACITY: f32 = 0.5
+pub const WORKSPACE_HOVER_OPACITY: f32 = 0.3
+/// How long a drag rests on a workspace before switching to it.
+pub const WORKSPACE_DRAG_MS: u64 = 500
+
+pub const BAR_SIDE_PADDING: f32 = 6.0
+pub const BAR_WIDTH: f32 = 41.0
+pub const BAR_PADDING: f32 = 12.0
+pub const BAR_SPACING: f32 = 14.0
+pub const BAR_GROUP_SPACING: f32 = 6.0
+pub const BAR_SEPARATOR: f32 = 16.0
+pub const BAR_OS_ICON: f32 = 22.0
+pub const BAR_TRAY_ICON: f32 = 16.0
+pub const BAR_TRAY_SPACING: f32 = 10.0
+
+pub const REVEAL_MS: u64 = 280
+/// The fade of a slide runs this many times faster than its movement.
+pub const REVEAL_FADE_SPEED: f32 = 1.6
+pub const MORPH_MS: u64 = 220
+/// Each page fades during this fraction of a morph.
+pub const MORPH_FADE: f32 = 0.3
+
+pub const OSD_FULL_WIDTH: f32 = 340.0
+pub const OSD_FULL_COVER: f32 = 88.0
+pub const OSD_WIDTH: f32 = 68.0
+pub const OSD_SLIDER: f32 = 140.0
+pub const OSD_COVER: f32 = 44.0
+pub const OSD_BANDS: u64 = 8
+
+pub const MENU_WIDTH: f32 = 720.0
+pub const MENU_ROW: f32 = 56.0
+pub const MENU_ROW_ICON: f32 = 38.0
+pub const MENU_SCROLLBAR: f32 = 6.0
+pub const MENU_SCROLL_GAP: f32 = 14.0
+pub const MENU_TAB_BAR: f32 = 56.0
+pub const MENU_PANEL_ROUNDING: f32 = 16.0
+pub const MENU_PAGE_HEIGHT: f32 = 504.0
+pub const MENU_EMOJI_CELL: f32 = 44.0
+
+pub const POPUP_MARGIN: f32 = 20.0
+pub const POPUP_PADDING: f32 = 12.0
+pub const POPUP_CARD_WIDTH: f32 = 320.0
+pub const POPUP_MENU_WIDTH: f32 = 220.0
+
+/// Qt's point sizes 9, 10, 11 and 14 at 96 dpi, which it rounds to whole pixels.
+pub const TEXT_SMALL: f32 = 12.0
+pub const TEXT_WORKSPACE: f32 = 13.0
+pub const TEXT_MEDIUM: f32 = 15.0
+pub const TEXT_LARGE: f32 = 19.0
+
+pub const ICON_SMALL: f32 = 16.0
+pub const ICON_NORMAL: f32 = 20.0
+pub const ICON_MEDIUM: f32 = 22.0
+pub const ICON_LARGE: f32 = 24.0
+pub const ICON_HUGE: f32 = 26.0

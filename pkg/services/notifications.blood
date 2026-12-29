@@ -1,0 +1,141 @@
+/// The org.freedesktop.Notifications server, version 1.2 of the specification.
+namespace services
+
+priv const NOTIFICATIONS: str = "org.freedesktop.Notifications"
+priv const NOTIFICATIONS_PATH: str = "/org/freedesktop/Notifications"
+/// How long a card stays when the app leaves it to us.
+priv const DEFAULT_MS: i64 = 5000
+
+/// Libraries that build calls from introspection can't send an empty list without it.
+priv const NOTIFICATIONS_XML: str = r#"<node><interface name="org.freedesktop.Notifications"><method name="Notify"><arg type="s"/><arg type="u"/><arg type="s"/><arg type="s"/><arg type="s"/><arg type="as"/><arg type="a{sv}"/><arg type="i"/><arg type="u" direction="out"/></method><method name="CloseNotification"><arg type="u"/></method><method name="GetCapabilities"><arg type="as" direction="out"/></method><method name="GetServerInformation"><arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/></method><signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal><signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal></interface></node>"#
+
+@derive(Copy, Eq, Show)
+pub enum Urgency { Low, Normal, Critical }
+
+@derive(Eq, Show)
+pub struct Action { pub key: str, pub label: str }
+
+@derive(Eq, Show)
+pub struct Notification {
+    pub id: u32 = 0
+    pub app_name: str = ""
+    /// An icon name or a path, often `""`; `desktop_entry` may lead to one then.
+    pub app_icon: str = ""
+    pub summary: str = ""
+    pub body: str = ""
+    pub actions: Vec<Action> = []
+    pub urgency: Urgency = .Normal
+    pub desktop_entry: str = ""
+    /// The picture sent along, which goes before `image_path` and `app_icon`.
+    pub image: Option<Pixels> = .None
+    /// A `file://` URL, path or icon name.
+    pub image_path: str = ""
+    pub transient: bool = false
+    /// Stays after an action was used.
+    pub resident: bool = false
+    /// Milliseconds as the app asked: 0 never, negative up to us.
+    pub timeout: i64 = -1
+}
+
+/// How long to show it, in milliseconds. Like mandra, "never" gets the default too.
+pub fn Notification.duration(n: Notification) -> i64 { if n.timeout > 0 { n.timeout } else { DEFAULT_MS } }
+
+pub struct Notifications {
+    /// Oldest first.
+    pub list: Vec<Notification>
+    priv last_id: u32
+}
+
+@derive(Copy)
+priv enum Closed { Expired, Dismissed, Requested }
+
+pub fn Notifications.new() -> Notifications { Notifications { list: [], last_id: 0 } }
+
+/// Waits in line for the name when another server has it.
+pub fn Notifications.start(n: Notifications, mut bus: Bus) { let _ = bus.conn.request_name(NOTIFICATIONS) }
+
+pub fn Notifications.find(n: Notifications, id: u32) -> Option<view Notification> {
+    for i in 0..n.list.len() { if n.list[i].id == id { return .Some(n.list[i]) } }
+    .None
+}
+
+/// Shows one of the shell's own and returns its id.
+pub fn Notifications.post(mut n: Notifications, mut bus: Bus, move note: Notification) -> u32 {
+    n.last_id = if n.last_id == std.u32.MAX { 1 } else { n.last_id + 1 }
+    note.id = n.last_id
+    n.list.push(note)
+    bus.raise(.NotificationAdded(n.last_id))
+    n.last_id
+}
+
+/// The user closed it.
+pub fn Notifications.dismiss(mut n: Notifications, mut bus: Bus, id: u32) { n.close(mut bus, id, .Dismissed) }
+
+/// Its time ran out.
+pub fn Notifications.expire(mut n: Notifications, mut bus: Bus, id: u32) { n.close(mut bus, id, .Expired) }
+
+/// The user picked action `key`, which also closes it unless it is resident.
+pub fn Notifications.invoke(mut n: Notifications, mut bus: Bus, id: u32, key: str) {
+    let .Some(note) = n.find(id) else { return }
+    let resident = note.resident
+    bus.conn.signal(NOTIFICATIONS_PATH, NOTIFICATIONS, "ActionInvoked", [.U32(id), dbus.Value.str(key)])
+    if !resident { n.dismiss(mut bus, id) }
+}
+
+priv fn Notifications.close(mut n: Notifications, mut bus: Bus, id: u32, why: Closed) {
+    if n.find(id).is_none() { return }
+    n.list.retain { x => x.id != id }
+    let code: u32 = match why { .Expired => 1, .Dismissed => 2, .Requested => 3 }
+    bus.conn.signal(NOTIFICATIONS_PATH, NOTIFICATIONS, "NotificationClosed", [.U32(id), .U32(code)])
+    bus.raise(.NotificationClosed(id))
+}
+
+/// Answers a call to the server; `false` when it isn't one.
+pub fn Notifications.serve(mut n: Notifications, mut bus: Bus, m: dbus.Message) -> bool {
+    if m.path != NOTIFICATIONS_PATH { return false }
+    if m.is_call(NOTIFICATIONS, "Notify") {
+        let id = n.notify(mut bus, m)
+        bus.conn.reply(m, [.U32(id)])
+    } else if m.is_call(NOTIFICATIONS, "CloseNotification") {
+        bus.conn.reply(m, [])
+        n.close(mut bus, m.i64_at(0).to_u32(), .Requested)
+    } else if m.is_call(NOTIFICATIONS, "GetCapabilities") {
+        bus.conn.reply(m, [dbus.Value.strs(["persistence", "body", "actions", "icon-static"])])
+    } else if m.is_call(NOTIFICATIONS, "GetServerInformation") {
+        bus.conn.reply(m, [dbus.Value.str(s) for s in ["angerspren", "angerspren", "0.1.0", "1.2"]])
+    } else if m.is_call(INTROSPECTABLE, "Introspect") {
+        bus.conn.reply(m, [dbus.Value.str(NOTIFICATIONS_XML)])
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn Notifications.notify(mut n: Notifications, mut bus: Bus, m: dbus.Message) -> u32 {
+    let hints = if m.arg(6) is .Some(h) { h.to_owned() } else { dbus.Value.props([]) }
+    let flat = if m.arg(5) is .Some(a) { a.to_strs() } else { [] }
+    let image: Option<Pixels> = .None
+    for key in ["image-data", "image_data", "icon_data"] {
+        if image.is_none() && hints.get(key) is .Some(v) { image = Pixels.from_hint(v) }
+    }
+    let path = hints.get_str("image-path")
+    let note = Notification {
+        app_name: m.str_at(0), app_icon: m.str_at(2), summary: m.str_at(3), body: m.str_at(4)
+        // pairs of key and label; a key without a label is dropped
+        actions: [Action { key: flat[i * 2].clone(), label: flat[i * 2 + 1].clone() } for i in 0..flat.len() / 2]
+        urgency: if hints.get("urgency").is_none() { .Normal } else { match hints.get_i64("urgency") { 0 => .Low, 2 => .Critical, _ => .Normal } }
+        desktop_entry: hints.get_str("desktop-entry"), image
+        image_path: if path != "" { path } else { hints.get_str("image_path") }
+        transient: hints.get_bool("transient"), resident: hints.get_bool("resident"), timeout: m.i64_at(7)
+    }
+    let replaces = m.i64_at(1).to_u32()
+    for i in 0..n.list.len() {
+        if n.list[i].id == replaces {
+            note.id = replaces
+            n.list[i] = note
+            bus.raise(.NotificationReplaced(replaces))
+            return replaces
+        }
+    }
+    n.post(mut bus, move note)
+}

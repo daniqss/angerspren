@@ -1,0 +1,127 @@
+namespace desk
+
+/// The pages of the central menu, in the order of their tabs.
+@derive(Copy, Eq, Hash, Show)
+pub enum Page { Launcher, Clipboard, Emoji, Sound, Bluetooth, Power }
+
+pub const PAGES: [Page; 6] = [.Launcher, .Clipboard, .Emoji, .Sound, .Bluetooth, .Power]
+
+/// What shortcuts and scripts call the page.
+pub fn Page.name(p: Page) -> str {
+    match p {
+        .Launcher => "launcher"
+        .Clipboard => "clipboard"
+        .Emoji => "emoji"
+        .Sound => "sound"
+        .Bluetooth => "bluetooth"
+        .Power => "power"
+    }
+}
+
+pub fn Page.from_name(name: str) -> Option<Page> {
+    for p in PAGES {
+        if p.name() == name { return .Some(p) }
+    }
+    .None
+}
+
+/// The material symbol of its tab.
+pub fn Page.icon(p: Page) -> str {
+    match p {
+        .Launcher => "apps"
+        .Clipboard => "content_paste"
+        .Emoji => "mood"
+        .Sound => "volume_up"
+        .Bluetooth => "bluetooth"
+        .Power => "power_settings_new"
+    }
+}
+
+/// Whether typing goes to a search box.
+pub fn Page.has_search(p: Page) -> bool { p == .Launcher || p == .Clipboard || p == .Emoji }
+
+priv fn Page.index(p: Page) -> u64 {
+    for i in 0..PAGES.len() {
+        if PAGES[i] == p { return i }
+    }
+    0
+}
+
+/// Which page the menu is on, and whether it's open.
+@derive(Copy, Eq, Hash, Show)
+pub struct Menu { pub opened: bool = false, pub page: Page = .Launcher }
+
+/// Opens the menu on `page`, or where it was.
+pub fn Menu.open(mut m: Menu, page: Option<Page>) {
+    m.page = page ?? m.page
+    m.opened = true
+}
+
+/// Closes the menu when it's already on `page`, and else goes there.
+pub fn Menu.toggle(mut m: Menu, page: Option<Page>) {
+    if m.opened && (page ?? m.page) == m.page { m.close() } else { m.open(page) }
+}
+
+pub fn Menu.close(mut m: Menu) { m.opened = false }
+
+/// Goes `step` tabs to the right, around the ends.
+pub fn Menu.cycle(mut m: Menu, step: i32) {
+    let count = PAGES.len().to_i64()
+    let to = (m.page.index().to_i64() + step.to_i64() % count + count) % count
+    m.page = PAGES[to.to_u64()]
+}
+
+/// A key press.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    /// xkb keysym
+    pub sym: u32
+    /// xkb keycode, which is 8 more than evdev's
+    pub code: u32 = 0
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub logo: bool = false
+}
+
+priv const ESCAPE: u32 = 0xff1b
+priv const TAB: u32 = 0xff09
+/// What shift+tab gives.
+priv const LEFT_TAB: u32 = 0xfe20
+/// The keycode of the key with a 1 in every layout.
+priv const FIRST_DIGIT: u32 = 10
+
+/// Handles the keys that work on every page: escape, tab, alt+e / alt+b and alt+1 to alt+6, and
+/// plain e / b where there's no search box to type them in. False when the page may have the key.
+pub fn Menu.key(mut m: Menu, k: Key) -> bool {
+    if !m.opened { return false }
+    let plain = !k.ctrl && !k.alt && !k.shift && !k.logo
+    let page_key = k.alt && !k.ctrl && !k.shift || plain && !m.page.has_search()
+    match k.sym {
+        ESCAPE => m.close()
+        TAB => m.cycle(if k.shift { -1 } else { 1 })
+        LEFT_TAB => m.cycle(-1)
+        'e' | 'E' if page_key => m.cycle(1)
+        'b' | 'B' if page_key => m.cycle(-1)
+        _ => {
+            let digit = k.code >= FIRST_DIGIT && k.code - FIRST_DIGIT < PAGES.len().to_u32()
+            if !digit || !page_key || plain { return false }
+            m.page = PAGES[(k.code - FIRST_DIGIT).to_u64()]
+        }
+    }
+    true
+}
+
+/// A button of the power page.
+@derive(Eq, Show)
+pub struct PowerAction { pub name: str, pub icon: str, pub argv: Vec<str> }
+
+pub fn power_actions() -> Vec<PowerAction> {
+    [
+        PowerAction { name: "Power off", icon: "power_settings_new", argv: ["systemctl", "poweroff"] },
+        PowerAction { name: "Reboot", icon: "restart_alt", argv: ["systemctl", "reboot"] },
+        PowerAction { name: "Log out", icon: "logout", argv: ["hyprctl", "dispatch", "hl.dsp.exit()"] },
+        PowerAction { name: "Lock", icon: "lock", argv: ["loginctl", "lock-session"] },
+        PowerAction { name: "Suspend", icon: "bedtime", argv: ["systemctl", "suspend"] },
+    ]
+}

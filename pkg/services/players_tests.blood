@@ -1,0 +1,110 @@
+namespace services
+
+priv const SPOTIFY: str = "org.mpris.MediaPlayer2.spotify"
+
+priv fn track(title: str, art: str) -> dbus.Value {
+    dbus.Value.props([
+        ("xesam:title", dbus.Value.str(title)), ("xesam:album", dbus.Value.str("Album")), ("mpris:artUrl", dbus.Value.str(art))
+        ("xesam:artist", dbus.Value.strs(["A", "B"])), ("xesam:albumArtist", dbus.Value.strs(["C"])), ("mpris:length", .U64(5))
+    ])
+}
+
+priv fn player_props(title: str) -> Vec<(str, dbus.Value)> {
+    [("Metadata", track(title, "http://art")), ("PlaybackStatus", dbus.Value.str("Playing")), ("CanGoNext", .Bool(true)), ("CanGoPrevious", .Bool(false))
+        ("CanPlay", .Bool(true)), ("CanPause", .Bool(true)), ("CanControl", .Bool(true))]
+}
+
+/// Answers the two questions `name` was asked, in `calls`.
+priv fn introduce(mut s: Session, calls: Vec<dbus.Message>, name: str, owner: str, identity: str, title: str) {
+    for m in calls {
+        if m.member != "GetAll" || m.dest != name { continue }
+        s.receive(reply(m, owner, [dbus.Value.props(if m.str_at(0) == MPRIS { [("Identity", dbus.Value.str(identity))] } else { player_props(title) })]))
+    }
+}
+
+priv fn listening(names: [str]) -> (Session, Vec<dbus.Message>) needs { std.test.Asserts } {
+    let (s, calls) = session()
+    s.receive(reply(call_to(calls, "ListNames", ""), dbus.BUS, [dbus.Value.strs(names)]))
+    let next = sent(mut s.bus)
+    (s, next)
+}
+
+test "a player that was already there is followed without announcing its song" {
+    let (s, calls) = listening(["org.freedesktop.DBus", ":1.4", "org.mpris.MediaPlayer2.firefox", SPOTIFY])
+    assert calls.len() == 4
+    introduce(mut s, calls, "org.mpris.MediaPlayer2.firefox", ":1.3", "Firefox", "A video")
+    assert s.players.current().is_none() && session_events(mut s).is_empty()
+    introduce(mut s, calls, SPOTIFY, ":1.4", "Spotify", "Song")
+    assert session_events(mut s) == [.PlayerChanged]
+    let .Some(p) = s.players.current() else { assert false; return }
+    assert p.title == "Song" && p.album == "Album" && p.artist == "A, B" && p.art_url == "http://art" && p.playing()
+    assert p.can_go_next() && !p.can_go_previous() && p.can_toggle()
+}
+
+test "a new song is announced once, a pause or an empty title never" {
+    let (s, calls) = listening([SPOTIFY])
+    introduce(mut s, calls, SPOTIFY, ":1.4", "Spotify", "One")
+    let _ = session_events(mut s)
+    s.receive(changed(":1.4", MPRIS_PATH, MPRIS_PLAYER, [("Metadata", track("Two", "http://art"))]))
+    assert session_events(mut s) == [.PlayerChanged, .TrackChanged]
+    s.receive(changed(":1.4", MPRIS_PATH, MPRIS_PLAYER, [("Metadata", track("Two", "http://art")), ("PlaybackStatus", dbus.Value.str("Playing"))]))
+    assert session_events(mut s).is_empty()
+    s.receive(changed(":1.4", MPRIS_PATH, MPRIS_PLAYER, [("PlaybackStatus", dbus.Value.str("Paused"))]))
+    assert session_events(mut s) == [.PlayerChanged]
+    s.receive(changed(":1.4", MPRIS_PATH, MPRIS_PLAYER, [("Metadata", track("", ""))]))
+    assert session_events(mut s) == [.PlayerChanged]
+    // the same song after the gap counts as new, and so does new art
+    s.receive(changed(":1.4", MPRIS_PATH, MPRIS_PLAYER, [("Metadata", track("Two", "http://art"))]))
+    s.receive(changed(":1.4", MPRIS_PATH, MPRIS_PLAYER, [("Metadata", track("Two", "http://other"))]))
+    assert session_events(mut s) == [.PlayerChanged, .TrackChanged]
+    s.receive(changed(":1.9", MPRIS_PATH, MPRIS_PLAYER, [("Metadata", track("Not Spotify", ""))]))
+    assert session_events(mut s).is_empty()
+}
+
+test "a player that starts later announces its first song, and leaves without a word" {
+    let (s, _) = listening([])
+    s.receive(owner_changed(SPOTIFY, "", ":1.4"))
+    introduce(mut s, sent(mut s.bus), SPOTIFY, ":1.4", "Spotify", "One")
+    assert session_events(mut s) == [.PlayerChanged, .TrackChanged]
+    s.receive(owner_changed(SPOTIFY, ":1.4", ""))
+    assert session_events(mut s) == [.PlayerChanged] && s.players.current().is_none() && s.players.list.is_empty()
+}
+
+test "a player can be recognised by what it calls itself" {
+    let (s, calls) = listening(["org.mpris.MediaPlayer2.instance7"])
+    introduce(mut s, calls, "org.mpris.MediaPlayer2.instance7", ":1.4", "My SPOTIFY client", "One")
+    assert s.players.current().is_some()
+}
+
+test "properties announced without a value are asked for, and the player stays meanwhile" {
+    let (s, calls) = listening([SPOTIFY])
+    introduce(mut s, calls, SPOTIFY, ":1.4", "Spotify", "One")
+    let _ = session_events(mut s)
+    s.receive(signal(":1.4", MPRIS_PATH, dbus.PROPERTIES, "PropertiesChanged", [dbus.Value.str(MPRIS_PLAYER), dbus.Value.props([]), dbus.Value.strs(["Metadata"])]))
+    let ask = sent(mut s.bus)
+    assert members(ask) == ["GetAll"] && s.players.current().is_some() && session_events(mut s).is_empty()
+    s.receive(reply(ask[0], ":1.4", [dbus.Value.props(player_props("Two"))]))
+    assert session_events(mut s) == [.PlayerChanged, .TrackChanged]
+}
+
+test "controls act only when the player allows them" {
+    let (s, calls) = listening([SPOTIFY])
+    s.players.toggle(mut s.bus)
+    introduce(mut s, calls, SPOTIFY, ":1.4", "Spotify", "One")
+    s.players.next(mut s.bus)
+    s.players.previous(mut s.bus)
+    s.players.toggle(mut s.bus)
+    s.receive(changed(":1.4", MPRIS_PATH, MPRIS_PLAYER, [("PlaybackStatus", dbus.Value.str("Paused"))]))
+    s.players.toggle(mut s.bus)
+    s.receive(changed(":1.4", MPRIS_PATH, MPRIS_PLAYER, [("CanControl", .Bool(false))]))
+    s.players.next(mut s.bus)
+    assert members(sent(mut s.bus)) == ["Next", "Pause", "Play"]
+}
+
+test "the artist falls back to the album's, and may be plain text" {
+    let p = Player { name: "x", initial: false, naming: 0, loading: 0 }
+    describe_player(mut p, dbus.Value.props([("Metadata", dbus.Value.props([("xesam:artist", dbus.Value.strs([""])), ("xesam:albumArtist", dbus.Value.strs(["C"]))]))]))
+    assert p.artist == "C"
+    describe_player(mut p, dbus.Value.props([("Metadata", dbus.Value.props([("xesam:artist", dbus.Value.str("Solo"))]))]))
+    assert p.artist == "Solo"
+}

@@ -1,0 +1,104 @@
+namespace hyprland
+
+priv fn events(stream: [u8]) -> Vec<Event> {
+    let e = Events.new()
+    let out: Vec<Event> = []
+    e.receive(stream, mut out)
+    out
+}
+
+test "every event the bar needs is read as hyprland 0.57 writes it" {
+    let got = events("""
+        workspace>>3
+        workspacev2>>3,3
+        createworkspacev2>>name:web,web, and mail
+        destroyworkspacev2>>4,4
+        renameworkspace>>4,four
+        changeworkspaceid>>4,6
+        moveworkspacev2>>5,a,b,HDMI-A-1
+        activespecialv2>>special:magic,special:magic,DP-1
+        activespecialv2>>,,DP-1
+        focusedmonv2>>DP-2,3
+        monitoraddedv2>>1,DP-2,Some, Vendor
+        monitorremoved>>DP-2
+        openwindow>>61493d29f4a0,3,org.app,one, two>>three
+        closewindow>>61493d29f4a0
+        movewindowv2>>61493d29f4a0,4,four
+        windowtitlev2>>61493d29f4a0,a, b
+        activewindow>>org.app,title
+        activewindowv2>>61493d29f4a0
+        activewindowv2>>
+        activelayout>>kb,es
+        configreloaded>>
+
+        """)
+    assert got == [
+        .WorkspaceActive { address: "3", name: "3" },
+        .WorkspaceCreated { address: "name:web", name: "web, and mail" },
+        .WorkspaceDestroyed { address: "4" },
+        .WorkspaceRenamed { address: "4", name: "four" },
+        .WorkspaceRenumbered { from: "4", to: "6" },
+        .WorkspaceMoved { address: "5", monitor: "HDMI-A-1" },
+        .SpecialActive { address: "special:magic", monitor: "DP-1" },
+        .SpecialActive { address: "", monitor: "DP-1" },
+        .MonitorFocused { name: "DP-2", workspace: "3" },
+        .MonitorAdded { id: 1, name: "DP-2" },
+        .MonitorRemoved { name: "DP-2" },
+        .WindowOpened { window: 0x61493d29f4a0, workspace: "3", class: "org.app", title: "one, two>>three" },
+        .WindowClosed { window: 0x61493d29f4a0 },
+        .WindowMoved { window: 0x61493d29f4a0, workspace: "4" },
+        .WindowTitle { window: 0x61493d29f4a0, title: "a, b" },
+        .ActiveClass { class: "org.app" },
+        .WindowActive { window: 0x61493d29f4a0 },
+        .WindowActive { window: 0 },
+        .ConfigReloaded,
+    ]
+}
+
+test "an event with broken data counts as a change we missed" {
+    assert events("closewindow>>xyz\nopenwindow>>\nmonitoraddedv2>>one,DP-1\n") == [.Unreadable, .Unreadable, .Unreadable]
+}
+
+test "a title cut inside a character is still text" {
+    assert events(b"windowtitlev2>>a,\xe4\xb8\n") == [.WindowTitle { window: 10, title: "\u{fffd}" }]
+}
+
+test "an endless line is dropped without growing, and the next one is read" {
+    let e = Events.new()
+    let out: Vec<Event> = []
+    let chunk = Vec.filled<u8>(1000, 'x')
+    for _ in 0..100 { e.receive(chunk, mut out) }
+    assert e.line.len() <= MAX_LINE && out.is_empty()
+    e.receive(b"\nclosewindow>>a\n", mut out)
+    assert out == [.Unreadable, .WindowClosed { window: 10 }]
+}
+
+test "events don't depend on how the stream is cut" {
+    verify.property(seed: 1, trials: 200) { mut t =>
+        let stream = std.bytes.of_str("openwindow>>a1,2,cls,tít\nnoise\nfocusedmonv2>>DP-1,2\nworkspacev2>>2,2\nconfigreloaded>>\n")
+        let whole = events(stream)
+        let e = Events.new()
+        let out: Vec<Event> = []
+        let at: u64 = 0
+        while at < stream.len() {
+            let n = std.num.min(t.pick(12), stream.len() - at)
+            e.receive(stream[at..at + n], mut out)
+            at += n
+        }
+        out == whole
+    }
+}
+
+test "random bytes never trap" {
+    let names = ["openwindow>>", "movewindowv2>>", "workspacev2>>", "monitoraddedv2>>", "activewindowv2>>", "moveworkspacev2>>", ""]
+    verify.property(seed: 2, trials: 500) { mut t =>
+        let line = std.bytes.of_str(names[t.pick(names.len())])
+        line.push_bytes(t.bytes(60))
+        line.push_byte('\n')
+        let s = State.new()
+        for e in events(line) { s.apply(e.clone()) }
+        let reply = t.bytes(60)
+        s.load(reply)
+        true
+    }
+}

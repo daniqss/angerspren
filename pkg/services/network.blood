@@ -1,0 +1,185 @@
+/// What the bar shows of NetworkManager: the wifi network in use and whether a cable is.
+namespace services
+
+priv const NM: str = "org.freedesktop.NetworkManager"
+priv const NM_PATH: str = "/org/freedesktop/NetworkManager"
+priv const NM_DEVICE: str = "org.freedesktop.NetworkManager.Device"
+priv const NM_WIRELESS: str = "org.freedesktop.NetworkManager.Device.Wireless"
+priv const NM_AP: str = "org.freedesktop.NetworkManager.AccessPoint"
+
+@derive(Eq, Show)
+pub struct AccessPoint {
+    pub ssid: str = ""
+    /// 0 to 100.
+    pub strength: i64 = 0
+    pub secure: bool = false
+}
+
+/// The Material symbol for how well it is received.
+pub fn AccessPoint.icon(a: AccessPoint) -> str {
+    if a.strength >= 75 { "signal_wifi_4_bar" }
+        else if a.strength >= 50 { "network_wifi_3_bar" }
+        else if a.strength >= 25 { "network_wifi_2_bar" }
+        else { "signal_wifi_statusbar_null" }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DeviceKind { Other, Wired, Wifi }
+
+@derive(Eq, Show)
+priv struct NetDevice {
+    path: str
+    kind: DeviceKind = .Other
+    connected: bool = false
+    loading: u32
+}
+
+pub struct Network {
+    pub wifi_enabled: bool
+    /// The network the first wifi device is on.
+    pub active: Option<AccessPoint>
+    /// Whether any cable is connected.
+    pub ethernet: bool
+    priv devices: Vec<NetDevice>
+    /// The access point we follow, `""` for none, and what it last said.
+    priv point: str
+    priv known: Option<AccessPoint>
+    priv loading: u32
+    priv point_loading: u32
+    /// The first wifi device, and the request for its access point.
+    priv wifi: str
+    priv wifi_loading: u32
+}
+
+pub fn Network.new() -> Network {
+    Network {
+        wifi_enabled: false, active: .None, ethernet: false, devices: [], point: "", known: .None, loading: 0, point_loading: 0
+        wifi: "", wifi_loading: 0
+    }
+}
+
+/// Mandra hides the indicator without a connection.
+pub fn Network.connected(n: Network) -> bool { n.ethernet || n.active.is_some() }
+
+pub fn Network.icon(n: Network) -> str {
+    if n.ethernet { return "lan" }
+    if n.active is .Some(a) { a.icon() } else { "signal_wifi_statusbar_not_connected" }
+}
+
+pub fn Network.label(n: Network) -> str {
+    if n.ethernet { return "Wired" }
+    if n.active is .Some(a) { a.ssid.clone() } else { "" }
+}
+
+pub fn Network.toggle_wifi(n: Network, mut bus: Bus) {
+    bus.conn.set_property(NM, NM_PATH, NM, "WirelessEnabled", .Bool(!n.wifi_enabled))
+}
+
+pub fn Network.start(mut n: Network, mut bus: Bus) {
+    let changes = "type='signal',sender='$NM',interface='${dbus.PROPERTIES}',member='PropertiesChanged'"
+    // not everything under the path: every access point in range reports its strength all the time
+    bus.conn.add_match("$changes,path='$NM_PATH'")
+    bus.conn.add_match("$changes,arg0='$NM_DEVICE'")
+    bus.conn.add_match("$changes,arg0='$NM_WIRELESS'")
+    n.load(mut bus)
+}
+
+pub fn Network.load(mut n: Network, mut bus: Bus) { n.loading = bus.conn.get_all(NM, NM_PATH, NM) }
+
+/// Forgets everything, as after NetworkManager stopped.
+pub fn Network.clear(mut n: Network, mut bus: Bus) {
+    n.follow(mut bus, "")
+    let empty = Network.new()
+    n = empty
+    bus.raise(.NetworkChanged)
+}
+
+priv fn point_match(path: str) -> str { "type='signal',sender='$NM',interface='${dbus.PROPERTIES}',path='$path'" }
+
+/// Listens to the access point at `path` instead of the last one.
+priv fn Network.follow(mut n: Network, mut bus: Bus, path: str) {
+    if path == n.point { return }
+    if n.point != "" { bus.conn.remove_match(point_match(n.point)) }
+    n.point = path.clone()
+    if path == "" { n.known = .None; return }
+    // the old one stays on screen until the new one answers, or roaming would flicker
+    bus.conn.add_match(point_match(path))
+    n.point_loading = bus.conn.get_all(NM, path, NM_AP)
+}
+
+pub fn Network.handle(mut n: Network, mut bus: Bus, m: dbus.Message) {
+    if m.reply_to != 0 && m.reply_to == n.loading {
+        n.describe(mut bus, answer(m))
+    } else if m.reply_to != 0 && m.reply_to == n.wifi_loading {
+        n.describe_wifi(mut bus, answer(m))
+    } else if m.reply_to != 0 && m.reply_to == n.point_loading {
+        n.known = if m.kind is .Reply { .Some(.{}) } else { .None }
+        n.describe_point(answer(m))
+    } else if m.reply_to != 0 {
+        for d in mut n.devices { if d.loading == m.reply_to { d.describe(answer(m)) } }
+    } else if property_change(m) is .Some((iface, props)) {
+        if iface == NM && m.path == NM_PATH { n.describe(mut bus, props) }
+        if iface == NM_DEVICE { for d in mut n.devices { if d.path == m.path { d.describe(props) } } }
+        if iface == NM_WIRELESS && m.path == n.wifi { n.describe_wifi(mut bus, props) }
+        if iface == NM_AP && m.path == n.point { n.describe_point(props) }
+    } else {
+        return
+    }
+    n.settle(mut bus)
+}
+
+/// Works out what is shown from what the devices said.
+priv fn Network.settle(mut n: Network, mut bus: Bus) {
+    let wifi = ""
+    let online = false
+    for d in n.devices { if d.kind is .Wifi && wifi == "" { wifi = d.path.clone(); online = d.connected } }
+    if wifi != n.wifi {
+        n.wifi = wifi
+        n.follow(mut bus, "")
+        if n.wifi != "" { n.wifi_loading = bus.conn.get_all(NM, n.wifi, NM_WIRELESS) }
+    }
+    let ethernet = n.devices.any { d => d.kind is .Wired && d.connected }
+    let active: Option<AccessPoint> = if online { n.known.clone() } else { .None }
+    if ethernet != n.ethernet || active != n.active {
+        n.ethernet = ethernet
+        n.active = active
+        bus.raise(.NetworkChanged)
+    }
+}
+
+priv fn Network.describe(mut n: Network, mut bus: Bus, props: dbus.Value) {
+    let before = n.wifi_enabled
+    set_flag(mut n.wifi_enabled, props, "WirelessEnabled")
+    if before != n.wifi_enabled { bus.raise(.NetworkChanged) }
+    let .Some(v) = props.get("Devices") else { return }
+    let paths = v.to_strs()
+    n.devices.retain { d => paths.contains(d.path) }
+    for path in paths {
+        if n.devices.any({ d => d.path == path }) { continue }
+        n.devices.push(NetDevice { path: path.clone(), loading: bus.conn.get_all(NM, path, NM_DEVICE) })
+    }
+}
+
+priv fn Network.describe_wifi(mut n: Network, mut bus: Bus, props: dbus.Value) {
+    let .Some(v) = props.get("ActiveAccessPoint") else { return }
+    // NetworkManager says `/` for none
+    let path = v.text()
+    n.follow(mut bus, if path == "/" { "" } else { path })
+}
+
+priv fn Network.describe_point(mut n: Network, props: dbus.Value) {
+    let .Some(a) = n.known.clone() else { return }
+    // an SSID is bytes, almost always UTF-8
+    if props.get("Ssid") is .Some(v) { a.ssid = std.text.from_utf8_lossy(v.as_bytes()) }
+    set_int(mut a.strength, props, "Strength")
+    // the privacy bit alone is WEP; the others are key management flags for WPA 1 to 3
+    if props.get("Flags").is_some() {
+        a.secure = props.get_i64("Flags") & 1 == 1 || props.get_i64("WpaFlags") != 0 || props.get_i64("RsnFlags") != 0
+    }
+    n.known = .Some(a)
+}
+
+priv fn NetDevice.describe(mut d: NetDevice, props: dbus.Value) {
+    if props.get("DeviceType") is .Some(v) { d.kind = match v.int() { 1 => .Wired, 2 => .Wifi, _ => .Other } }
+    if props.get("State") is .Some(v) { d.connected = v.int() == 100 }
+}

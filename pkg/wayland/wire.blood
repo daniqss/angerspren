@@ -1,0 +1,68 @@
+/// The wire format: 32-bit little-endian words, a header of object id and `size << 16 | opcode`,
+/// strings and arrays padded to a word, descriptors beside the stream.
+namespace wayland
+
+/// Older compositors refuse a request over 4096 bytes, so no string gets near that.
+priv const MAX_TEXT: u64 = 1024
+
+/// Starts a request; `finish` fills in its size.
+priv fn begin(mut tx: std.bytes.Bytes, object: u32, opcode: u32) -> u64 {
+    let at = tx.len()
+    tx.push_u32_le(object)
+    tx.push_u32_le(opcode)
+    at
+}
+
+priv fn finish(mut tx: std.bytes.Bytes, at: u64) {
+    let size = (tx.len() - at).to_u32()
+    tx.put_u32_le(at + 4, size << 16 | std.bytes.load_u32_le(tx, at + 4))
+}
+
+/// A whole request whose arguments are all plain words.
+priv fn request(mut tx: std.bytes.Bytes, object: u32, opcode: u32, args: [u32]) {
+    let at = begin(mut tx, object, opcode)
+    for a in args { tx.push_u32_le(a) }
+    finish(mut tx, at)
+}
+
+/// Appends a string argument, cut to `MAX_TEXT` bytes and at the first NUL.
+priv fn push_text(mut tx: std.bytes.Bytes, s: str) {
+    let end = s.floor_char_boundary(std.num.min(s.len(), MAX_TEXT))
+    let bytes: [u8] = s
+    let len = std.bytes.find_byte(bytes, 0, end, 0)
+    tx.push_u32_le(len.to_u32() + 1)
+    tx.push_bytes(bytes[0..len])
+    for _ in 0..(4 - len % 4) { tx.push_byte(0) }
+}
+
+/// Reads the arguments of an event that `fits` accepted; past the end it reads zeros.
+@derive(Copy)
+priv struct Args { priv r: std.bytes.Reader }
+
+priv fn uint(mut a: Args) -> u32 { a.r.u32_le() ?? 0 }
+priv fn int(mut a: Args) -> i32 { a.r.i32_le() ?? 0 }
+/// 24.8 fixed point.
+priv fn fixed(mut a: Args) -> f32 { int(mut a).to_f32() / 256.0 }
+priv fn text(mut a: Args) -> str {
+    let len = uint(mut a).to_u64()
+    let bytes = a.r.take(padded(len)) ?? []
+    if len == 0 || len > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[0..len - 1])
+}
+
+priv fn padded(len: u64) -> u64 { (len + 3) / 4 * 4 }
+
+/// Whether `body` holds every argument `layout` names, so a handler never sees half an event.
+priv fn fits(layout: str, body: [u8]) -> bool {
+    let r = std.bytes.Reader.new(body)
+    let kinds: [u8] = layout
+    for k in kinds {
+        if k == 'h' { continue }
+        let .Some(word) = r.u32_le() else { return false }
+        if k != 's' && k != 'a' { continue }
+        let len = word.to_u64()
+        let .Some(bytes) = r.take(padded(len)) else { return false }
+        if k == 's' && len > 0 && bytes[len - 1] != 0 { return false }
+    }
+    true
+}

@@ -1,0 +1,50 @@
+/// Whole layers of premultiplied `0xAARRGGBB`.
+namespace svg_icons
+
+/// Every channel of `p` times `k`/255.
+@inline(always) @overflow(wrap)
+priv fn scale(p: u32, k: u32) -> u32 {
+    let rb = (p & 0x00ff_00ff) * k + 0x0080_0080
+    let ag = ((p >> 8) & 0x00ff_00ff) * k + 0x0080_0080
+    (((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff) | ((ag + ((ag >> 8) & 0x00ff_00ff)) & 0xff00_ff00)
+}
+
+@inline(always) @overflow(wrap)
+priv fn over(d: u32, s: u32) -> u32 { s + scale(d, 255 - (s >> 24)) }
+
+priv fn channel(p: u32, shift: u32) -> f64 { ((p >> shift) & 255).to_f64() / 255.0 }
+
+/// Premultiplies channels in 0..=1.
+priv fn pack(r: f64, g: f64, b: f64, a: f64) -> u32 {
+    let k = a.clamp(0.0, 1.0)
+    (part(k) << 24) | (part(r.clamp(0.0, 1.0) * k) << 16) | (part(g.clamp(0.0, 1.0) * k) << 8) | part(b.clamp(0.0, 1.0) * k)
+}
+
+priv fn part(v: f64) -> u32 { (v * 255.0 + 0.5).to_u32() }
+
+priv fn solid(c: svg.Rgba8, opacity: f64) -> u32 {
+    let rgb = (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+    scale(rgb | 0xff00_0000, part(c.a.to_f64() / 255.0 * opacity))
+}
+
+/// `s` blended onto `d` with a CSS blend mode; the ones icons don't use act like `normal`.
+priv fn blend(d: u32, s: u32, mode: str) -> u32 {
+    if s >> 24 == 0 { return d }
+    let kind: u8 = match mode { "multiply" => 1, "screen" => 2, "darken" => 3, "lighten" => 4, "overlay" => 5, _ => 0 }
+    if kind == 0 { return over(d, s) }
+    let (da, sa) = (channel(d, 24), channel(s, 24))
+    let out = part(da + sa - da * sa) << 24
+    for shift in [16u32, 8, 0] {
+        let (dc, sc) = (channel(d, shift), channel(s, shift))
+        let rest = dc * (1.0 - sa) + sc * (1.0 - da)
+        let both = match kind {
+            1 => dc * sc
+            2 => dc * sa + sc * da - dc * sc
+            3 => (dc * sa).min(sc * da)
+            4 => (dc * sa).max(sc * da)
+            _ => if 2.0 * dc <= da { 2.0 * dc * sc } else { da * sa - 2.0 * (da - dc) * (sa - sc) }
+        }
+        out |= part((rest + both).clamp(0.0, 1.0)) << shift
+    }
+    out
+}

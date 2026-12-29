@@ -1,0 +1,155 @@
+/// The pieces of mandra's bar, OSD and notifications.
+namespace ui.kit
+
+@derive(Copy)
+pub struct RevealText { pub shown: bool, pub color: paint.Color, pub vertical: bool = false }
+
+/// common/RevealText.qml: a text that unfolds, read bottom to top when `vertical`.
+pub fn reveal_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, r: RevealText) {
+    let open = v.animate(key, if r.shown && !text.is_empty() { 1.0 } else { 0.0 }, sizes.ANIM_MS, .OutCubic)
+    let box = ui.Box { unfold: open, opacity: open, clip: true, align: .Center, justify: .Center }
+    v.stack(key, box) { mut v =>
+        v.text(text, ui.Text { size: if r.vertical { sizes.TEXT_MEDIUM } else { sizes.TEXT_SMALL }, vertical: r.vertical, color: .Color(r.color) })
+    }
+}
+
+/// bar/BarIndicator.qml. The label unfolds while hovered, or always with `show`.
+@derive(Copy)
+pub struct Indicator {
+    pub icon: view str
+    pub label: view str = ""
+    pub show: bool = false
+    pub vertical: bool = false
+    /// `on_background` by default
+    pub color: Option<paint.Color> = .None
+    pub weight: u32 = 400
+    pub opacity: f32 = 1.0
+    pub cursor: ui.Cursor = .Hand
+}
+
+pub fn bar_indicator<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, i: Indicator) {
+    let shown = v.hovered(key) || i.show
+    let color = i.color ?? t.on_background
+    v.col(key, ui.Box { align: .Center, opacity: i.opacity, cursor: i.cursor }) { mut v =>
+        v.icon(i.icon, ui.Icon { size: sizes.ICON_NORMAL, weight: i.weight, color: .Color(color) })
+        reveal_text(mut v, "label", i.label, RevealText { shown, color, vertical: i.vertical })
+    }
+}
+
+/// bar/Separator.qml
+pub fn separator<Msg>(mut v: ui.View<Msg>, t: Theme) {
+    v.rect("", ui.Box { w: .Px(sizes.BAR_SEPARATOR), h: .Px(sizes.BORDER), own: .Center, bg: .Color(t.outline) })
+}
+
+/// common/GradientText.qml: `style` painted with the accent.
+pub fn gradient_text<Msg>(mut v: ui.View<Msg>, t: Theme, text: str, style: ui.Text) { v.text(text, ui.Text { color: t.accent(), ..style }) }
+
+/// The bar's background: its right border curves away into the top and bottom edges of the screen. It
+/// covers its parent, which is as wide as the bar plus `Window.bar_corner`.
+pub fn bar_outline<Msg>(mut v: ui.View<Msg>, t: Theme, w: sizes.Window) {
+    let edge = sizes.BAR_WIDTH - sizes.BORDER / 2.0
+    let r = w.bar_corner()
+    let (off, far) = (ui.at(0.0, -sizes.BORDER), ui.at(0.0, edge + r))
+    let segs = [
+        ui.Seg.Move { x: off, y: off }
+        .Line { x: far, y: off }
+        .Line { x: far, y: ui.at(0.0) }
+        .Arc { x: ui.at(0.0, edge), y: ui.at(0.0, r), r, cw: false }
+        .Line { x: ui.at(0.0, edge), y: ui.at(1.0, -r) }
+        .Arc { x: far, y: ui.at(1.0), r, cw: false }
+        .Line { x: far, y: ui.at(1.0, sizes.BORDER) }
+        .Line { x: off, y: ui.at(1.0, sizes.BORDER) }
+        .Close
+    ]
+    v.shape(segs, ui.Shape { fill: t.background, stroke: t.surface_bright, width: sizes.BORDER, float: .Some(ui.Float {}) })
+}
+
+/// A point of an edge tab as if it grew out of the bottom edge, turned to where it belongs.
+priv fn turned(edge: ui.Edge, x: ui.At, y: ui.At) -> (ui.At, ui.At) {
+    match edge {
+        .Bottom => (x, y)
+        .Top => (other(x), other(y))
+        .Right => (y, other(x))
+        .Left => (other(y), x)
+    }
+}
+
+/// The same place measured from the other side.
+priv fn other(a: ui.At) -> ui.At { ui.at(1.0 - a.f, -a.px) }
+
+/// common/EdgeTab.qml: the background of a panel growing out of a screen edge, joined to it by two
+/// concave corners. The body spans the parent it covers minus the rounding at both ends of the edge.
+pub fn edge_tab<Msg>(mut v: ui.View<Msg>, t: Theme, edge: ui.Edge, w: sizes.Window) {
+    let r = w.rounding
+    let (half, out) = (sizes.BORDER / 2.0, sizes.BORDER)
+    let from = ui.at(0.0, r + half)
+    let to = ui.at(1.0, -r - half)
+    let below = ui.at(1.0, out)
+    let points = [
+        (ui.at(0.0), below), (ui.at(0.0), ui.at(1.0))
+        (from, ui.at(1.0, -r)), (from, ui.at(0.0, r + half))
+        (ui.at(0.0, 2.0 * r + half), ui.at(0.0, half)), (ui.at(1.0, -2.0 * r - half), ui.at(0.0, half))
+        (to, ui.at(0.0, r + half)), (to, ui.at(1.0, -r))
+        (ui.at(1.0), ui.at(1.0)), (ui.at(1.0), below)
+    ]
+    // arcs lead to the points after each corner, straight lines to the rest
+    let segs = [ui.Seg.Close; 11]
+    for i in 0..10u64 {
+        let (x, y) = turned(edge, points[i].0, points[i].1)
+        segs[i] = match i {
+            0 => .Move { x, y }
+            2 | 8 => .Arc { x, y, r, cw: false }
+            4 | 6 => .Arc { x, y, r, cw: true }
+            _ => .Line { x, y }
+        }
+    }
+    v.shape(segs, ui.Shape { fill: t.background, stroke: t.surface_bright, width: sizes.BORDER, float: .Some(ui.Float {}) })
+}
+
+/// common/CavaBars.qml
+@derive(Copy)
+pub struct Bars {
+    pub vertical: bool = false
+    pub band: f32 = 4.0
+    pub gap: f32 = 4.0
+    /// how long a band is at level 1
+    pub reach: f32 = 18.0
+    pub color: Option<paint.Color> = .None
+}
+
+/// One centered band per level, 0 to 1; at rest each is a round dot.
+pub fn cava_bars<Msg>(mut v: ui.View<Msg>, t: Theme, levels: [f32], b: Bars) {
+    let long = (levels.len().to_f32() * (b.band + b.gap) - b.gap).max(0.0)
+    let box = if b.vertical { ui.Box { w: .Px(b.reach), h: .Px(long) } } else { ui.Box { w: .Px(long), h: .Px(b.reach) } }
+    v.stack("", box) { mut v =>
+        for i in 0..levels.len() {
+            let slot = i.to_f32() * (b.band + b.gap)
+            let size = b.band.max(b.reach * levels[i])
+            let dot = ui.Box { bg: .Color(b.color ?? t.primary), radius: paint.Radii.all(b.band / 2.0), snap: false }
+            v.rect("", if b.vertical { ui.Box { w: .Px(size), h: .Px(b.band), float: .Some(ui.Float { ax: .Center, y: slot }), ..dot } }
+                else { ui.Box { w: .Px(b.band), h: .Px(size), float: .Some(ui.Float { ay: .Center, x: slot }), ..dot } })
+        }
+    }
+}
+
+/// common/CountdownBar.qml: three pixels along the bottom of the card it's declared first in, draining
+/// from right to left inside the card's rounded border.
+pub fn countdown_bar<Msg>(mut v: ui.View<Msg>, remaining: f32, color: paint.Color) {
+    let inset = sizes.BORDER
+    v.stack("", ui.Box { w: .Fill, h: .Fill, float: .Some(ui.Float {}), pad: ui.Insets { l: inset, t: inset, r: inset, b: 0.0 } }) { mut v =>
+        v.rect("", ui.Box {
+            w: .Fill, h: .Fill, bg: .Color(color), radius: paint.Radii.all(sizes.RADIUS - inset)
+            crop: ui.Crop { r: ui.at(remaining.clamp(0.0, 1.0)), t: ui.at(1.0, -3.0) }
+        })
+    }
+}
+
+/// common/Cover.qml: the art, or a note while there is none.
+pub fn cover<Msg>(mut v: ui.View<Msg>, t: Theme, key: str, art: ui.ImageId, size: f32) {
+    let radius = paint.Radii.all(sizes.RADIUS_TILE)
+    let box = ui.Box { w: .Px(size), h: .Px(size), align: .Center, justify: .Center, bg: .Color(t.surface_container_high), radius, cursor: .Hand }
+    v.stack(key, box) { mut v =>
+        if art.is_none() { v.icon("music_note", ui.Icon { size: sizes.ICON_NORMAL, color: .Color(t.primary) }) }
+        else { v.image(art, ui.Picture { fit: .Cover, radius }) }
+    }
+}

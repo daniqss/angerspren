@@ -1,0 +1,379 @@
+/// The connection: object ids, globals, outputs and the queue of events.
+///
+/// The loop feeds what it reads to `Client.receive`, drains `Client.next_event`, and sends `tx` with
+/// `tx_fds` beside it. Nothing here touches a socket; `host.blood` has the small adapters that do.
+namespace wayland
+
+/// One entry of the id table. A destroyed object stays `dead` until the compositor confirms with
+/// `delete_id`, because its events may already be on the way.
+@derive(Copy)
+priv struct Object { priv kind: Kind, priv dead: bool, priv owner: u64 }
+
+priv const GONE: Object = Object { kind: .None, dead: true, owner: 0 }
+
+/// Objects bound once, 0 while the compositor hasn't offered them.
+@derive(Copy)
+priv struct Globals {
+    priv compositor: u32 = 0
+    priv shm: u32 = 0
+    priv shell: u32 = 0
+    priv viewporter: u32 = 0
+    priv wm: u32 = 0
+    priv fractional: u32 = 0
+    priv cursors: u32 = 0
+    priv shortcuts: u32 = 0
+    priv data: u32 = 0
+    priv seat: u32 = 0
+    /// The registry name of the seat, to notice it leaving.
+    priv seat_name: u32 = 0
+    priv registry: u32 = 0
+}
+
+/// Two roundtrips: one for the globals, one for what the bound globals say first.
+@derive(Copy)
+priv enum Stage { Listing, Settling, Running }
+
+/// Queued in order; the keyboard steps wait for `next_event`, which may use libxkbcommon.
+priv enum Step {
+    Emit { event: Event }
+    Keymap { fd: i32, size: u32 }
+    Locks { depressed: u32, latched: u32, locked: u32, group: u32 }
+    RepeatInfo { rate: i32, delay: i32 }
+    Key { surface: SurfaceId, code: u32, pressed: bool, repeat: bool, mods: Mods, now: u64 }
+    Unfocus { surface: SurfaceId }
+}
+
+@derive(Eq, Show)
+priv struct Shortcut { priv app: str, priv id: str, priv description: str, priv object: u32 }
+
+pub struct Client {
+    /// Bytes to send. Call `settle` first; `Client.flush` does both.
+    pub tx: std.bytes.Bytes
+    /// Descriptors that go with `tx`. They stay the client's: don't close them.
+    pub tx_fds: Vec<i32>
+    /// Descriptors to close, once `tx_fds` has been sent.
+    pub fds_to_close: Vec<i32>
+    /// Why the connection is over: a protocol error, malformed input or a missing global.
+    pub failed: Option<str>
+    pub outputs: Vec<Output>
+    priv rx: std.bytes.Bytes
+    priv rx_fds: std.VecDeque<i32>
+    priv objects: Vec<Object>
+    priv server_objects: Vec<Object>
+    priv free: Vec<u32>
+    priv steps: std.VecDeque<Step>
+    priv stage: Stage
+    priv globals: Globals
+    priv next_id: u64
+    priv surfaces: Vec<Surface>
+    priv shortcuts: Vec<Shortcut>
+    /// The 1x1 transparent buffer every cleared surface shares.
+    priv blank: u32
+    priv now: u64
+    priv mods: Mods
+    priv pointer: Pointer
+    priv drag: Drag
+    priv keyboard: u32
+    /// The surface with the keyboard, 0 for none.
+    priv keyboard_focus: u64
+    priv keys: Keyboard
+}
+
+/// A client that has queued its handshake. `locale` picks the compose table for dead keys, such
+/// as the value of `LANG`.
+pub fn Client.new(locale: str) -> Client {
+    let c = Client {
+        tx: std.bytes.Bytes.new(), tx_fds: [], fds_to_close: [], failed: .None, outputs: []
+        rx: std.bytes.Bytes.new(), rx_fds: std.VecDeque.new()
+        objects: [GONE, Object { kind: .Display, dead: false, owner: 0 }], server_objects: [], free: []
+        steps: std.VecDeque.new(), stage: .Listing, globals: Globals {}, next_id: 1
+        surfaces: [], shortcuts: [], blank: 0, now: 0, mods: Mods {}
+        pointer: Pointer {}, drag: Drag {}, keyboard: 0, keyboard_focus: 0, keys: Keyboard { locale: locale.clone() }
+    }
+    c.globals.registry = create(mut c, DISPLAY, DISPLAY_GET_REGISTRY, .Registry, 0, [])
+    sync(mut c)
+    c
+}
+
+/// Takes what arrived on the socket, in any split, and the descriptors that came with it, which
+/// are the client's from here on. `now_ms` is any monotonic clock, the same one as `tick`'s.
+pub fn Client.receive(mut c: Client, bytes: [u8], fds: [i32], now_ms: u64) {
+    c.now = now_ms
+    for fd in fds { c.rx_fds.push_back(fd) }
+    let rx = std.mem.replace(mut c.rx, std.bytes.Bytes.new())
+    rx.push_bytes(bytes)
+    let at: u64 = 0
+    while c.failed.is_none() && rx.len() - at >= 8 {
+        let object = std.bytes.load_u32_le(rx, at)
+        let word = std.bytes.load_u32_le(rx, at + 4)
+        let size = (word >> 16).to_u64()
+        if size < 8 || size % 4 != 0 { fail_with(mut c, "malformed message header"); break }
+        if rx.len() - at < size { break }
+        dispatch(mut c, object, word & 0xffff, rx.view_range(at + 8, at + size))
+        at += size
+    }
+    if c.failed.is_some() {
+        while c.rx_fds.pop_front() is .Some(fd) { c.fds_to_close.push(fd) }
+        return
+    }
+    rx.consume(at)
+    c.rx = move rx
+}
+
+/// Commits the surfaces that changed. Requests on a surface are held back until this, so
+/// everything the shell does in one turn of its loop shows at once.
+pub fn Client.settle(mut c: Client) {
+    for i in 0..c.surfaces.len() { if c.surfaces[i].dirty { commit(mut c, i) } }
+}
+
+pub fn Client.output(c: Client, id: OutputId) -> Option<view Output> {
+    let i = c.outputs.find_index { o => o.id == id && o.known }?
+    c.outputs.get_view(i)
+}
+
+/// Announces a global shortcut the user can bind as `app:id`, and returns the index its events carry.
+/// Hyprland ends the connection when another client already registered the same one.
+pub fn Client.register_shortcut(mut c: Client, app: str, id: str, description: str) -> u32 {
+    c.shortcuts.push(Shortcut { app: app.clone(), id: id.clone(), description: description.clone(), object: 0 })
+    bind_shortcuts(mut c)
+    (c.shortcuts.len() - 1).to_u32()
+}
+
+priv fn bind_shortcuts(mut c: Client) {
+    if c.globals.shortcuts == 0 { return }
+    for i in 0..c.shortcuts.len() {
+        if c.shortcuts[i].object != 0 { continue }
+        let id = new_object(mut c, .Shortcut, i)
+        c.shortcuts[i].object = id
+        let at = begin(mut c.tx, c.globals.shortcuts, SHORTCUT_REGISTER)
+        c.tx.push_u32_le(id)
+        push_text(mut c.tx, c.shortcuts[i].id)
+        push_text(mut c.tx, c.shortcuts[i].app)
+        push_text(mut c.tx, c.shortcuts[i].description)
+        push_text(mut c.tx, "")
+        finish(mut c.tx, at)
+    }
+}
+
+priv fn fail_with(mut c: Client, why: str) { if c.failed.is_none() { c.failed = .Some(why.clone()) } }
+
+priv fn emit(mut c: Client, move event: Event) { c.steps.push_back(.Emit { event: move event }) }
+
+priv fn next_number(mut c: Client) -> u64 {
+    c.next_id += 1
+    c.next_id - 1
+}
+
+// ---- objects
+
+priv fn new_object(mut c: Client, kind: Kind, owner: u64) -> u32 {
+    let entry = Object { kind, dead: false, owner }
+    let id = c.free.pop() ?? 0
+    if id != 0 {
+        c.objects[id.to_u64()] = entry
+        return id
+    }
+    c.objects.push(entry)
+    (c.objects.len() - 1).to_u32()
+}
+
+/// Sends a request that makes an object, whose id goes first, before `args`.
+priv fn create(mut c: Client, object: u32, opcode: u32, kind: Kind, owner: u64, args: [u32]) -> u32 {
+    let id = new_object(mut c, kind, owner)
+    let at = begin(mut c.tx, object, opcode)
+    c.tx.push_u32_le(id)
+    for a in args { c.tx.push_u32_le(a) }
+    finish(mut c.tx, at)
+    id
+}
+
+/// Sends a destructor. An id of 0 means there is nothing to destroy.
+priv fn retire(mut c: Client, id: u32, opcode: u32) {
+    if id == 0 { return }
+    request(mut c.tx, id, opcode, [])
+    bury(mut c, id)
+}
+
+priv fn bury(mut c: Client, id: u32) {
+    if id >= SERVER_IDS { c.server_objects[(id - SERVER_IDS).to_u64()].dead = true } else { c.objects[id.to_u64()].dead = true }
+}
+
+priv fn lookup(c: Client, id: u32) -> Object {
+    let found = if id >= SERVER_IDS { c.server_objects.get_cloned((id - SERVER_IDS).to_u64()) } else { c.objects.get_cloned(id.to_u64()) }
+    found ?? GONE
+}
+
+/// The live object `id` if it is of this kind.
+priv fn owner_of(c: Client, id: u32, kind: Kind) -> Option<u64> {
+    let o = lookup(c, id)
+    if o.kind == kind && !o.dead { .Some(o.owner) } else { .None }
+}
+
+/// Records an id the compositor allocated. Its ids are dense, like ours.
+priv fn adopt(mut c: Client, id: u32, kind: Kind, dead: bool) {
+    if id < SERVER_IDS || (id - SERVER_IDS).to_u64() > c.server_objects.len() { return fail_with(mut c, "bad server object id") }
+    let at = (id - SERVER_IDS).to_u64()
+    let entry = Object { kind, dead, owner: 0 }
+    if at == c.server_objects.len() { c.server_objects.push(entry) } else { c.server_objects[at] = entry }
+}
+
+// ---- events
+
+priv fn dispatch(mut c: Client, id: u32, opcode: u32, body: [u8]) {
+    let target = lookup(c, id)
+    // an id freed by delete_id can't be told from one that never existed: skip both
+    if target.kind is .None { return }
+    let .Some(args) = layout(target.kind, opcode) else { return fail_with(mut c, "unknown event $opcode of ${target.kind}") }
+    if !fits(args, body) { return fail_with(mut c, "malformed event $opcode of ${target.kind}") }
+    let fd: i32 = -1
+    if args.contains("h") {
+        let .Some(first) = c.rx_fds.pop_front() else { return fail_with(mut c, "an event came without its descriptor") }
+        fd = first
+    }
+    let a = Args { r: std.bytes.Reader.new(body) }
+    if target.dead {
+        if fd >= 0 { c.fds_to_close.push(fd) }
+        // an object made for a destroyed one is just as unwanted
+        if target.kind is .DataDevice && opcode == 0 { adopt(mut c, uint(mut a), .DataOffer, true) }
+        return
+    }
+    match target.kind {
+        .Display => on_display(mut c, opcode, mut a)
+        .Registry => on_registry(mut c, opcode, mut a)
+        .Callback => { bury(mut c, id); on_callback(mut c, target.owner, id, uint(mut a)) }
+        .Output => on_output(mut c, target.owner, opcode, mut a)
+        .Buffer => on_release(mut c, target.owner, id)
+        .Surface => on_surface(mut c, target.owner, opcode, mut a)
+        .Fractional => on_scale(mut c, target.owner, uint(mut a))
+        .LayerSurface => on_layer_surface(mut c, target.owner, opcode, mut a)
+        .WmBase => request(mut c.tx, id, WM_PONG, [uint(mut a)])
+        .XdgSurface => on_xdg_surface(mut c, target.owner, id, uint(mut a))
+        .Popup => on_popup(mut c, target.owner, opcode, mut a)
+        .Shortcut => emit(mut c, .Shortcut { index: target.owner.to_u32(), pressed: opcode == 0 })
+        .Seat => on_seat(mut c, opcode, mut a)
+        .Pointer => on_pointer(mut c, opcode, mut a)
+        .Keyboard => on_keyboard(mut c, opcode, mut a, fd)
+        .DataDevice => on_data_device(mut c, opcode, mut a)
+        .DataSource => on_data_source(mut c, opcode, mut a, fd)
+        _ => {}
+    }
+}
+
+priv fn on_display(mut c: Client, opcode: u32, mut a: Args) {
+    let id = uint(mut a)
+    if opcode == 0 {
+        let code = uint(mut a)
+        let kind = lookup(c, id).kind
+        return fail_with(mut c, "$kind error $code: ${text(mut a)}")
+    }
+    let o = lookup(c, id)
+    // only forget what we destroyed ourselves, or a callback whose surface went away
+    if id >= SERVER_IDS || o.kind is .None || !(o.dead || o.kind is .Callback) { return }
+    c.objects[id.to_u64()] = GONE
+    c.free.push(id)
+}
+
+/// Callbacks without a surface are the roundtrips of the handshake.
+priv fn sync(mut c: Client) { let _ = create(mut c, DISPLAY, DISPLAY_SYNC, .Callback, 0, []) }
+
+priv fn on_callback(mut c: Client, owner: u64, id: u32, time: u32) {
+    if owner != 0 {
+        let .Some(i) = surface_index(c, owner) else { return }
+        // an unmap gives up on the callback it had
+        if c.surfaces[i].frame != id { return }
+        c.surfaces[i].frame = 0
+        return emit(mut c, .Frame { surface: SurfaceId { n: owner }, time })
+    }
+    match c.stage {
+        .Listing => {
+            let g = c.globals
+            let missing = if g.compositor == 0 { "wl_compositor" } else if g.shm == 0 { "wl_shm" } else if g.shell == 0 { "zwlr_layer_shell_v1" } else if g.viewporter == 0 { "wp_viewporter" } else { "" }
+            if missing != "" { return fail_with(mut c, "the compositor lacks a recent enough $missing") }
+            c.stage = .Settling
+            sync(mut c)
+        }
+        .Settling => { c.stage = .Running; emit(mut c, .Ready) }
+        .Running => {}
+    }
+}
+
+priv fn on_registry(mut c: Client, opcode: u32, mut a: Args) {
+    let name = uint(mut a)
+    if opcode == 1 { return on_global_remove(mut c, name) }
+    let interface = text(mut a)
+    let offered = uint(mut a)
+    let g = c.globals
+    match interface {
+        "wl_compositor" if g.compositor == 0 => c.globals.compositor = bind(mut c, name, interface, .Compositor, 0, offered, 5, 6)
+        "wl_shm" if g.shm == 0 => c.globals.shm = bind(mut c, name, interface, .Shm, 0, offered, 1, 1)
+        "zwlr_layer_shell_v1" if g.shell == 0 => c.globals.shell = bind(mut c, name, interface, .LayerShell, 0, offered, 4, 4)
+        "wp_viewporter" if g.viewporter == 0 => c.globals.viewporter = bind(mut c, name, interface, .Viewporter, 0, offered, 1, 1)
+        "xdg_wm_base" if g.wm == 0 => c.globals.wm = bind(mut c, name, interface, .WmBase, 0, offered, 3, 3)
+        "wp_fractional_scale_manager_v1" if g.fractional == 0 => c.globals.fractional = bind(mut c, name, interface, .FractionalManager, 0, offered, 1, 1)
+        "wp_cursor_shape_manager_v1" if g.cursors == 0 => { c.globals.cursors = bind(mut c, name, interface, .CursorManager, 0, offered, 1, 1); bind_cursor(mut c) }
+        "hyprland_global_shortcuts_manager_v1" if g.shortcuts == 0 => { c.globals.shortcuts = bind(mut c, name, interface, .ShortcutManager, 0, offered, 1, 1); bind_shortcuts(mut c) }
+        "wl_data_device_manager" if g.data == 0 => { c.globals.data = bind(mut c, name, interface, .DataManager, 0, offered, 3, 3); bind_drag(mut c) }
+        "wl_seat" if g.seat == 0 => {
+            c.globals.seat = bind(mut c, name, interface, .Seat, 0, offered, 5, 9)
+            c.globals.seat_name = name
+            bind_drag(mut c)
+        }
+        "wl_output" => {
+            let n = next_number(mut c)
+            let object = bind(mut c, name, interface, .Output, n, offered, 4, 4)
+            if object != 0 { c.outputs.push(Output { id: OutputId { n }, object, global: name }) }
+        }
+        _ => {}
+    }
+}
+
+/// Binds a global at the newest version both sides know, or returns 0 when it is older than `least`.
+priv fn bind(mut c: Client, name: u32, interface: str, kind: Kind, owner: u64, offered: u32, least: u32, most: u32) -> u32 {
+    if offered < least { return 0 }
+    let id = new_object(mut c, kind, owner)
+    let at = begin(mut c.tx, c.globals.registry, REGISTRY_BIND)
+    c.tx.push_u32_le(name)
+    push_text(mut c.tx, interface)
+    c.tx.push_u32_le(std.num.min(offered, most))
+    c.tx.push_u32_le(id)
+    finish(mut c.tx, at)
+    id
+}
+
+priv fn on_global_remove(mut c: Client, name: u32) {
+    if c.globals.seat != 0 && c.globals.seat_name == name { return drop_seat(mut c) }
+    let .Some(i) = c.outputs.find_index({ o => o.global == name }) else { return }
+    let id = c.outputs[i].id
+    let known = c.outputs[i].known
+    retire(mut c, c.outputs[i].object, OUTPUT_RELEASE)
+    let _ = c.outputs.remove(i) catch { NotFound {} => return }
+    if known { emit(mut c, .OutputRemoved(id)) }
+}
+
+priv fn on_output(mut c: Client, owner: u64, opcode: u32, mut a: Args) {
+    let id = OutputId { n: owner }
+    let .Some(i) = c.outputs.find_index({ o => o.id == id }) else { return }
+    match opcode {
+        0 => {
+            c.outputs[i].x = int(mut a)
+            c.outputs[i].y = int(mut a)
+            for _ in 0..3 { let _ = int(mut a) }
+            for _ in 0..2 { let _ = text(mut a) }
+            c.outputs[i].transform = int(mut a)
+        }
+        1 => {
+            // bit 0 marks the mode in use
+            if uint(mut a) & 1 == 0 { return }
+            c.outputs[i].width = int(mut a)
+            c.outputs[i].height = int(mut a)
+            c.outputs[i].refresh = int(mut a)
+        }
+        2 => {
+            let known = std.mem.replace(mut c.outputs[i].known, true)
+            emit(mut c, if known { .OutputChanged(id) } else { .OutputAdded(id) })
+        }
+        3 => c.outputs[i].scale = std.num.clamp(int(mut a), 1, 10)
+        4 => c.outputs[i].name = text(mut a)
+        _ => c.outputs[i].description = text(mut a)
+    }
+}

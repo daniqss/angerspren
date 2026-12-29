@@ -1,0 +1,84 @@
+/// The software canvas every surface is drawn with. Pixels are premultiplied `0xAARRGGBB`.
+namespace paint
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// Straight (not premultiplied) sRGB, each channel 0..=255.
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: u8 = 0, pub g: u8 = 0, pub b: u8 = 0, pub a: u8 = 0 }
+
+/// Corner radii: top left, top right, bottom right, bottom left.
+@derive(Copy, Eq, Show)
+pub struct Radii { pub tl: f32 = 0.0, pub tr: f32 = 0.0, pub br: f32 = 0.0, pub bl: f32 = 0.0 }
+
+pub fn Radii.all(r: f32) -> Radii { Radii { tl: r, tr: r, br: r, bl: r } }
+
+@derive(Copy, Eq, Show)
+pub enum Paint {
+    Solid { color: Color }
+    /// Three stops at 0, 0.5 and 1 across `area`, left to right (mandra's AccentGradient).
+    Accent { from: Color, via: Color, to: Color, area: Rect }
+}
+
+/// Premultiplied pixels, straight from a decoder or resampled.
+pub struct Image { pub w: u32 = 0, pub h: u32 = 0, pub px: Vec<u32> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum Fit { Stretch, Cover, Contain }
+
+pub struct Canvas {
+    pub w: u32
+    pub h: u32
+    pub px: Vec<u32>
+    /// Nothing outside is touched. Edges are rounded to whole pixels and the canvas bounds always apply.
+    pub clip: Rect
+    /// Scratch, kept so that drawing does not allocate: coverage, source pixels and mask texels of a row.
+    priv mask: Vec<u8> = []
+    priv row: Vec<u32> = []
+    priv texels: Vec<u32> = []
+    /// Signed area deltas while a path is filled.
+    priv area: Vec<f32> = []
+}
+
+/// An outline built from lines and circular arcs, in canvas coordinates.
+pub struct Path { pub segments: Vec<Segment> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum Segment {
+    Move { x: f32, y: f32 }
+    Line { x: f32, y: f32 }
+    /// A quarter circle of radius `r` from the current point; clockwise on screen when `cw`.
+    Arc { x: f32, y: f32, r: f32, cw: bool }
+    Close
+}
+
+/// Everything that names a glyph run's look. `family` indexes `Fonts.family`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Font {
+    pub family: u32 = 0
+    /// pixels
+    pub size: f32 = 14.0
+    pub weight: u32 = 400
+    pub italic: bool = false
+    /// Material Symbols FILL axis, 0 or 1.
+    pub fill: bool = false
+    /// extra pixels after each glyph
+    pub spacing: f32 = 0.0
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Align { Start, Center, End }
+
+/// How to lay a string out. Lines past `max_lines`, or text past `width` on the last, end in "…".
+@derive(Copy, Eq, Hash, Show)
+pub struct TextOptions {
+    pub width: Option<f32> = .None
+    pub max_lines: u32 = 1
+    /// break between any characters instead of at words
+    pub wrap_anywhere: bool = false
+    pub align: Align = .Start
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextSize { pub w: f32 = 0.0, pub h: f32 = 0.0, pub baseline: f32 = 0.0, pub lines: u32 = 0 }

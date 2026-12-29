@@ -1,0 +1,37 @@
+namespace wayland
+
+test "the socket is found like libwayland does" {
+    assert socket_path("/run/user/1", "") == "/run/user/1/wayland-0"
+    assert socket_path("/run/user/1", "wayland-3") == "/run/user/1/wayland-3"
+    assert socket_path("/run/user/1", "/tmp/w") == "/tmp/w"
+}
+
+test "flushing carries more descriptors than one message can, in order" {
+    provide { sys.Host } {
+        let path = "@angerspren-wayland-test"
+        let listener = sys.listen(path)?
+        let a = sys.connect(path)?
+        let waiting: Vec<sys.Poll> = [sys.Poll { fd: listener, events: sys.POLLIN, revents: 0 }]
+        sys.poll(mut waiting, 2000)
+        let b = sys.accept(listener)?
+        let c = Client.new("C")
+        let sent = c.tx.clone()
+        for i in 0..40 {
+            let fd = sys.memfd("t", 1)?
+            sys.write_at(fd, [i.to_u8()], 0)?
+            c.tx_fds.push(fd)
+            c.fds_to_close.push(fd)
+        }
+        c.flush(a)
+        assert c.tx.is_empty() && c.tx_fds.is_empty() && c.fds_to_close.is_empty()
+        let bytes = std.bytes.Bytes.new()
+        let fds: Vec<i32> = []
+        while sys.recv(b, mut bytes, mut fds) is .Moved { .. } {}
+        assert bytes.view_of() == sent.view_of() && fds.len() == 40
+        for i in 0..40 { assert sys.read_all_at(fds[i], 1)? == [i.to_u8()]; sys.close(fds[i]) }
+        sys.close(b)
+        c.read_from(a, 0)
+        assert c.failed == .Some("the compositor closed the connection")
+        sys.close(a); sys.close(listener)
+    }
+}

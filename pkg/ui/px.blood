@@ -1,0 +1,67 @@
+/// Whole physical pixels: what clips and damage are made of.
+namespace ui
+
+/// `x1` and `y1` are outside.
+@derive(Copy, Eq, Show)
+struct Px { x0: i32 = 0, y0: i32 = 0, x1: i32 = 0, y1: i32 = 0 }
+
+fn Px.empty(a: Px) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+
+fn Px.meet(a: Px, b: Px) -> Px {
+    Px { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+
+/// The smallest rectangle around both; an empty one adds nothing.
+fn Px.join(a: Px, b: Px) -> Px {
+    if a.empty() { return b }
+    if b.empty() { return a }
+    Px { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+fn Px.area(a: Px) -> i64 { if a.empty() { 0 } else { (a.x1 - a.x0).to_i64() * (a.y1 - a.y0).to_i64() } }
+
+fn Px.holds(a: Px, x: f32, y: f32) -> bool {
+    x >= a.x0.to_f32() && x < a.x1.to_f32() && y >= a.y0.to_f32() && y < a.y1.to_f32()
+}
+
+fn Px.rect(a: Px) -> paint.Rect {
+    if a.empty() { return paint.Rect {} }
+    paint.Rect { x: a.x0.to_f32(), y: a.y0.to_f32(), w: (a.x1 - a.x0).to_f32(), h: (a.y1 - a.y0).to_f32() }
+}
+
+/// Everything `r` touches.
+fn Px.around(r: paint.Rect) -> Px {
+    if !(r.w > 0.0 && r.h > 0.0) { return Px {} }
+    Px {
+        x0: tame(r.x).floor().to_i32(), y0: tame(r.y).floor().to_i32()
+        x1: tame(r.x + r.w).ceil().to_i32(), y1: tame(r.y + r.h).ceil().to_i32()
+    }
+}
+
+/// Moves the edges to whole pixels, so that neighbours still touch.
+priv fn snapped(r: paint.Rect) -> paint.Rect {
+    let x = r.x.round()
+    let y = r.y.round()
+    paint.Rect { x, y, w: (r.x + r.w).round() - x, h: (r.y + r.h).round() - y }
+}
+
+/// Damaged areas, kept few: near ones merge.
+priv const MOST_DAMAGE: u64 = 12
+
+priv fn damage(mut all: Vec<Px>, area: Px) {
+    let new = area
+    if new.empty() { return }
+    loop {
+        let best = all.len()
+        let least: i64 = std.i64.MAX
+        for i in 0..all.len() {
+            let waste = all[i].join(new).area() - all[i].area() - new.area()
+            if waste < least { least = waste; best = i }
+        }
+        // painting a few pixels twice costs less than walking the scene once more
+        if best == all.len() || (least > 4096 && all.len() < MOST_DAMAGE) { all.push(new); return }
+        new = all[best].join(new)
+        let _ = all.swap_remove(best) ?? new
+        continue
+    }
+}

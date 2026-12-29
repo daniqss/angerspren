@@ -1,0 +1,132 @@
+/// The bluetooth page: the adapter with its power and scanning, and every device it knows: connected
+/// ones first, then paired, then whatever the scan found.
+namespace shell
+
+@derive(Eq, Show)
+pub enum BluetoothMsg {
+    Scan
+    Power
+    /// connects the device, disconnects it, or pairs it the first time
+    Use { path: str }
+    Forget { path: str }
+}
+
+pub struct BluetoothPage {
+    /// The device the keyboard is on, by path: the list sorts itself again under it. Empty is the first.
+    priv device: str = ""
+    /// Where it was when it was chosen, which is where the keyboard stays when the device goes.
+    priv row: u64 = 0
+    /// how often the page was shown, for each time to start at the top
+    priv visits: u64 = 0
+}
+
+pub fn BluetoothPage.new() -> BluetoothPage { BluetoothPage {} }
+
+/// The chosen row of `rows`; 0 when there are none.
+fn BluetoothPage.chosen(p: BluetoothPage, rows: Vec<services.BtDevice>) -> u64 {
+    rows.find_index { d => d.path == p.device } ?? std.num.min(p.row, rows.len().saturating_sub(1))
+}
+
+/// Keeps to the device in `row`.
+priv fn BluetoothPage.choose(mut p: BluetoothPage, rows: Vec<services.BtDevice>, row: u64) {
+    if row >= rows.len() { return }
+    p.device = rows[row].path.clone()
+    p.row = row
+}
+
+pub fn App.enter_bluetooth(mut a: App, now: u64) { a.menu.bluetooth = BluetoothPage { visits: a.menu.bluetooth.visits + 1 } }
+
+pub fn App.update_bluetooth(mut a: App, move msg: BluetoothMsg, info: ui.Info, now: u64) {
+    match msg {
+        .Scan => a.system.bluetooth.toggle_scan(mut a.system.bus)
+        .Power => a.system.bluetooth.toggle_power(mut a.system.bus)
+        .Use(path) => {
+            let rows = a.bluetooth_rows()
+            if rows.find_index({ d => d.path == path }) is .Some(row) { a.menu.bluetooth.choose(rows, row) }
+            a.system.bluetooth.activate(mut a.system.bus, path)
+        }
+        .Forget(path) => a.system.bluetooth.forget(mut a.system.bus, path)
+    }
+}
+
+pub fn App.bluetooth_key(mut a: App, key: desk.Key, text: str, now: u64) -> bool {
+    let rows = a.bluetooth_rows()
+    let row = a.menu.bluetooth.chosen(rows)
+    match ui_key(key) {
+        .Up | .Char('k') => a.menu.bluetooth.choose(rows, stepped(row, -1, rows.len()))
+        .Down | .Char('j') => a.menu.bluetooth.choose(rows, stepped(row, 1, rows.len()))
+        .Enter => if row < rows.len() { a.update_bluetooth(.Use(rows[row].path.clone()), ui.Info {}, now) }
+        .Delete => if row < rows.len() {
+            a.menu.bluetooth.choose(rows, row)
+            a.system.bluetooth.forget(mut a.system.bus, rows[row].path)
+        }
+        .Char('s') => a.system.bluetooth.toggle_scan(mut a.system.bus)
+        _ => return false
+    }
+    true
+}
+
+/// What the list shows: nothing while the adapter is off.
+fn App.bluetooth_rows(a: App) -> Vec<services.BtDevice> {
+    if a.system.bluetooth.adapter() is .Some(adapter) && adapter.powered { a.system.bluetooth.rows() } else { [] }
+}
+
+priv fn tooth(move msg: BluetoothMsg) -> Msg { .Menu(.Bluetooth(msg)) }
+
+pub fn draw_bluetooth(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    let rows = a.bluetooth_rows()
+    let on = a.system.bluetooth.adapter() is .Some(adapter) && adapter.powered
+    v.col("", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        draw_adapter(mut v, a, on)
+        if rows.is_empty() {
+            let note = if on { "No devices, press S to scan" } else { "Bluetooth is off" }
+            v.stack("", ui.Box { w: .Fill, h: .Fill }) { mut v => empty_note(mut v, t, note) }
+            return
+        }
+        let chosen = a.menu.bluetooth.chosen(rows)
+        let how = ui.List {
+            count: rows.len(), row: ui.kit.sizes.MENU_ROW, gap: 2.0, focus: .Some(chosen)
+            scroll: ui.Scroll { bar: .Some(t.scroll_bar()), rewind: a.menu.bluetooth.visits }
+        }
+        v.list("list", ui.Box { w: .Fill, h: .Fill, clip: true }, how) { mut v, i => draw_bt_device(mut v, t, rows[i], i == chosen) }
+    }
+}
+
+/// The adapter's name and state, and the buttons to scan and to turn it off.
+priv fn draw_adapter(mut v: ui.View<Msg>, a: App, on: bool) {
+    let t = a.theme
+    let adapter = a.system.bluetooth.adapter()
+    let name = if adapter is .Some(x) { x.name.clone() } else { "No adapter" }
+    let scanning = adapter is .Some(x) && x.discovering
+    let box = ui.Box {
+        w: .Fill, h: .Px(52.0), pad: ui.Insets { l: 14.0, r: 10.0 }, gap: 10.0, bg: .Color(t.surface_container)
+        radius: paint.Radii.all(ui.kit.sizes.RADIUS), border: ui.kit.sizes.BORDER, border_color: t.outline_variant
+    }
+    v.row("adapter", box) { mut v =>
+        let icon = ui.Icon { size: ui.kit.sizes.ICON_LARGE, weight: 600, color: .Color(if on { t.primary } else { t.outline }) }
+        v.icon(if on { "bluetooth" } else { "bluetooth_disabled" }, icon)
+        v.col("", ui.Box { w: .Fill }) { mut v =>
+            v.text(name, ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, weight: 700, color: .Color(t.on_surface), w: .Fill })
+            v.text(a.system.bluetooth.summary(), ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface_variant), w: .Fill })
+        }
+        let turn = v.cycle("turn", scanning, 2000)
+        ui.kit.icon_button(mut v, t, "scan", "radar", ui.kit.IconButton { active: scanning, disabled: !on, turn })
+        if on { v.on_click(tooth(.Scan)) }
+        ui.kit.icon_button(mut v, t, "power", "power_settings_new", ui.kit.IconButton { active: on, disabled: adapter.is_none() })
+        if adapter.is_some() { v.on_click(tooth(.Power)) }
+    }
+}
+
+priv fn draw_bt_device(mut v: ui.View<Msg>, t: ui.kit.Theme, d: services.BtDevice, selected: bool) {
+    let (title, subtitle, symbol) = (d.title(), d.state_text(), d.symbol())
+    let color = if d.connected { t.primary } else { t.on_surface }
+    ui.kit.list_row_with(mut v, t, "row", ui.kit.ListRow { title, subtitle, symbol, leading: .Symbol(.Some(color)), selected }) { mut v =>
+        if d.battery is .Some(level) { v.text("$level%", ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface_variant) }) }
+        if d.paired {
+            ui.kit.icon_button(mut v, t, "forget", "link_off", ui.kit.IconButton { size: 28.0, color: .Some(t.error) })
+            v.on_click(tooth(.Forget(d.path.clone())))
+        }
+    }
+    v.on_click(tooth(.Use(d.path.clone())))
+}

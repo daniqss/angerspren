@@ -1,0 +1,354 @@
+/// The marshalling format: signatures, alignment and the two byte orders.
+namespace dbus
+
+/// Why bytes are not a D-Bus message.
+@derive(Eq, Show)
+pub struct Malformed { pub why: str }
+
+priv const MAX_ARRAY: u64 = 67_108_864
+priv const MAX_MESSAGE: u64 = 134_217_728
+/// Containers inside containers, counting variants; the specification's own limit.
+priv const MAX_DEPTH: u64 = 64
+/// Most values in one message. An empty array takes 4 bytes on the wire and dozens in memory, so
+/// without this a large message of them would exhaust memory. Byte arrays count as one.
+priv const MAX_VALUES: u64 = 1_000_000
+
+priv fn aligned(at: u64, to: u64) -> u64 { (at + to - 1) / to * to }
+
+/// How a type starting with `c` is aligned.
+priv fn alignment(c: u8) -> u64 {
+    match c {
+        'y' | 'g' | 'v' => 1
+        'n' | 'q' => 2
+        'x' | 't' | 'd' | '(' | '{' => 8
+        _ => 4
+    }
+}
+
+priv fn is_basic(c: u8) -> bool { std.bytes.of_str("ybnqiuxtdsogh").contains(c) }
+
+/// Where the complete type starting at `at` ends, `None` when there is no valid one.
+priv fn type_end(sig: [u8], at: u64, arrays: u64, structs: u64) -> Option<u64> {
+    if at >= sig.len() || arrays > 32 || structs > 32 { return .None }
+    if is_basic(sig[at]) || sig[at] == 'v' { return .Some(at + 1) }
+    if sig[at] == 'a' {
+        if at + 1 >= sig.len() || sig[at + 1] != '{' { return type_end(sig, at + 1, arrays + 1, structs) }
+        if at + 2 >= sig.len() || !is_basic(sig[at + 2]) { return .None }
+        let end = type_end(sig, at + 3, arrays + 1, structs + 1)?
+        return if end < sig.len() && sig[end] == '}' { .Some(end + 1) } else { .None }
+    }
+    if sig[at] != '(' { return .None }
+    let end = type_end(sig, at + 1, arrays, structs + 1)?
+    while end < sig.len() && sig[end] != ')' { end = type_end(sig, end, arrays, structs + 1)? }
+    if end < sig.len() { .Some(end + 1) } else { .None }
+}
+
+/// Whether `sig` is any number of complete types.
+pub fn is_signature(sig: str) -> bool {
+    let bytes = std.bytes.of_str(sig)
+    if bytes.len() > 255 { return false }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some(end) = type_end(bytes, at, 0, 0) else { return false }
+        at = end
+    }
+    true
+}
+
+/// Whether `path` is an object path. Check the ones peers hand us before calling them: the bus
+/// disconnects whoever sends an invalid one.
+pub fn is_path(path: str) -> bool {
+    if path == "/" { return true }
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("//") { return false }
+    std.bytes.of_str(path).all { c => c == '/' || c == '_' || std.text.is_ascii_alnum(c) }
+}
+
+/// Whether `name` is a unique or well-known bus name; the same warning applies.
+pub fn is_bus_name(name: str) -> bool {
+    let unique = name.starts_with(":")
+    let rest = name[if unique { 1 } else { 0 }..].clone()
+    let parts = rest.split(".")
+    if name.len() > 255 || parts.len() < 2 { return false }
+    parts.all { p =>
+        let b = std.bytes.of_str(p)
+        !b.is_empty() && (unique || !std.text.is_ascii_digit(b[0]))
+            && b.all { c => c == '_' || c == '-' || std.text.is_ascii_alnum(c) }
+    }
+}
+
+@derive(Copy)
+priv struct Reader { src: [u8], at: u64, big: bool, values: u64 }
+
+priv fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { Malformed } {
+    if n > r.src.len() - r.at { fail Malformed { why: "a value runs past the end" } }
+    r.at += n
+    r.src[r.at - n..r.at]
+}
+
+priv fn Reader.align(mut r: Reader, to: u64) fails { Malformed } {
+    let _ = r.take(aligned(r.at, to) - r.at)?
+}
+
+priv fn Reader.u16(mut r: Reader) -> u16 fails { Malformed } {
+    r.align(2)?
+    let b = r.take(2)?
+    if r.big { std.bytes.load_u16_be(b, 0) } else { std.bytes.load_u16_le(b, 0) }
+}
+
+priv fn Reader.u32(mut r: Reader) -> u32 fails { Malformed } {
+    r.align(4)?
+    let b = r.take(4)?
+    if r.big { std.bytes.load_u32_be(b, 0) } else { std.bytes.load_u32_le(b, 0) }
+}
+
+priv fn Reader.u64(mut r: Reader) -> u64 fails { Malformed } {
+    r.align(8)?
+    let b = r.take(8)?
+    if r.big { std.bytes.load_u64_be(b, 0) } else { std.bytes.load_u64_le(b, 0) }
+}
+
+/// `len` bytes of text and the zero after them.
+priv fn Reader.text(mut r: Reader, len: u64) -> str fails { Malformed } {
+    let from = r.at
+    let whole = std.bytes.find_byte(r.take(len)?, 0, len, 0) == len
+    if !whole || r.take(1)?[0] != 0 { fail Malformed { why: "a string is not terminated where it says" } }
+    std.text.from_utf8_slice(r.src[from..from + len]) catch { std.Malformed { .. } => fail Malformed { why: "a string is not UTF-8" } }
+}
+
+priv fn Reader.signature(mut r: Reader) -> str fails { Malformed } {
+    let len = r.take(1)?[0].to_u64()
+    let s = r.text(len)?
+    if !is_signature(s) { fail Malformed { why: "invalid signature" } }
+    s
+}
+
+/// Reads one value of the complete type at `sig[at..]`, which must be valid.
+priv fn Reader.value(mut r: Reader, sig: [u8], at: u64, depth: u64) -> Value fails { Malformed } {
+    if depth > MAX_DEPTH { fail Malformed { why: "nested too deep" } }
+    r.values += 1
+    if r.values > MAX_VALUES { fail Malformed { why: "too many values" } }
+    match sig[at] {
+        'y' => .Byte(r.take(1)?[0])
+        'b' => match r.u32()? {
+            0 => .Bool(false)
+            1 => .Bool(true)
+            _ => fail Malformed { why: "a boolean is neither 0 nor 1" }
+        }
+        'n' => .I16(r.u16()?.to_i16())
+        'q' => .U16(r.u16()?)
+        'i' => .I32(r.u32()?.to_i32())
+        'u' => .U32(r.u32()?)
+        'x' => .I64(r.u64()?.to_i64())
+        't' => .U64(r.u64()?)
+        'd' => .F64(std.f64.from_bits(r.u64()?))
+        'h' => .Fd(r.u32()?)
+        's' => {
+            let len = r.u32()?.to_u64()
+            .Str(r.text(len)?)
+        }
+        'o' => {
+            let len = r.u32()?.to_u64()
+            let path = r.text(len)?
+            if !is_path(path) { fail Malformed { why: "invalid object path" } }
+            .Path(path)
+        }
+        'g' => .Sig(r.signature()?)
+        'v' => {
+            let inner = r.signature()?
+            let types = std.bytes.of_str(inner)
+            if !(type_end(types, 0, 0, 0) is .Some(end) && end == types.len()) {
+                fail Malformed { why: "a variant needs one type" }
+            }
+            Value.variant(r.value(types, 0, depth + 1)?)
+        }
+        'a' => r.array(sig, at + 1, depth + 1)?
+        _ => {
+            r.align(8)?
+            let fields: Vec<Value> = []
+            let i = at + 1
+            while sig[i] != ')' {
+                fields.push(r.value(sig, i, depth + 1)?)
+                i = type_end(sig, i, 0, 0) ?? sig.len()
+            }
+            .Struct(fields)
+        }
+    }
+}
+
+/// An array whose element type is at `sig[at..]`.
+priv fn Reader.array(mut r: Reader, sig: [u8], at: u64, depth: u64) -> Value fails { Malformed } {
+    let len = r.u32()?.to_u64()
+    if len > MAX_ARRAY { fail Malformed { why: "an array is over 64 MiB" } }
+    r.align(alignment(sig[at]))?
+    if sig[at] == 'y' { return .Bytes(r.take(len)?.to_vec()) }
+    if len > r.src.len() - r.at { fail Malformed { why: "an array runs past the end" } }
+    let end = r.at + len
+    let last = type_end(sig, if sig[at] == '{' { at + 2 } else { at }, 0, 0) ?? sig.len()
+    let out: Value = if sig[at] == '{' {
+        let entries: Vec<Entry> = []
+        while r.at < end {
+            r.align(8)?
+            entries.push(Entry { key: r.value(sig, at + 1, depth)?, value: r.value(sig, at + 2, depth)? })
+        }
+        .Dict { key: std.text.from_utf8_lossy(sig[at + 1..at + 2]), of: std.text.from_utf8_lossy(sig[at + 2..last]), entries }
+    } else {
+        let items: Vec<Value> = []
+        while r.at < end { items.push(r.value(sig, at, depth)?) }
+        .Array { of: std.text.from_utf8_lossy(sig[at..last]), items }
+    }
+    if r.at != end { fail Malformed { why: "an array ends inside an element" } }
+    out
+}
+
+/// Reads the values `sig` lists from the start of `bytes`, which must hold nothing else.
+pub fn decode(sig: str, bytes: [u8], big: bool) -> Vec<Value> fails { Malformed } {
+    if !is_signature(sig) { fail Malformed { why: "invalid signature" } }
+    let r = Reader { src: bytes, at: 0, big, values: 0 }
+    let out = r.values_of(sig)?
+    if r.at != bytes.len() { fail Malformed { why: "bytes left after the last value" } }
+    out
+}
+
+priv fn Reader.values_of(mut r: Reader, sig: str) -> Vec<Value> fails { Malformed } {
+    let types = std.bytes.of_str(sig)
+    let out: Vec<Value> = []
+    let at: u64 = 0
+    while at < types.len() {
+        out.push(r.value(types, at, 0)?)
+        at = type_end(types, at, 0, 0) ?? types.len()
+    }
+    out
+}
+
+priv fn pad(mut out: std.bytes.Bytes, to: u64) { out.resize(aligned(out.len(), to), 0) }
+
+/// Text ends at its first zero: the bus disconnects whoever sends one inside a string.
+priv fn push_text(mut out: std.bytes.Bytes, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+    pad(mut out, 4)
+    out.push_u32_le(end.to_u32())
+    out.push_bytes(bytes[..end])
+    out.push_byte(0)
+}
+
+priv fn push_sig(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(s.len().to_u8())
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+/// Appends `v` in little endian; `out` must start at a multiple of 8 in the message.
+pub fn encode(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Byte(n) => out.push_byte(n)
+        .Bool(b) => { pad(mut out, 4); out.push_u32_le(if b { 1 } else { 0 }) }
+        .I16(n) => { pad(mut out, 2); out.push_u16_le(n.to_u16()) }
+        .U16(n) => { pad(mut out, 2); out.push_u16_le(n) }
+        .I32(n) => { pad(mut out, 4); out.push_u32_le(n.to_u32()) }
+        .U32(n) => { pad(mut out, 4); out.push_u32_le(n) }
+        .I64(n) => { pad(mut out, 8); out.push_u64_le(n.to_u64()) }
+        .U64(n) => { pad(mut out, 8); out.push_u64_le(n) }
+        .F64(n) => { pad(mut out, 8); out.push_u64_le(std.f64.to_bits(n)) }
+        .Fd(n) => { pad(mut out, 4); out.push_u32_le(n) }
+        .Str(s) => push_text(mut out, s)
+        .Path(s) => push_text(mut out, s)
+        .Sig(s) => push_sig(mut out, s)
+        .Bytes(b) => { pad(mut out, 4); out.push_u32_le(b.len().to_u32()); out.push_bytes(b) }
+        .Array { of, items } => {
+            let len_at = open_array(mut out, alignment(std.bytes.of_str(of)[0]))
+            let start = out.len()
+            for x in items { encode(mut out, x) }
+            out.put_u32_le(len_at, (out.len() - start).to_u32())
+        }
+        .Dict { entries, .. } => {
+            let len_at = open_array(mut out, 8)
+            let start = out.len()
+            for e in entries { pad(mut out, 8); encode(mut out, e.key); encode(mut out, e.value) }
+            out.put_u32_le(len_at, (out.len() - start).to_u32())
+        }
+        .Struct(fields) => {
+            pad(mut out, 8)
+            for f in fields { encode(mut out, f) }
+        }
+        .Variant(b) => {
+            let sig = ""
+            push_signature(mut sig, b[0])
+            push_sig(mut out, sig)
+            encode(mut out, b[0])
+        }
+    }
+}
+
+/// Leaves room for an array's length, aligned for its first element, and answers where it goes.
+priv fn open_array(mut out: std.bytes.Bytes, element: u64) -> u64 {
+    pad(mut out, 4)
+    let at = out.len()
+    out.push_u32_le(0)
+    pad(mut out, element)
+    at
+}
+
+/// What the front of a stream holds.
+priv enum Frame {
+    /// Not all of it arrived yet.
+    Partial
+    /// `len` bytes with a type we don't know, to be skipped as the specification asks.
+    Unknown { len: u64 }
+    /// A message of `len` bytes; the body is broken when `broken` says why. The bus checks headers but
+    /// not every bus checks bodies, so a broken one is its sender's fault, not the connection's.
+    Whole { len: u64, message: Message, broken: Option<str> }
+}
+
+/// Reads the message at the start of `src`; failing means the stream can't be followed any more.
+priv fn read_frame(src: [u8]) -> Frame fails { Malformed } {
+    if src.len() < 16 { return .Partial }
+    let big = src[0] == 'B'
+    if !big && src[0] != 'l' { fail Malformed { why: "unknown byte order" } }
+    if src[3] != 1 { fail Malformed { why: "unknown protocol version" } }
+    let head = Reader { src, at: 4, big, values: 0 }
+    let body_len = head.u32()?.to_u64()
+    let serial = head.u32()?
+    let fields_len = head.u32()?.to_u64()
+    if fields_len > MAX_ARRAY || body_len > MAX_MESSAGE { fail Malformed { why: "a message is over 128 MiB" } }
+    let body_at = aligned(16 + fields_len, 8)
+    let len = body_at + body_len
+    if len > MAX_MESSAGE { fail Malformed { why: "a message is over 128 MiB" } }
+    if src.len() < len { return .Partial }
+
+    let kind: Kind = match src[1] {
+        1 => .Call
+        2 => .Reply
+        3 => .Error
+        4 => .Signal
+        0 => fail Malformed { why: "invalid message type" }
+        _ => return .Unknown { len }
+    }
+    let m = Message { kind, serial, no_reply: src[2] & 1 == 1 }
+    let sig = ""
+    let fields = Reader { src: src[..body_at], at: 12, big, values: 0 }
+    for f in fields.values_of("a(yv)")?[0].as_items() ?? [] {
+        let text = f.str_at(1)
+        match f.i64_at(0) {
+            1 => { m.path = text }
+            2 => { m.iface = text }
+            3 => { m.member = text }
+            4 => { m.error = text }
+            5 => { m.reply_to = f.i64_at(1).to_u32() }
+            6 => { m.dest = text }
+            7 => { m.sender = text }
+            8 => { sig = text }
+            _ => {}
+        }
+    }
+    let complete = match kind {
+        .Call => m.path != "" && m.member != ""
+        .Signal => m.path != "" && m.iface != "" && m.member != ""
+        .Error => m.error != "" && m.reply_to != 0
+        .Reply => m.reply_to != 0
+    }
+    if !complete || serial == 0 { fail Malformed { why: "a header field is missing" } }
+    let broken: Option<str> = .None
+    m.body = decode(sig, src[body_at..len], big) catch { Malformed { why } => { broken = .Some(why); [] } }
+    .Whole { len, message: m, broken }
+}

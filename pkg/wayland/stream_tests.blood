@@ -1,0 +1,118 @@
+/// Properties of the byte stream itself, over events a hostile compositor could send.
+namespace wayland
+
+/// Sixty events for objects that exist, with arbitrary arguments. Few are malformed, because the
+/// first of those ends the connection and hides the rest.
+priv fn arbitrary_events(mut f: Fake, mut t: std.Tape) {
+    let sent: u64 = 0
+    while sent < 60 {
+        let id = if t.pick(12) == 0 { SERVER_IDS } else { t.pick(f.kinds.len()).to_u32() }
+        let kind = if id == SERVER_IDS { Kind.DataOffer } else { f.kinds[id.to_u64()] }
+        if kind is .Display && t.pick(50) != 0 { continue }
+        let opcode = t.pick(11).to_u32()
+        let args = layout(kind, opcode) ?? (if t.pick(3000) == 0 { "u" } else { continue })
+        sent += 1
+        let at = begin(mut f.out, id, opcode)
+        for k in std.bytes.of_str(args) {
+            match k {
+                'h' => {}
+                's' => push_text(mut f.out, "text/plain")
+                'a' => { f.out.push_u32_le(4); f.out.push_u32_le(9) }
+                'n' => f.out.push_u32_le(SERVER_IDS + (if t.pick(50) == 0 { 7 } else { 0 }))
+                'o' => f.out.push_u32_le(if t.pick(3) == 0 { t.pick(f.kinds.len() + 2).to_u32() } else { newest(f, .Surface) })
+                _ => f.out.push_u32_le(if t.pick(2) == 0 { t.pick(8).to_u32() } else { t.pick_any().to_u32() })
+            }
+        }
+        if t.pick(1000) == 0 { f.out.push_byte(0) }
+        finish(mut f.out, at)
+    }
+}
+
+/// A client with every kind of object alive.
+priv fn busy(mut f: Fake) -> Client needs { std.test.Asserts, Xkb, sys.Host } {
+    let c = ready(mut f)
+    let bar = mapped(mut f, mut c, BAR, 48, 1080)
+    let _ = c.popup(bar, PopupOptions { at: Rect { x: 0, y: 0, w: 1, h: 1 }, width: 10, height: 10 })
+    let _ = c.register_shortcut("angerspren", "menu", "")
+    c.request_frame(bar)
+    event(mut f, newest(f, .Pointer), 0, [1, newest(f, .Surface), 0, 0])
+    event(mut f, newest(f, .Pointer), 3, [2, 0, BUTTON_LEFT, 1])
+    talk(mut f, mut c)
+    let icon = c.drag_icon(8, 8, 0, 0)
+    assert c.start_drag(bar, ["text/uri-list"], .Some(icon))
+    talk(mut f, mut c)
+    let _ = drain(mut c)
+    c
+}
+
+/// Descriptors nobody has open, enough for any stream here.
+priv fn plenty() -> Vec<i32> { [900 + i.to_i32() for i in 0..64] }
+
+test "feeding a stream byte by byte equals feeding it at once" (seed: u64) {
+    provide { sys.Host, Xkb } {
+        let t = std.tape.fresh(seed)
+        for _ in 0..20 {
+            let f = fake()
+            let g = fake()
+            let whole = busy(mut f)
+            let split = busy(mut g)
+            arbitrary_events(mut f, mut t)
+            whole.receive(f.out, plenty(), 5000)
+            split.receive([], plenty(), 5000)
+            for i in 0..f.out.len() { split.receive(f.out.view_range(i, i + 1), [], 5000) }
+            assert whole.failed == split.failed && whole.tx.view_of() == split.tx.view_of()
+            assert drain(mut whole) == drain(mut split)
+            assert whole.fds_to_close == split.fds_to_close && whole.next_deadline() == split.next_deadline()
+        }
+    }
+}
+
+test "no event a compositor can send traps, and the shell can still ask for anything" (seed: u64) {
+    provide { sys.Host, Xkb, Pixels } {
+        let t = std.tape.fresh(seed + 1000)
+        let seen: u64 = 0
+        for _ in 0..40 {
+            let f = fake()
+            let c = busy(mut f)
+            let ids = [s.n for s in c.surfaces]
+            arbitrary_events(mut f, mut t)
+            c.receive(f.out, plenty(), 5000)
+            seen += drain(mut c).len()
+            c.tick(std.u64.MAX)
+            let _ = drain(mut c)
+            for n in ids {
+                let id = SurfaceId { n }
+                let _ = c.present(id, [1u32; 6], 2, 3, [Rect { x: -4, y: 1, w: 90, h: 1 }])?
+                c.clear(id)?
+                c.request_frame(id)
+                c.unmap(id)
+                c.map(id)
+                c.destroy(id)
+            }
+            c.settle()
+            assert c.surfaces.is_empty()
+            for fd in c.fds_to_close { if fd < 900 { sys.close(fd) } }
+        }
+        // the streams must get past the parser for this to mean anything
+        assert seen > 40 * 5
+    }
+}
+
+test "random bytes never trap" (seed: u64) {
+    provide { sys.Host, Xkb } {
+        let t = std.tape.fresh(seed + 2000)
+        let refused: u64 = 0
+        for _ in 0..200 {
+            let c = Client.new("C")
+            for _ in 0..4 {
+                let n = t.pick(60)
+                // small words make plausible ids and sizes
+                let bytes = [(if t.pick(3) == 0 { t.pick(256) } else { t.pick(3) }).to_u8() for _ in 0..n]
+                c.receive(bytes, [900], 0)
+            }
+            let _ = drain(mut c)
+            if c.failed.is_some() { refused += 1 }
+        }
+        assert refused > 0
+    }
+}

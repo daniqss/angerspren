@@ -1,0 +1,173 @@
+/// Pictures by name. Views ask for what they need and draw nothing until it is there; `Host` decodes
+/// what was asked for between frames, and pictures nobody asks for any more are dropped.
+namespace shell
+
+@derive(Eq)
+priv enum Source {
+    /// the first of these files that is a picture
+    Files { paths: Vec<str> }
+    /// a whole file, PNG or SVG
+    Bytes { bytes: Vec<u8> }
+    Pixels { w: u32, h: u32, rgba: Vec<u8> }
+}
+
+priv struct Piece {
+    key: str
+    source: Option<Source>
+    px: u32
+    fit: paint.Fit
+    id: ui.ImageId
+    bytes: u64 = 0
+    /// the turn it was last asked for
+    used: u64
+}
+
+pub struct Art {
+    priv pieces: Vec<Piece> = []
+    priv index: Map<str, u64> = Map.new()
+    priv turn: u64 = 0
+    priv bytes: u64 = 0
+    priv waiting: u64 = 0
+}
+
+/// Decoded pictures kept although nobody shows them, to open the menu without a flicker.
+priv const KEEP_BYTES: u64 = 16777216
+
+pub fn Art.new() -> Art { Art {} }
+
+/// The picture in file `path`, for a square of `px` physical pixels.
+pub fn Art.file(mut art: Art, path: str, px: u32, fit: paint.Fit) -> ui.ImageId {
+    if path.is_empty() { return ui.ImageId.none() }
+    let key = "$px $fit $path"
+    if art.index.get_cloned(key) is .Some(i) { art.pieces[i].used = art.turn; return art.pieces[i].id }
+    art.want(move key, .Files { paths: [path.clone()] }, px, fit)
+}
+
+/// The picture in `bytes`, a PNG or SVG file.
+pub fn Art.bytes(mut art: Art, bytes: [u8], px: u32, fit: paint.Fit) -> ui.ImageId {
+    if bytes.is_empty() { return ui.ImageId.none() }
+    let key = "$px $fit ${bytes.len()} ${std.hash.fnv1a(bytes)}"
+    if art.index.get_cloned(key) is .Some(i) { art.pieces[i].used = art.turn; return art.pieces[i].id }
+    art.want(move key, .Bytes { bytes: bytes.to_vec() }, px, fit)
+}
+
+/// Pixels an app sent, straight alpha.
+pub fn Art.pixels(mut art: Art, p: services.Pixels, px: u32, fit: paint.Fit) -> ui.ImageId {
+    art.named_pixels("${std.hash.fnv1a(p.rgba)}", p, px, fit)
+}
+
+/// The same with a `name` that tells them from all others, for big ones that take too long to hash for
+/// every frame.
+pub fn Art.named_pixels(mut art: Art, name: str, p: services.Pixels, px: u32, fit: paint.Fit) -> ui.ImageId {
+    let key = "$px $fit ${p.w} $name"
+    if art.index.get_cloned(key) is .Some(i) { art.pieces[i].used = art.turn; return art.pieces[i].id }
+    art.want(move key, .Pixels { w: p.w, h: p.h, rgba: p.rgba.clone() }, px, fit)
+}
+
+/// An icon by theme name or path; `fallback` is a name or empty.
+pub fn Art.icon(mut art: Art, a: App, name: str, fallback: str, px: u32) -> ui.ImageId {
+    match a.icons.path(name, fallback, px) { .Some(path) => art.file(path, px, .Contain), .None => ui.ImageId.none() }
+}
+
+/// Where an app's own directory of icons may have one: right there, or laid out like a theme.
+priv const ICON_DIRS: [str; 11] = [
+    "", "hicolor/scalable/apps/", "hicolor/scalable/status/", "hicolor/48x48/apps/", "hicolor/48x48/status/", "hicolor/32x32/apps/"
+    "hicolor/32x32/status/", "hicolor/24x24/apps/", "hicolor/24x24/status/", "hicolor/22x22/apps/", "hicolor/22x22/status/"
+]
+
+/// `icon`, but one in directory `dir` comes before the theme's.
+pub fn Art.icon_in(mut art: Art, a: App, dir: str, name: str, px: u32) -> ui.ImageId {
+    if !dir.starts_with("/") || name.is_empty() || name.contains("/") { return art.icon(a, name, "", px) }
+    let themed = a.icons.path(name, "", px)
+    let key = "$px $dir/$name ${themed ?? ""}"
+    if art.index.get_cloned(key) is .Some(i) { art.pieces[i].used = art.turn; return art.pieces[i].id }
+    let paths: Vec<str> = []
+    for sub in ICON_DIRS { for ending in ["png", "svg"] { paths.push("$dir/$sub$name.$ending") } }
+    if move themed is .Some(path) { paths.push(move path) }
+    art.want(move key, .Files { paths }, px, .Contain)
+}
+
+priv fn Art.want(mut art: Art, move key: str, move source: Source, px: u32, fit: paint.Fit) -> ui.ImageId {
+    art.index.insert(key.clone(), art.pieces.len())
+    art.pieces.push(Piece { key, source: .Some(move source), px, fit, id: ui.ImageId.none(), used: art.turn })
+    art.waiting += 1
+    ui.ImageId.none()
+}
+
+/// Whether something asked for isn't decoded yet.
+pub fn Art.pending(art: Art) -> bool { art.waiting > 0 }
+
+/// Decodes one picture, so input is never kept waiting for more than that. True when it did.
+pub fn Art.load_one(mut art: Art, mut images: ui.Images) -> bool needs { std.sys.Fs } {
+    let .Some(i) = art.pieces.find_index({ p => p.source is .Some(_) }) else { return false }
+    art.waiting -= 1
+    let (px, fit) = (art.pieces[i].px, art.pieces[i].fit)
+    let image: Option<paint.Image> = match std.mem.take(mut art.pieces[i].source) {
+        .Some(.Files(paths)) => first_picture(paths, px, fit)
+        .Some(.Bytes(bytes)) => paint.decode_image(bytes, px, px, fit).ok()
+        .Some(.Pixels { w, h, rgba }) => .Some(shrink(paint.Image { w, h, px: premultiply(rgba) }, px))
+        .None => .None
+    }
+    // one that can't be read stays as an empty id, so it isn't tried again every frame
+    if move image is .Some(image) {
+        art.pieces[i].bytes = image.px.len() * 4
+        art.bytes += art.pieces[i].bytes
+        art.pieces[i].id = images.add(move image)
+    }
+    true
+}
+
+/// No picture worth showing is a bigger file.
+priv const MOST_FILE: u64 = 100_000_000
+
+/// The file at `path`. Paths come from other programs too, and reading a pipe or a device never ends.
+priv fn picture_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    // `stat` doesn't follow links
+    let real = (try std.sys.Fs.resolve(path)).ok()?
+    let stat = (try std.sys.Fs.stat(real)).ok()?
+    if stat.kind == .File && stat.len <= MOST_FILE { (try std.sys.Fs.read(real)).ok() } else { .None }
+}
+
+priv fn first_picture(paths: Vec<str>, px: u32, fit: paint.Fit) -> Option<paint.Image> needs { std.sys.Fs } {
+    for path in paths {
+        let bytes = picture_bytes(path)
+        if bytes is .Some(b) && paint.decode_image(b, px, px, fit) is .Ok(image) { return .Some(image) }
+    }
+    .None
+}
+
+/// Not larger than `px` on its longer side; pictures from apps can be huge.
+priv fn shrink(move image: paint.Image, px: u32) -> paint.Image {
+    let side = std.num.max(image.w, image.h)
+    if side <= px || px == 0 { return image }
+    let w = std.num.max(1u64, image.w.to_u64() * px.to_u64() / side.to_u64())
+    let h = std.num.max(1u64, image.h.to_u64() * px.to_u64() / side.to_u64())
+    paint.resample(image, w.to_u32(), h.to_u32())
+}
+
+priv fn over(c: u8, a: u32) -> u32 { (c.to_u32() * a + 127) / 255 }
+
+priv fn premultiply(rgba: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(rgba.len() / 4)
+    for i in 0..rgba.len() / 4 {
+        let a = rgba[i * 4 + 3].to_u32()
+        out.push(a << 24 | over(rgba[i * 4], a) << 16 | over(rgba[i * 4 + 1], a) << 8 | over(rgba[i * 4 + 2], a))
+    }
+    out
+}
+
+/// Ends a turn of the loop: frees the longest unused pictures while there are too many.
+pub fn Art.sweep(mut art: Art, mut images: ui.Images) {
+    art.turn += 1
+    while art.bytes > KEEP_BYTES || art.pieces.len() > 512 {
+        let oldest: u64 = 0
+        for i in 0..art.pieces.len() { if art.pieces[i].used < art.pieces[oldest].used { oldest = i } }
+        if art.pieces.is_empty() || art.pieces[oldest].used + 2 >= art.turn { return }
+        let gone = art.pieces.swap_remove(oldest) catch { std.NotFound { .. } => return }
+        images.remove(gone.id)
+        art.bytes -= gone.bytes
+        if gone.source is .Some(_) { art.waiting -= 1 }
+        let _ = art.index.remove(gone.key)
+        if oldest < art.pieces.len() { art.index.insert(art.pieces[oldest].key.clone(), oldest) }
+    }
+}

@@ -1,0 +1,41 @@
+/// Where a bus listens.
+namespace dbus
+
+/// The system bus when `DBUS_SYSTEM_BUS_ADDRESS` is not set.
+pub const SYSTEM_ADDRESS: str = "unix:path=/run/dbus/system_bus_socket"
+
+/// The Unix sockets in a D-Bus address such as `DBUS_SESSION_BUS_ADDRESS`, in the order to try them.
+/// Abstract ones start with `@`, as `sys.connect` takes them; other transports are left out.
+pub fn socket_paths(address: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let pairs = one[5..].clone()
+        for pair in pairs.split(",") {
+            if pair.starts_with("path=") {
+                if unescape(pair[5..]) is .Some(p) { out.push(p) }
+            } else if pair.starts_with("abstract=") {
+                if unescape(pair[9..]) is .Some(p) { out.push("@$p") }
+            }
+        }
+    }
+    out
+}
+
+/// Undoes `%xx`, `None` when one is cut short, isn't hexadecimal or leaves no valid path.
+priv fn unescape(s: str) -> Option<str> {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < src.len() {
+        if src[at] != '%' { out.push_byte(src[at]); at += 1; continue }
+        if src.len() - at < 3 { return .None }
+        let hi = std.enc.hex_nibble(src[at + 1])?
+        let lo = std.enc.hex_nibble(src[at + 2])?
+        if hi == 0 && lo == 0 { return .None }
+        out.push_byte(hi * 16 + lo)
+        at += 3
+    }
+    if out.is_empty() { return .None }
+    (try out.to_str()).ok()
+}

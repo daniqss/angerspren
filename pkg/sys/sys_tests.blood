@@ -1,0 +1,63 @@
+namespace sys
+
+priv fn wait(fd: i32) needs { Host } {
+    let p: Vec<Poll> = [Poll { fd, events: POLLIN, revents: 0 }]
+    poll(mut p, 2000)
+}
+
+test "a memfd holds what was written at an offset" {
+    provide { Host } {
+        let fd = memfd("t", 16)?
+        write_at(fd, b"abc", 4)?
+        let got = read_all_at(fd, 64)?
+        assert got.len() == 16 && got[3] == 0 && got[4] == 'a' && got[6] == 'c'
+        close(fd)
+    }
+}
+
+test "a socket carries bytes and file descriptors" {
+    provide { Host } {
+        let path = "@angerspren-sys-test"
+        let l = listen(path)?
+        let a = connect(path)?
+        wait(l)
+        let b = accept(l)?
+        let shared = memfd("shared", 8)?
+        write_at(shared, b"payload!", 0)?
+        assert send(a, b"hi", [shared]) == .Moved(2)
+        close(shared)
+        wait(b)
+        let bytes = std.bytes.Bytes.new()
+        let fds: Vec<i32> = []
+        assert recv(b, mut bytes, mut fds) == .Moved(2)
+        assert bytes.to_str()? == "hi" && fds.len() == 1
+        assert std.bytes.to_str(read_all_at(fds[0], 8)?)? == "payload!"
+        assert recv(b, mut bytes, mut fds) == .Blocked
+        close(a)
+        assert recv(b, mut bytes, mut fds) == .Closed
+        close(b); close(l); close(fds[0])
+    }
+}
+
+test "a captured child reports its output and exit code" {
+    provide { Host } {
+        let .Some(c) = spawn(["sh", "-c", "pwd; exit 3"], "/", capture: true) else { assert false; return }
+        let out = std.bytes.Bytes.new()
+        loop {
+            wait(c.out)
+            if read(c.out, mut out) is .Closed { break } else { continue }
+        }
+        assert out.to_str()? == "/\n"
+        let code = loop { if reap(c.pid) is .Some(code) { break code } else { continue } }
+        assert code == 3
+        close(c.out)
+    }
+}
+
+test "inotify records decode, and a truncated tail is dropped" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1); b.push_u32_le(IN_CLOSE_WRITE); b.push_u32_le(0); b.push_u32_le(16)
+    b.push_str("settings.json"); b.push_bytes([0, 0, 0])
+    b.push_u32_le(1); b.push_u32_le(8); b.push_u32_le(0); b.push_u32_le(400)
+    assert changes(b.view_of()) == [Change { wd: 1, mask: IN_CLOSE_WRITE, name: "settings.json" }]
+}

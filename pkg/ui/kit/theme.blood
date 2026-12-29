@@ -1,0 +1,70 @@
+/// The palette every widget is drawn with: config/Colors.qml as plain data.
+namespace ui.kit
+
+/// An opaque color from its `0xRRGGBB` digits.
+pub fn rgb(hex: u32) -> paint.Color {
+    paint.Color { r: ((hex >> 16) & 255).to_u8(), g: ((hex >> 8) & 255).to_u8(), b: (hex & 255).to_u8(), a: 255 }
+}
+
+/// `Colors.withAlpha`.
+pub fn alpha(c: paint.Color, a: f32) -> paint.Color { paint.Color { a: (a.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8(), ..c } }
+
+/// Neutrals are mandra's fixed ones; accents default to the colors it uses before matugen has run.
+@derive(Copy, Eq, Show)
+pub struct Theme {
+    pub background: paint.Color = rgb(0x0f1014)
+    pub surface: paint.Color = rgb(0x0f1014)
+    pub surface_dim: paint.Color = rgb(0x0f1014)
+    pub surface_container_lowest: paint.Color = rgb(0x0b0c0f)
+    pub surface_container_low: paint.Color = rgb(0x121317)
+    pub surface_container: paint.Color = rgb(0x15161b)
+    pub surface_container_high: paint.Color = rgb(0x1b1c22)
+    pub surface_container_highest: paint.Color = rgb(0x272831)
+    pub surface_bright: paint.Color = rgb(0x2e2f39)
+    pub surface_variant: paint.Color = rgb(0x272831)
+    pub on_background: paint.Color = rgb(0xe7e5e4)
+    pub on_surface: paint.Color = rgb(0xe7e5e4)
+    pub on_surface_variant: paint.Color = rgb(0xa9a7a6)
+    pub outline: paint.Color = rgb(0x5c5d6a)
+    pub outline_variant: paint.Color = rgb(0x373842)
+    pub inverse_surface: paint.Color = rgb(0xe7e5e4)
+    pub inverse_on_surface: paint.Color = rgb(0x15161b)
+    pub shadow: paint.Color = rgb(0x000000)
+    pub scrim: paint.Color = rgb(0x000000)
+    pub error: paint.Color = rgb(0xffb4ab)
+    pub error_container: paint.Color = rgb(0x93000a)
+    pub inverse_primary: paint.Color = rgb(0x465d91)
+    pub on_error: paint.Color = rgb(0x690005)
+    pub on_error_container: paint.Color = rgb(0xffdad6)
+    pub on_primary: paint.Color = rgb(0x142f60)
+    pub on_primary_container: paint.Color = rgb(0xd9e2ff)
+    pub on_primary_fixed: paint.Color = rgb(0x001944)
+    pub on_primary_fixed_variant: paint.Color = rgb(0x2d4578)
+    pub on_secondary: paint.Color = rgb(0x293042)
+    pub on_secondary_container: paint.Color = rgb(0xdbe2f9)
+    pub on_secondary_fixed: paint.Color = rgb(0x141b2c)
+    pub on_secondary_fixed_variant: paint.Color = rgb(0x404659)
+    pub on_tertiary: paint.Color = rgb(0x412742)
+    pub on_tertiary_container: paint.Color = rgb(0xfdd7fb)
+    pub on_tertiary_fixed: paint.Color = rgb(0x2a132c)
+    pub on_tertiary_fixed_variant: paint.Color = rgb(0x593e5a)
+    pub primary: paint.Color = rgb(0xafc6ff)
+    pub primary_container: paint.Color = rgb(0x2d4578)
+    pub primary_fixed: paint.Color = rgb(0xd9e2ff)
+    pub primary_fixed_dim: paint.Color = rgb(0xafc6ff)
+    pub secondary: paint.Color = rgb(0xbfc6dc)
+    pub secondary_container: paint.Color = rgb(0x404659)
+    pub secondary_fixed: paint.Color = rgb(0xdbe2f9)
+    pub secondary_fixed_dim: paint.Color = rgb(0xbfc6dc)
+    pub surface_tint: paint.Color = rgb(0xafc6ff)
+    pub tertiary: paint.Color = rgb(0xdfbbde)
+    pub tertiary_container: paint.Color = rgb(0x593e5a)
+    pub tertiary_fixed: paint.Color = rgb(0xfdd7fb)
+    pub tertiary_fixed_dim: paint.Color = rgb(0xdfbbde)
+}
+
+/// The gradient of the active window border; `inverted` marks things on the second monitor.
+pub fn Theme.accent(t: Theme, inverted: bool = false) -> ui.Fill {
+    if inverted { .Accent { from: t.tertiary, via: t.secondary, to: t.primary } }
+    else { .Accent { from: t.primary, via: t.secondary, to: t.tertiary } }
+}

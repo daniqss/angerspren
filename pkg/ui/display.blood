@@ -1,0 +1,347 @@
+/// From a laid out tree to pixels: a flat list of drawing operations, what changed since the last
+/// list, and painting only that.
+namespace ui
+
+@derive(Copy)
+enum Op {
+    Fill { r: paint.Rect, radii: paint.Radii, p: paint.Paint }
+    Border { r: paint.Rect, radii: paint.Radii, width: f32, color: paint.Color }
+    Text { span: Span, x: f32, y: f32, font: paint.Font, o: paint.TextOptions, p: paint.Paint, vertical: bool, turn: f32, opacity: f32 }
+    Image { id: ImageId, r: paint.Rect, radii: paint.Radii, fit: paint.Fit, opacity: f32 }
+    Tint { id: ImageId, r: paint.Rect, p: paint.Paint }
+    Shape { from: u64, to: u64, r: paint.Rect, scale: f32, fill: paint.Color, stroke: paint.Color, width: f32 }
+    /// everything up to the matching `Pop` is painted apart and then laid over the rest
+    Push { opacity: f32 }
+    Pop { opacity: f32 }
+}
+
+/// An operation, the pixels it may touch, and a hash of all it depends on.
+@derive(Copy)
+struct Item { op: Op, area: Px, hash: u64 }
+
+/// What damage tracking remembers of an item.
+@derive(Copy)
+struct Trace { area: Px, hash: u64 }
+
+@derive(Copy)
+priv struct Fading { end: u32, item: u64, opacity: f32 }
+
+struct Display {
+    items: Vec<Item> = []
+    before: Vec<Trace> = []
+    fading: Vec<Fading> = []
+    /// offscreen pictures for fading groups, by depth; only there while something fades
+    layers: Vec<paint.Canvas> = []
+    path: paint.Path = paint.Path {}
+}
+
+// ---- hashing
+
+priv fn mix_f32(h: u64, v: f32) -> u64 { mix(h, v.to_bits().to_u64()) }
+priv fn mix_color_in(h: u64, c: paint.Color) -> u64 {
+    mix(h, (c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64())
+}
+priv fn mix_rect(h: u64, r: paint.Rect) -> u64 { mix_f32(mix_f32(mix_f32(mix_f32(h, r.x), r.y), r.w), r.h) }
+priv fn mix_radii(h: u64, r: paint.Radii) -> u64 { mix_f32(mix_f32(mix_f32(mix_f32(h, r.tl), r.tr), r.br), r.bl) }
+priv fn mix_paint(h: u64, p: paint.Paint) -> u64 {
+    match p {
+        .Solid(color) => mix_color_in(mix(h, 1), color)
+        .Accent { from, via, to, area } => mix_rect(mix_color_in(mix_color_in(mix_color_in(mix(h, 2), from), via), to), area)
+    }
+}
+priv fn mix_px(h: u64, a: Px) -> u64 {
+    mix(mix(h, (a.x0.to_u32().to_u64() << 32) | a.y0.to_u32().to_u64()), (a.x1.to_u32().to_u64() << 32) | a.y1.to_u32().to_u64())
+}
+
+priv fn mix_at(h: u64, a: At) -> u64 { mix_f32(mix_f32(h, a.f), a.px) }
+
+priv fn mix_seg(h: u64, s: Seg) -> u64 {
+    match s {
+        .Move { x, y } => mix_at(mix_at(mix(h, 1), x), y)
+        .Line { x, y } => mix_at(mix_at(mix(h, 2), x), y)
+        .Arc { x, y, r, cw } => mix(mix_f32(mix_at(mix_at(mix(h, 3), x), y), r), if cw { 1 } else { 0 })
+        .Close => mix(h, 4)
+    }
+}
+
+fn Op.hash(op: Op, t: Tree) -> u64 {
+    match op {
+        .Fill { r, radii, p } => mix_paint(mix_radii(mix_rect(1, r), radii), p)
+        .Border { r, radii, width, color } => mix_color_in(mix_f32(mix_radii(mix_rect(2, r), radii), width), color)
+        .Text { span, x, y, font, o, p, vertical, turn, opacity } => {
+            let h = mix_f32(mix_f32(mix_str(3, t.text[span.from..span.to]), x), y)
+            h = mix(h, (font.family.to_u64() << 32) | font.weight.to_u64())
+            h = mix_f32(mix_f32(h, font.size), font.spacing)
+            h = mix(h, (if font.italic { 1u64 } else { 0 }) | (if font.fill { 2u64 } else { 0 }) | (if vertical { 4u64 } else { 0 }) | (if o.wrap_anywhere { 8u64 } else { 0 }))
+            h = mix(h, (o.max_lines.to_u64() << 2) | (match o.align { .Start => 0, .Center => 1, .End => 2 }))
+            h = mix_f32(h, o.width ?? -1.0)
+            mix_f32(mix_f32(mix_paint(h, p), turn), opacity)
+        }
+        .Image { id, r, radii, fit, opacity } => {
+            let h = mix(mix_radii(mix_rect(4, r), radii), (id.slot.to_u64() << 32) | id.version.to_u64())
+            mix_f32(mix(h, match fit { .Stretch => 0, .Cover => 1, .Contain => 2 }), opacity)
+        }
+        .Tint { id, r, p } => mix(mix_paint(mix_rect(5, r), p), (id.slot.to_u64() << 32) | id.version.to_u64())
+        .Shape { from, to, r, scale, fill, stroke, width } => {
+            let h = mix_f32(mix_f32(mix_rect(6, r), scale), width)
+            h = mix_color_in(mix_color_in(h, fill), stroke)
+            for i in from..to { h = mix_seg(h, t.segs[i]) }
+            h
+        }
+        .Push(opacity) => mix_f32(7, opacity)
+        .Pop(opacity) => mix_f32(8, opacity)
+    }
+}
+
+// ---- composing
+
+/// The same operation, fainter. Only what draws a single picture can be faded without a layer.
+priv fn faded(op: Op, k: f32) -> Option<Op> {
+    match op {
+        .Fill { r, radii, p } => .Some(.Fill { r, radii, p: faded_paint(p, k) })
+        .Border { r, radii, width, color } => .Some(.Border { r, radii, width, color: faded_color(color, k) })
+        .Text { span, x, y, font, o, p, vertical, turn, opacity } => .Some(.Text { span, x, y, font, o, p, vertical, turn, opacity: opacity * k })
+        .Image { id, r, radii, fit, opacity } => .Some(.Image { id, r, radii, fit, opacity: opacity * k })
+        .Tint { id, r, p } => .Some(.Tint { id, r, p: faded_paint(p, k) })
+        .Shape { .. } | .Push(_) | .Pop(_) => .None
+    }
+}
+
+priv fn faded_color(c: paint.Color, k: f32) -> paint.Color { paint.Color { a: (c.a.to_f32() * k + 0.5).to_u8(), ..c } }
+
+priv fn faded_paint(p: paint.Paint, k: f32) -> paint.Paint {
+    match p {
+        .Solid(color) => .Solid(faded_color(color, k))
+        .Accent { from, via, to, area } => .Accent { from: faded_color(from, k), via: faded_color(via, k), to: faded_color(to, k), area }
+    }
+}
+
+/// `.None` when there's nothing to see.
+priv fn paint_of(f: Fill, area: paint.Rect) -> Option<paint.Paint> {
+    match f {
+        .None => .None
+        .Color(color) => if color.a == 0 { .None } else { .Some(.Solid(color)) }
+        .Accent { from, via, to } => .Some(.Accent { from, via, to, area })
+    }
+}
+
+priv fn scaled(r: paint.Radii, s: f32) -> paint.Radii { paint.Radii { tl: tame(r.tl) * s, tr: tame(r.tr) * s, br: tame(r.br) * s, bl: tame(r.bl) * s } }
+
+/// Adds an operation that paints within `area`, unless it's hidden.
+fn Display.put(mut d: Display, t: Tree, op: Op, area: Px, clip: Px) {
+    let seen = area.meet(clip)
+    if seen.empty() { return }
+    d.items.push(Item { op, area: seen, hash: mix_px(op.hash(t), seen) })
+}
+
+/// Lists what the tree draws, back to front.
+fn Display.compose(mut d: Display, mut t: Tree, mut engine: paint.TextEngine) needs { paint.Fonts } {
+    d.items.clear()
+    d.fading.clear()
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        d.end_fades(i.to_u32())
+        let opacity = t.nodes[i].box.opacity
+        if opacity <= 0.0 || t.nodes[i].clip.empty() { i = t.nodes[i].end.to_u64(); continue }
+        if opacity < 1.0 {
+            d.fading.push(Fading { end: t.nodes[i].end, item: d.items.len(), opacity })
+            d.items.push(Item { op: .Push(opacity), area: Px {}, hash: 0 })
+        }
+        d.node(mut t, i, mut engine)
+        i += 1
+    }
+    d.end_fades(t.nodes.len().to_u32())
+}
+
+/// Closes the fading groups that end at or before node `at`.
+fn Display.end_fades(mut d: Display, at: u32) {
+    while d.fading.len() > 0 && d.fading[d.fading.len() - 1].end <= at {
+        let f = d.fading[d.fading.len() - 1]
+        d.fading.truncate(d.fading.len() - 1)
+        let inside = d.items.len() - f.item - 1
+        if inside == 0 { d.items.truncate(f.item); continue }
+        if inside == 1 && faded(d.items[f.item + 1].op, f.opacity) is .Some(op) {
+            // one picture needs no layer. Its hash only has to tell opacities apart
+            let only = d.items[f.item + 1]
+            d.items.truncate(f.item)
+            d.items.push(Item { op, area: only.area, hash: mix_f32(only.hash, f.opacity) })
+            continue
+        }
+        let area = Px {}
+        for k in f.item + 1..d.items.len() { area = area.join(d.items[k].area) }
+        let hash = mix_px(mix_f32(7, f.opacity), area)
+        d.items[f.item] = Item { op: .Push(f.opacity), area, hash }
+        d.items.push(Item { op: .Pop(f.opacity), area, hash: mix(hash, 8) })
+    }
+}
+
+fn Display.node(mut d: Display, mut t: Tree, i: u64, mut engine: paint.TextEngine) needs { paint.Fonts } {
+    let s = t.scale
+    let clip = t.nodes[i].clip
+    match t.nodes[i].content {
+        .Group(kind) => {
+            let box = t.nodes[i].box
+            let r = if box.snap { snapped(t.nodes[i].r) } else { t.nodes[i].r }
+            let radii = scaled(box.radius, s)
+            let crop = clip.meet(cropped(r, box.crop, s))
+            if paint_of(box.bg, r) is .Some(p) { d.put(t, .Fill { r, radii, p }, Px.around(r), crop) }
+            if box.border > 0.0 && box.border_color.a > 0 {
+                // a hairline stays one crisp pixel at any scale
+                let width = if box.border <= 1.0 { (box.border * s).round().max(1.0) } else { box.border * s }
+                d.put(t, .Border { r, radii, width, color: box.border_color }, Px.around(r), crop)
+            }
+            if kind is .Scroll(state) { d.scrollbar(mut t, i, state) }
+        }
+        .Text { span, style } => d.text(t, i, span, style)
+        .Image { id, look } => {
+            let r = snapped(t.nodes[i].r)
+            if paint_of(look.tint, r) is .Some(p) { d.put(t, .Tint { id, r, p }, Px.around(r), clip) }
+            else if !id.is_none() { d.put(t, .Image { id, r, radii: scaled(look.radius, s), fit: look.fit, opacity: 1.0 }, Px.around(r), clip) }
+        }
+        .Shape { from, to, look } => {
+            let r = snapped(t.nodes[i].r)
+            let op = Op.Shape { from, to, r, scale: s, fill: look.fill, stroke: look.stroke, width: tame(look.width).max(0.0) * s }
+            d.put(t, op, reach_of(t, from, to, r, s, look.width), clip)
+        }
+        .Field(f) => d.field(mut t, i, f, mut engine)
+    }
+}
+
+/// The part of `r` a crop leaves, in whole pixels.
+priv fn cropped(r: paint.Rect, c: Crop, s: f32) -> Px {
+    let x0 = r.x + r.w * tame(c.l.f) + tame(c.l.px) * s
+    let x1 = r.x + r.w * tame(c.r.f) + tame(c.r.px) * s
+    let y0 = r.y + r.h * tame(c.t.f) + tame(c.t.px) * s
+    let y1 = r.y + r.h * tame(c.b.f) + tame(c.b.px) * s
+    Px { x0: tame(x0).round().to_i32(), y0: tame(y0).round().to_i32(), x1: tame(x1).round().to_i32(), y1: tame(y1).round().to_i32() }
+}
+
+priv fn along(r: paint.Rect, x: At, y: At, s: f32) -> (f32, f32) {
+    (tame(r.x + r.w * tame(x.f) + tame(x.px) * s), tame(r.y + r.h * tame(y.f) + tame(y.px) * s))
+}
+
+/// Everything an outline can touch. A shorter arc never leaves the square around its ends grown by its radius.
+priv fn reach_of(t: Tree, from: u64, to: u64, r: paint.Rect, s: f32, width: f32) -> Px {
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (HUGE, HUGE, -HUGE, -HUGE)
+    for i in from..to {
+        let (x, y, more) = match t.segs[i] {
+            .Move { x, y } | .Line { x, y } => (x, y, 0.0f32)
+            .Arc { x, y, r: radius, .. } => (x, y, tame(radius).abs() * s)
+            .Close => continue
+        }
+        let (px, py) = along(r, x, y, s)
+        x0 = x0.min(px - more); x1 = x1.max(px + more)
+        y0 = y0.min(py - more); y1 = y1.max(py + more)
+    }
+    if x0 > x1 { return Px {} }
+    let m = tame(width).max(0.0) * s / 2.0 + 1.0
+    Px.around(paint.Rect { x: x0 - m, y: y0 - m, w: x1 - x0 + 2.0 * m, h: y1 - y0 + 2.0 * m })
+}
+
+/// Paints the list into `c` wherever `damage` says, and leaves everything else alone.
+fn Display.paint(mut d: Display, t: Tree, images: Images, mut engine: paint.TextEngine, mut c: paint.Canvas, damage: Vec<Px>) needs { paint.Fonts } {
+    let layered = false
+    for area in damage {
+        c.clip = area.rect()
+        c.clear(area.rect())
+        let depth: u64 = 0
+        for i in 0..d.items.len() {
+            let item = d.items[i]
+            let clip = item.area.meet(area)
+            // a group's area holds all its members, so both of its ends are skipped together
+            if clip.empty() { continue }
+            match item.op {
+                .Push(_) => {
+                    layered = true
+                    if d.layers.len() == depth { d.layers.push(paint.Canvas.new(c.w, c.h)) }
+                    if d.layers[depth].w != c.w || d.layers[depth].h != c.h { d.layers[depth].resize(c.w, c.h) }
+                    d.layers[depth].clip = clip.rect()
+                    d.layers[depth].clear(clip.rect())
+                    depth += 1
+                }
+                .Pop(opacity) => {
+                    depth -= 1
+                    if depth == 0 {
+                        c.clip = clip.rect()
+                        c.composite(d.layers[0], 0, 0, opacity)
+                    } else {
+                        let top = std.mem.replace(mut d.layers[depth], paint.Canvas.new(0, 0))
+                        d.layers[depth - 1].clip = clip.rect()
+                        d.layers[depth - 1].composite(top, 0, 0, opacity)
+                        d.layers[depth] = move top
+                    }
+                }
+                _ => if depth == 0 { draw(item.op, t, images, mut engine, mut c, clip, mut d.path) }
+                    else { draw(item.op, t, images, mut engine, mut d.layers[depth - 1], clip, mut d.path) }
+            }
+        }
+    }
+    // a surface sized picture each, only worth keeping while something fades
+    if !layered && !d.items.is_empty() && !damage.is_empty() { d.layers.clear() }
+    c.clip = paint.Rect { w: c.w.to_f32(), h: c.h.to_f32() }
+}
+
+priv fn draw(op: Op, t: Tree, images: Images, mut engine: paint.TextEngine, mut c: paint.Canvas, clip: Px, mut path: paint.Path) needs { paint.Fonts } {
+    c.clip = clip.rect()
+    match op {
+        .Fill { r, radii, p } => c.fill_rect(r, radii, p)
+        .Border { r, radii, width, color } => c.stroke_rect(r, radii, width, color)
+        .Text { span, x, y, font, o, p, vertical, turn, opacity } => {
+            let text: view str = t.text[span.from..span.to]
+            if t.boxes { draw_boxes(mut c, text, x, y, font, o, p, vertical, opacity) }
+            else if vertical { engine.draw_rotated(mut c, text, x, y, font, o, p, opacity) }
+            else if turn != 0.0 {
+                let size = engine.measure(text, font, o)
+                engine.draw_spun(mut c, text, x + size.w / 2.0, y + size.h / 2.0, turn * std.f32.TAU, font, p, opacity)
+            }
+            else { engine.draw(mut c, text, x, y, font, o, p, opacity) }
+        }
+        .Image { id, r, radii, fit, opacity } => if images.get(id) is .Some(img) { c.draw_image(img, r, radii, fit, opacity) }
+        .Tint { id, r, p } => if images.get(id) is .Some(img) { c.tint_image(img, r, p) }
+        .Shape { from, to, r, scale, fill, stroke, width } => {
+            path.segments.clear()
+            for i in from..to {
+                path.segments.push(match t.segs[i] {
+                    .Move { x, y } => { let (px, py) = along(r, x, y, scale); paint.Segment.Move { x: px, y: py } }
+                    .Line { x, y } => { let (px, py) = along(r, x, y, scale); paint.Segment.Line { x: px, y: py } }
+                    .Arc { x, y, r: radius, cw } => { let (px, py) = along(r, x, y, scale); paint.Segment.Arc { x: px, y: py, r: tame(radius) * scale, cw } }
+                    .Close => paint.Segment.Close
+                })
+            }
+            if fill.a > 0 { c.fill_path(path, fill) }
+            if stroke.a > 0 && width > 0.0 { c.stroke_path(path, width, stroke) }
+        }
+        .Push(_) | .Pop(_) => {}
+    }
+}
+
+/// Finds what differs from the last list. Items present in both, in the same order, leave their
+/// pixels as they are; everything else is damage. It's right for any common order found, only bigger
+/// than needed when a better one exists.
+fn Display.changes(d: Display, mut out: Vec<Px>) {
+    let (a, b): (u64, u64) = (0, 0)
+    let (old, new) = (d.before.len(), d.items.len())
+    while a < old && b < new {
+        if d.before[a].hash == d.items[b].hash { a += 1; b += 1; continue }
+        // something was removed or inserted here: look for where the lists meet again
+        let skip: u64 = 1
+        let (gone, added): (u64, u64) = (1, 1)
+        while skip <= 48 {
+            if a + skip < old && d.before[a + skip].hash == d.items[b].hash { gone = skip; added = 0; break }
+            if b + skip < new && d.before[a].hash == d.items[b + skip].hash { gone = 0; added = skip; break }
+            skip += 1
+        }
+        for i in a..a + gone { damage(mut out, d.before[i].area) }
+        for i in b..b + added { damage(mut out, d.items[i].area) }
+        a += gone
+        b += added
+    }
+    while a < old { damage(mut out, d.before[a].area); a += 1 }
+    while b < new { damage(mut out, d.items[b].area); b += 1 }
+}
+
+/// Makes the current list the one to compare the next with.
+fn Display.remember(mut d: Display) {
+    d.before.clear()
+    for item in d.items { d.before.push(Trace { area: item.area, hash: item.hash }) }
+}

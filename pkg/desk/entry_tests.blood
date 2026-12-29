@@ -1,0 +1,89 @@
+namespace desk
+
+priv fn spanish() -> Locale { Locale { language: "es", country: "ES" } }
+
+priv fn parsed(text: str) -> Entry {
+    Entry.parse("app", "/usr/share/applications/app.desktop", text, spanish(), ["Hyprland"]) ?? Entry { id: "nothing" }
+}
+
+priv fn split(exec: str) -> Vec<str> { command(unescaped(exec), Entry { id: "my", name: "My App", icon: "my-icon" }, "/a/my.desktop") }
+
+priv fn listed(line: str) -> bool { parsed("[Desktop Entry]\nType=Application\nName=A\nExec=a\n$line\n").listed }
+
+test "an entry is read in the user's language" {
+    let e = parsed("""
+        # a comment
+        [Desktop Entry]
+        Type = Application
+        Name[ca]=Fitxers
+        Name[es]=Archivos
+        Name=Files
+        Name[es_MX]=Otros archivos
+        GenericName=File manager
+        GenericName[es_ES]=Gestor
+        GenericName[es]=Administrador
+        Comment=One\\sline
+        Keywords=folder;a\\;b;manager
+        Icon=files
+        Exec=files --new-window %U
+        Path=/srv
+        StartupWMClass=org.Files
+        Actions=new;
+
+        [Desktop Action new]
+        Name=New window
+        Exec=files --other
+        """)
+    assert e == Entry {
+        id: "app"
+        name: "Archivos"
+        generic_name: "Gestor"
+        comment: "One line"
+        keywords: ["folder", "a;b", "manager"]
+        icon: "files"
+        command: ["files", "--new-window"]
+        cwd: "/srv"
+        wm_class: "org.Files"
+    }
+}
+
+test "the locale of messages wins over the language, and C has no translations" {
+    assert Locale.parse("sr_RS.UTF-8@latin") == Locale { language: "sr", country: "RS", modifier: "latin" }
+    assert Locale.parse("C.UTF-8") == Locale {}
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "es_ES.UTF-8")])?) } {
+        assert Locale.from_env() == spanish()
+    }
+}
+
+test "Exec becomes the arguments a shell would make" {
+    assert split("app") == ["app"]
+    assert split("  app   --x  ") == ["app", "--x"]
+    assert split(r#"sh -c "a b \\"c\\" \\$d" "" 'x y'"#) == ["sh", "-c", r#"a b "c" $d"#, "", "x y"]
+    assert split(r"app a\\ b") == ["app", "a b"]
+    assert split(r#""c:\\\\x""#) == [r"c:\x"]
+    assert split("app %f --url=%u %%d %i %c %k") == ["app", "--url=", "%d", "--icon", "my-icon", "My App", "/a/my.desktop"]
+    assert split(r#"wine "%u" 100%"#) == ["wine", "", "100"]
+}
+
+test "the launcher only lists what is meant for this desktop" {
+    assert listed("") && listed("OnlyShowIn=GNOME;Hyprland;") && listed("NotShowIn=KDE;")
+    assert !listed("NoDisplay=true") && !listed("OnlyShowIn=GNOME;") && !listed("NotShowIn=Hyprland;")
+}
+
+test "links, nameless files and other groups aren't applications" {
+    assert Entry.parse("a", "", "[Desktop Entry]\nType=Link\nName=A\n", spanish(), []) == .None
+    assert Entry.parse("a", "", "[Desktop Entry]\nType=Application\nExec=a\n", spanish(), []) == .None
+    assert Entry.parse("a", "", "[Other]\nType=Application\nName=A\n", spanish(), []) == .None
+    assert Entry.parse("a", "", "[Desktop Entry]\nHidden=true\n", spanish(), []).is_some()
+}
+
+test "random entries never trap" {
+    verify.property(seed: 4, trials: 500) { mut t =>
+        let pieces = ["[Desktop Entry]\n", "Type=Application\n", "Name", "[es", "]", "=", "Exec=", "\"", "'", "\\", "%", "%i", "%c", ";", "\\;", "Keywords=", "\n", " ", "á", "OnlyShowIn="]
+        let text = "[Desktop Entry]\n"
+        for _ in 0..t.pick(20) { text.push(pieces[t.pick(pieces.len())]) }
+        text.push(std.text.from_utf8_lossy(t.bytes(6)))
+        let _ = Entry.parse("a", "/a", text, spanish(), [])
+        true
+    }
+}

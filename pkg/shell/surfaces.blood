@@ -1,0 +1,310 @@
+/// The windows of the shell and when they are painted.
+namespace shell
+
+@derive(Copy, Eq)
+enum Kind { Bar, Menu, Osd, Toasts, Tray }
+
+struct Surface {
+    kind: Kind
+    id: wayland.SurfaceId
+    /// the monitor of a bar or menu; empty for what follows the focus
+    monitor: str = ""
+    scene: ui.Scene<Msg>
+    canvas: paint.Canvas
+    /// logical size and scale in 120ths, once configured
+    size: Option<(u32, u32, u32)> = .None
+    dirty: bool = true
+    /// a frame callback is on its way; painting before it would be wasted
+    waiting: bool = false
+    /// `present` found every buffer busy: again on `BufferReady`
+    held: bool = false
+}
+
+priv fn new_surface(kind: Kind, id: wayland.SurfaceId, monitor: view str) -> Surface {
+    Surface { kind, id, monitor: monitor.to_owned(), scene: ui.Scene.new<Msg>(), canvas: paint.Canvas.new(0, 0) }
+}
+
+/// An emptied surface has a new scene, which never had a frame but needs none either.
+fn Surface.wants_paint(s: Surface) -> bool { s.size.is_some() && !s.waiting && !s.held && (s.dirty || s.canvas.w > 0 && s.scene.needs_frame()) }
+
+/// Something changed: every surface looks at the state again. One that ends up the same costs next to nothing.
+pub fn Host.touch(mut h: Host) { for s in mut h.surfaces { s.dirty = true } }
+
+priv const FULL: wayland.Anchors = wayland.Anchors { top: true, bottom: true, left: true, right: true }
+
+/// Creates and destroys surfaces until they are the ones the state asks for.
+fn Host.sync_surfaces(mut h: Host, now: u64) {
+    // what appears once, on the focused monitor: the compositor picks it
+    let (w, height) = h.app.osd_size()
+    let osd = wayland.LayerStyle { layer: .Overlay, anchors: wayland.Anchors { right: true }, width: w, height }
+    h.want(.Osd, h.app.osd.reveal.active(now), "quickshell:osd", osd)
+    // as tall as the monitor and click-through, so it never resizes while cards come and go
+    let toasts = wayland.LayerStyle {
+        layer: .Overlay, anchors: wayland.Anchors { top: true, bottom: true }, width: ui.kit.sizes.POPUP_CARD_WIDTH.to_u32()
+    }
+    h.want(.Toasts, !h.app.toasts.shown.is_empty(), "quickshell:notifications", toasts)
+    h.sync_tray_popup()
+    for i in 0..h.surfaces.len() {
+        let id = h.surfaces[i].id
+        match h.surfaces[i].kind {
+            .Bar => {
+                h.way.set_style(id, bar_style(h.app, now))
+                let slide = h.app.bar.reveal.slide(now, .Left, ui.kit.sizes.BAR_WIDTH + h.app.window.bar_corner())
+                let shown = (ui.kit.sizes.BAR_WIDTH + slide.dx).to_i32()
+                let all = if h.surfaces[i].size is .Some((_, tall, _)) { tall.to_i32() } else { 0 }
+                h.way.set_input_region(id, if shown > 0 { .Rects([wayland.Rect { x: 0, y: 0, w: shown, h: all }]) } else { .Nothing })
+            }
+            .Menu => {
+                let open = h.app.menu.at.opened && h.app.menu.monitor == h.surfaces[i].monitor
+                h.way.set_style(id, menu_style(open))
+                h.way.set_input_region(id, if open { .Everything } else { .Nothing })
+            }
+            .Osd => h.way.set_input_region(id, taking(h.app.osd_input(h.surfaces[i].scene, now)))
+            .Toasts => h.way.set_input_region(id, taking(h.surfaces[i].scene.rect("cards")))
+            .Tray => {}
+        }
+    }
+}
+
+/// `rect` grown to whole logical pixels.
+priv fn taking(rect: Option<paint.Rect>) -> wayland.InputRegion {
+    let .Some(r) = rect else { return .Nothing }
+    let (x, y) = (r.x.floor().to_i32(), r.y.floor().to_i32())
+    .Rects([wayland.Rect { x, y, w: (r.x + r.w).ceil().to_i32() - x, h: (r.y + r.h).ceil().to_i32() - y }])
+}
+
+priv fn bar_style(a: App, now: u64) -> wayland.LayerStyle {
+    let sizes = ui.kit.sizes.BAR_WIDTH
+    wayland.LayerStyle {
+        layer: .Bottom, anchors: wayland.Anchors { left: true, top: true, bottom: true }
+        // room for the corners, which reserve nothing
+        width: (sizes + a.window.bar_corner()).to_u32()
+        // follows the slide, so windows reflow along with the bar
+        exclusive_zone: (sizes * a.bar.reveal.progress(now)).round().to_i32()
+    }
+}
+
+/// The menu's surface is never unmapped, only emptied and put behind everything: a fresh one would
+/// get the keyboard too late for the first letters.
+priv fn menu_style(open: bool) -> wayland.LayerStyle {
+    let closed = wayland.LayerStyle { layer: .Background, anchors: FULL, exclusive_zone: -1 }
+    if open { wayland.LayerStyle { layer: .Overlay, keyboard: .Exclusive, ..closed } } else { closed }
+}
+
+/// Has the single surface of `kind` exactly while `wanted`.
+fn Host.want(mut h: Host, kind: Kind, wanted: bool, name: str, style: wayland.LayerStyle) {
+    let at = h.surfaces.find_index({ s => s.kind == kind })
+    if wanted && at is .None {
+        let id = h.way.layer_surface(.None, name, style)
+        h.surfaces.push(new_surface(kind, id, ""))
+    } else if !wanted {
+        if at is .Some(i) { h.drop_surface(i) }
+    }
+}
+
+fn Host.drop_surface(mut h: Host, i: u64) {
+    h.way.destroy(h.surfaces[i].id)
+    let _ = try h.surfaces.remove(i)
+}
+
+/// The tray menu hangs from the bar it was opened on.
+fn Host.sync_tray_popup(mut h: Host) {
+    let size = h.app.tray_size()
+    let at = h.surfaces.find_index({ s => s.kind == .Tray })
+    let .Some((width, height)) = size else {
+        if at is .Some(i) { h.drop_surface(i) }
+        return
+    }
+    let .Some(anchor) = h.app.tray.open.clone() else { return }
+    let options = wayland.PopupOptions {
+        at: wayland.Rect { x: ui.kit.sizes.BAR_WIDTH.to_i32(), y: anchor.y.to_i32(), w: 1, h: 1 }
+        anchor: .Right, gravity: .TopRight, width, height
+    }
+    if at is .Some(i) { h.way.set_popup(h.surfaces[i].id, options); return }
+    let .Some(bar) = h.surfaces.find_index({ s => s.kind == .Bar && s.monitor == anchor.monitor }) else { return }
+    if h.way.popup(h.surfaces[bar].id, options) is .Some(id) { h.surfaces.push(new_surface(.Tray, id, anchor.monitor)) }
+}
+
+/// A bar, a menu and a wallpaper for each monitor.
+fn Host.add_monitor(mut h: Host, id: wayland.OutputId) {
+    let .Some(name) = h.way.output(id).map({ move o => o.name.clone() }) else { return }
+    if h.app.monitors.any({ m => m.id == id }) { return }
+    h.app.monitors.push(Monitor { id, name: name.clone() })
+    let bar = h.way.layer_surface(.Some(id), "quickshell:bar", bar_style(h.app, 0))
+    h.surfaces.push(new_surface(.Bar, bar, name))
+    let menu = h.way.layer_surface(.Some(id), "quickshell:menu", menu_style(false))
+    h.surfaces.push(new_surface(.Menu, menu, name))
+}
+
+fn Host.remove_monitor(mut h: Host, id: wayland.OutputId) {
+    let .Some(m) = h.app.monitors.find_index({ m => m.id == id }) else { return }
+    let name = h.app.monitors[m].name.clone()
+    let _ = try h.app.monitors.remove(m)
+    let i: u64 = 0
+    while i < h.surfaces.len() {
+        if h.surfaces[i].monitor == name { h.drop_surface(i) } else { i += 1 }
+    }
+    if h.app.menu.monitor == name { h.app.close_menu() }
+    if h.app.monitors.is_empty() { h.app.menu.monitor = "" }
+}
+
+fn Host.paint(mut h: Host, now: u64) needs { Outside } {
+    h.sync_surfaces(now)
+    // the keyboard first: painting the first frame may take longer than somebody takes to start typing
+    if h.app.menu.at.opened && h.surfaces.any({ s => s.kind == .Menu && s.monitor == h.app.menu.monitor && s.canvas.w == 0 }) { h.way.flush(h.way_fd) }
+    h.paint_papers(now)
+    for i in 0..h.surfaces.len() {
+        if h.surfaces[i].wants_paint() {
+            try { paint_surface(mut h.surfaces[i], mut h.engine, h.images, h.app, mut h.art, mut h.way, now)? }
+            catch { std.os.Errno { code } => { warn("can't share pixels: errno $code"); h.surfaces[i].dirty = false } }
+        }
+    }
+}
+
+priv fn paint_surface(
+    mut s: Surface, mut engine: paint.TextEngine, images: ui.Images, a: App, mut art: Art, mut way: wayland.Client, now: u64
+) needs { sys.Host, wayland.Pixels, paint.Fonts } fails { std.os.Errno } {
+    let .Some((w, h, scale120)) = s.size else { return }
+    s.dirty = false
+    let empty = match s.kind {
+        .Menu => !(a.menu.at.opened && a.menu.monitor == s.monitor)
+        .Bar => !a.bar.reveal.active(now)
+        _ => false
+    }
+    if empty {
+        // keeps neither pixels nor hover from before
+        if s.canvas.w > 0 { s.canvas = paint.Canvas.new(0, 0); s.scene = ui.Scene.new<Msg>() }
+        way.clear(s.id)?
+        return
+    }
+    let (pw, ph) = (wayland.physical(w, scale120), wayland.physical(h, scale120))
+    if s.canvas.w != pw || s.canvas.h != ph { s.canvas = paint.Canvas.new(pw, ph); s.scene.invalidate() }
+    let scale = scale120.to_f32() / 120.0
+    let monitor = s.monitor.clone()
+    let kind = s.kind
+    let out = s.scene.render(mut s.canvas, mut engine, images, scale, w.to_f32(), h.to_f32(), now) { mut v =>
+        match kind {
+            .Bar => draw_bar(mut v, a, mut art, monitor, scale)
+            .Menu => draw_menu(mut v, a, mut art, scale)
+            .Osd => draw_osd(mut v, a, mut art, scale)
+            .Toasts => draw_toasts(mut v, a, mut art, scale)
+            .Tray => draw_tray(mut v, a, mut art, scale)
+        }
+    }
+    if !out.damage.is_empty() {
+        let damage = [wayland.Rect { x: r.x.to_i32(), y: r.y.to_i32(), w: r.w.to_i32(), h: r.h.to_i32() } for r in out.damage]
+        s.held = !way.present(s.id, s.canvas.px, pw, ph, damage)?
+    }
+    if out.animating { way.request_frame(s.id); s.waiting = true }
+    way.set_cursor(s.id, cursor_of(s.scene.cursor()))
+}
+
+priv fn cursor_of(c: ui.Cursor) -> wayland.Cursor {
+    match c { .Hand => .Pointer, .Text => .Text, .Grab => .Grab, .Inherit | .Arrow => .Default }
+}
+
+fn Host.find(h: Host, id: wayland.SurfaceId) -> Option<u64> { h.surfaces.find_index({ s => s.id == id }) }
+
+fn Host.wayland_event(mut h: Host, move e: wayland.Event, now: u64) needs { Outside } {
+    match move e {
+        .Ready => {
+            for o in [o.id for o in h.way.outputs if o.known] { h.add_monitor(o) }
+            for s in SHORTCUTS { h.shortcuts.push(h.way.register_shortcut("quickshell", s.0, s.1)) }
+            h.app.bar.reveal.set(true, now)
+        }
+        .OutputAdded(o) => h.add_monitor(o)
+        .OutputRemoved(o) => h.remove_monitor(o)
+        .OutputChanged(_) => {}
+        .Configure { surface, width, height, scale } => {
+            for p in mut h.papers { if p.id == surface { p.configure(width, height, scale) } }
+            if h.find(surface) is .Some(i) {
+                h.surfaces[i].size = .Some((width, height, scale))
+                h.surfaces[i].dirty = true
+                h.surfaces[i].held = false
+            }
+        }
+        .Closed(surface) => if h.find(surface) is .Some(i) { h.drop_surface(i) }
+        .PopupDone(surface) => {
+            if h.find(surface) is .Some(i) { h.drop_surface(i) }
+            h.app.tray.open = .None
+            h.app.sync_tray(now)
+        }
+        .Frame { surface, .. } => {
+            for p in mut h.papers { if p.id == surface { p.waiting = false } }
+            if h.find(surface) is .Some(i) { h.surfaces[i].waiting = false; h.surfaces[i].dirty = true }
+        }
+        .BufferReady(surface) => {
+            for p in mut h.papers { if p.id == surface { p.held = false } }
+            if h.find(surface) is .Some(i) { h.surfaces[i].held = false; h.surfaces[i].dirty = true; h.repaint_held(i) }
+        }
+        .PointerEnter { surface, x, y } => if h.find(surface) is .Some(i) { h.surfaces[i].scene.pointer_move(x, y) }
+        .PointerMove { surface, x, y } => if h.find(surface) is .Some(i) { h.surfaces[i].scene.pointer_move(x, y) }
+        .PointerLeave(surface) => if h.find(surface) is .Some(i) { h.surfaces[i].scene.pointer_leave() }
+        .Button { surface, x, y, button, pressed, mods } => if h.find(surface) is .Some(i) {
+            h.surfaces[i].scene.mods = mods_of(mods)
+            h.surfaces[i].scene.pointer_move(x, y)
+            let which: Option<ui.Button> = match button {
+                0x110 => .Some(.Left), 0x111 => .Some(.Right), 0x112 => .Some(.Middle), _ => .None
+            }
+            if which is .Some(b) { h.surfaces[i].scene.pointer_button(b, pressed, now) }
+        }
+        // wayland counts down as positive
+        .Wheel { surface, dy, .. } => if h.find(surface) is .Some(i) { h.surfaces[i].scene.pointer_wheel(-dy.to_f32(), now) }
+        .Key { surface, code, keysym, text, mods, pressed, .. } => if pressed && h.find(surface) is .Some(i) {
+            if h.surfaces[i].kind == .Menu {
+                let key = desk.Key { sym: keysym, code, shift: mods.shift, ctrl: mods.ctrl, alt: mods.alt, logo: mods.logo }
+                h.app.menu_key(key, text, now)
+                h.touch()
+            }
+        }
+        .Shortcut { index, pressed } => if pressed && h.shortcuts.find_index({ s => s == index }) is .Some(i) {
+            h.app.shortcut(SHORTCUTS[i].0, now)
+            h.touch()
+        }
+        .DragEnter { surface, x, y } => h.drag_over(surface, .Some((x, y)), now)
+        .DragMove { surface, x, y } => h.drag_over(surface, .Some((x, y)), now)
+        .DragLeave(surface) => h.drag_over(surface, .None, now)
+        // the list is short enough for any pipe
+        .DragSend { fd, .. } => { let _ = sys.write(fd, std.bytes.of_str(h.drag)); sys.close(fd) }
+        .KeyboardEnter(_) | .KeyboardLeave(_) | .DragDropped | .DragCancelled | .DragFinished => {}
+    }
+}
+
+/// The damage of the frame that found no buffer is still due, even if nothing else changed.
+fn Host.repaint_held(mut h: Host, i: u64) needs { sys.Host, wayland.Pixels } {
+    let (w, tall) = (h.surfaces[i].canvas.w, h.surfaces[i].canvas.h)
+    if w > 0 { h.surfaces[i].held = !((try h.way.present(h.surfaces[i].id, h.surfaces[i].canvas.px, w, tall, [])).ok() ?? true) }
+}
+
+priv fn mods_of(m: wayland.Mods) -> ui.Mods { ui.Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, logo: m.logo } }
+
+/// Something is dragged over a bar: resting on a workspace switches to it.
+fn Host.drag_over(mut h: Host, surface: wayland.SurfaceId, at: Option<(f32, f32)>, now: u64) {
+    let .Some(i) = h.find(surface) else { return }
+    if h.surfaces[i].kind != .Bar { return }
+    h.app.drag_bar(h.surfaces[i].scene, h.surfaces[i].monitor, at, now)
+    h.touch()
+}
+
+/// Drags `uris` out of the open menu, with picture `icon` under the pointer.
+fn Host.start_drag(mut h: Host, move uris: str, icon: ui.ImageId) needs { sys.Host, wayland.Pixels } {
+    let .Some(i) = h.surfaces.find_index({ s => s.kind == .Menu && s.monitor == h.app.menu.monitor }) else { return }
+    let picture: Option<wayland.SurfaceId> = .None
+    if h.images.get(icon) is .Some(image) {
+        // as large as it was in the list
+        let scale = if h.surfaces[i].size is .Some((_, _, scale120)) { scale120 } else { 120 }
+        let (w, tall) = (image.w * 120 / scale, image.h * 120 / scale)
+        let id = h.way.drag_icon(w, tall, w.to_i32() / 2, tall.to_i32() / 2)
+        let _ = try h.way.present(id, image.px, image.w, image.h, [])
+        picture = .Some(id)
+    }
+    // uncovers what to drop on. The keyboard goes back before the drag starts: with it comes the clipboard,
+    // and foot takes that for the end of a drag that is already over it
+    h.app.close_menu()
+    h.way.set_style(h.surfaces[i].id, menu_style(false))
+    h.way.flush(h.way_fd)
+    h.drag = move uris
+    let _ = h.way.start_drag(h.surfaces[i].id, ["text/uri-list"], picture)
+    // the button's release never comes
+    h.surfaces[i].scene.pointer_cancel()
+}

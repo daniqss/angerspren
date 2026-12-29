@@ -1,0 +1,113 @@
+/// The launcher page: search the installed applications and start one, the most used first.
+namespace shell
+
+@derive(Eq, Show)
+pub enum LauncherMsg {
+    /// the pointer picked a place in the search box
+    Typed
+    /// a row of the results
+    Launch { row: u64 }
+}
+
+pub struct Launcher {
+    pub search: ui.TextField
+    /// indices of `App.apps.entries`, as found for the text in `search`
+    pub results: Vec<u64> = []
+    /// a row of `results`
+    pub selected: u64 = 0
+    /// counts searches, each of which starts at the top of the list
+    pub searches: u64 = 0
+    /// when the installed applications were last read, and when to do it again
+    scanned: Option<u64> = .None
+    rescan_at: Option<u64> = .None
+}
+
+pub fn Launcher.new() -> Launcher { Launcher { search: ui.TextField.new() } }
+
+/// Applications read longer ago than this are read again when the page opens.
+priv const APPS_FRESH_MS: u64 = 60000
+/// That waits for a pause this long: it takes a while, and neither the page nor typing should.
+priv const TYPING_PAUSE_MS: u64 = 400
+
+pub fn App.enter_launcher(mut a: App, now: u64) {
+    a.menu.launcher.search.clear()
+    a.search_apps()
+    let fresh = if a.menu.launcher.scanned is .Some(at) { now.saturating_sub(at) < APPS_FRESH_MS } else { false }
+    if !fresh { a.menu.launcher.rescan_at = .Some(now + TYPING_PAUSE_MS) }
+}
+
+/// Finds what the search box asks for.
+pub fn App.search_apps(mut a: App) {
+    a.menu.launcher.results = a.apps.search(a.menu.launcher.search.text(), a.launches)
+    a.menu.launcher.selected = 0
+    a.menu.launcher.searches += 1
+}
+
+pub fn App.tick_launcher(mut a: App, now: u64) {
+    if a.menu.launcher.rescan_at is .Some(at) && now >= at {
+        a.menu.launcher.rescan_at = .None
+        a.menu.launcher.scanned = .Some(now)
+        a.effects.push(.RescanApps)
+    }
+}
+
+/// `App.apps` is about to be replaced by `apps`: keeps what is selected, wherever it is now.
+pub fn App.replace_apps(mut a: App, move apps: desk.Apps) {
+    let selected = if a.menu.launcher.results.get_cloned(a.menu.launcher.selected) is .Some(i) { a.apps.entries[i].id.clone() } else { "" }
+    a.apps = move apps
+    let results = a.apps.search(a.menu.launcher.search.text(), a.launches)
+    a.menu.launcher.selected = results.find_index({ i => a.apps.entries[i].id == selected }) ?? 0
+    a.menu.launcher.results = move results
+}
+
+pub fn App.update_launcher(mut a: App, move msg: LauncherMsg, info: ui.Info, now: u64) {
+    match msg {
+        .Typed => a.menu.launcher.search.point(info)
+        .Launch(row) => a.launch_result(row)
+    }
+}
+
+/// Starts what is in `row` of the results and closes the menu.
+priv fn App.launch_result(mut a: App, row: u64) {
+    let .Some(i) = a.menu.launcher.results.get_cloned(row) else { return }
+    let desk.Launch { argv, cwd } = a.apps.entries[i].launch(a.settings.terminal)
+    a.launches.add(a.apps.entries[i].id)
+    a.effects.push(.Launch { argv, cwd })
+    a.effects.push(.Save { name: "launches.json", text: a.launches.to_json() })
+    a.close_menu()
+}
+
+pub fn App.launcher_key(mut a: App, key: desk.Key, text: str, now: u64) -> bool {
+    if a.menu.launcher.rescan_at is .Some(_) { a.menu.launcher.rescan_at = .Some(now + TYPING_PAUSE_MS) }
+    match search_key(mut a.menu.launcher.search, mut a.effects, key, text, false) {
+        .Edited => a.search_apps()
+        .Move { down, .. } => a.menu.launcher.selected = stepped(a.menu.launcher.selected, down, a.menu.launcher.results.len())
+        .Accept => a.launch_result(a.menu.launcher.selected)
+        .Taken | .Remove => {}
+        .Ignored => return false
+    }
+    true
+}
+
+pub fn draw_launcher(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    let page = a.menu.launcher
+    v.col("", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        ui.kit.search_field(mut v, t, "search", page.search, "Search applications", "search", true, .Menu(.Launcher(.Typed)))
+        v.stack("", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let list = ui.List {
+                count: page.results.len(), row: ui.kit.sizes.MENU_ROW, gap: 2.0, focus: .Some(page.selected)
+                scroll: ui.Scroll { bar: .Some(t.scroll_bar()), rewind: page.searches }
+            }
+            let px = (ui.kit.sizes.MENU_ROW_ICON * scale).round().to_u32()
+            v.list("list", ui.Box { w: .Fill, h: .Fill }, list) { mut v, i =>
+                let e = a.apps.entries[page.results[i]]
+                let about: view str = if e.comment.is_empty() { e.generic_name } else { e.comment }
+                let icon = art.icon(a, e.icon, "application-x-executable", px)
+                ui.kit.list_row(mut v, t, "row", ui.kit.ListRow { title: e.name, subtitle: about, leading: .Icon(icon), selected: i == page.selected })
+                v.on_click(.Menu(.Launcher(.Launch { row: i })))
+            }
+            if page.results.is_empty() { empty_note(mut v, t, "No applications match") }
+        }
+    }
+}

@@ -1,0 +1,153 @@
+/// The picture behind everything, one per monitor. Without one in the settings there are no surfaces, so
+/// another wallpaper program can do the job.
+namespace shell
+
+/// Decoding takes too long for the loop, so a `Painter` process does it. What is on screen lives in the
+/// compositor's buffer only: pixels are here just while a picture fades in.
+pub struct Paper {
+    pub id: wayland.SurfaceId
+    pub output: wayland.OutputId
+    pub waiting: bool = false
+    pub held: bool = false
+    /// logical size and scale in 120ths
+    priv size: Option<(u32, u32, u32)> = .None
+    /// the file that is on screen, or on its way
+    priv path: str = ""
+    priv painter: Option<Painter> = .None
+    /// `path` has given a picture already
+    priv arrived: bool = false
+    priv coming: Option<Coming> = .None
+}
+
+/// A picture on its way to the screen. It fades in over `old`, a single pixel when that was a plain
+/// color, unless `start` is long ago.
+priv struct Coming { old: Vec<u32>, new: Vec<u32>, start: u64 }
+
+priv const FADE_MS: u64 = 400
+
+pub fn Paper.new(id: wayland.SurfaceId, output: wayland.OutputId) -> Paper { Paper { id, output } }
+
+pub fn Paper.configure(mut p: Paper, w: u32, h: u32, scale: u32) {
+    if p.size == .Some((w, h, scale)) { return }
+    p.size = .Some((w, h, scale))
+    // decoded again at the new size
+    p.path = ""
+    p.coming = .None
+}
+
+priv fn Paper.pixels(p: Paper) -> (u32, u32) {
+    let (w, h, scale) = p.size ?? (0u32, 0u32, 120u32)
+    (wayland.physical(w, scale), wayland.physical(h, scale))
+}
+
+/// Has a surface per monitor while there is a wallpaper, and moves them on.
+fn Host.paint_papers(mut h: Host, now: u64) needs { Outside } {
+    let path = h.app.settings.wallpaper.clone()
+    let i: u64 = 0
+    while i < h.papers.len() {
+        if !path.is_empty() && h.app.monitors.any({ m => m.id == h.papers[i].output }) { i += 1; continue }
+        h.stop_painter(i)
+        h.way.destroy(h.papers[i].id)
+        let _ = try h.papers.remove(i)
+    }
+    if path.is_empty() { return }
+    for m in h.app.monitors {
+        if h.papers.any({ p => p.output == m.id }) { continue }
+        let id = h.way.layer_surface(.Some(m.id), "quickshell:wallpaper", wayland.LayerStyle { layer: .Background, anchors: FULL, exclusive_zone: -1 })
+        // clicks fall through to the compositor
+        h.way.set_input_region(id, .Nothing)
+        h.papers.push(Paper.new(id, m.id))
+    }
+    let background = h.app.theme.background.pixel()
+    for i in 0..h.papers.len() {
+        if h.papers[i].size is .None { continue }
+        if h.papers[i].path != path {
+            h.stop_painter(i)
+            let (w, tall) = h.papers[i].pixels()
+            h.papers[i].path = path.clone()
+            h.papers[i].arrived = false
+            h.papers[i].painter = Painter.start(path, w, tall, background)
+        }
+        if (try h.papers[i].paint(mut h.way, background, now)) is .Err(e) { warn("can't share the wallpaper: errno ${e.code}") }
+    }
+}
+
+fn Host.stop_painter(mut h: Host, i: u64) needs { sys.Host } {
+    if std.mem.take(mut h.papers[i].painter) is .Some(p) { sys.close(p.fd); h.end(p.child) }
+}
+
+/// The painter of paper `i` has a picture, or is done.
+fn Host.painter_ready(mut h: Host, i: u64, now: u64) needs { sys.Host, wayland.Pixels, std.sys.Stdio } {
+    let (w, tall) = h.papers[i].pixels()
+    let id = h.papers[i].id
+    let ended = false
+    if h.papers[i].painter is .Some(p) {
+        let news = std.bytes.Bytes.new()
+        ended = sys.read(p.child.out, mut news) is .Closed
+        let count = w.to_u64() * tall.to_u64()
+        // only the newest one matters
+        if !news.is_empty() && (try wayland.load_pixels(p.fd, count, news.byte(news.len() - 1).to_u64() * count)).ok() is .Some(new) {
+            // the old one comes from the screen, unless it was for another size
+            let old: Vec<u32> = if h.papers[i].arrived { [] } else {
+                match h.way.shown_pixels(id) { .Some((px, ow, oh)) if px.len() == 1 || (ow == w && oh == tall) => px, _ => [] }
+            }
+            h.papers[i].arrived = true
+            h.papers[i].coming = .Some(coming(std.mem.take(mut h.papers[i].coming), move old, move new, now))
+        }
+    }
+    if !ended { return }
+    h.stop_painter(i)
+    if !h.papers[i].arrived { warn("can't show wallpaper ${h.papers[i].path}") }
+    if h.papers[i].coming is .None { h.way.rest(id) }
+}
+
+/// A picture that has just come, `was` being on its way. The first one of a wallpaper brings the `old`
+/// one it covers, if there is any.
+priv fn coming(move was: Option<Coming>, move old: Vec<u32>, move new: Vec<u32>, now: u64) -> Coming {
+    if !old.is_empty() { return Coming { old, new, start: now } }
+    match move was {
+        // an animation goes on while it fades in
+        .Some(c) => Coming { new, ..c }
+        .None => Coming { old, new, start: 0 }
+    }
+}
+
+/// Shows what is coming, as far as it is now.
+priv fn Paper.paint(mut p: Paper, mut way: wayland.Client, background: u32, now: u64) needs { sys.Host, wayland.Pixels } fails { std.os.Errno } {
+    if p.waiting || p.held { return }
+    // a plain color until there is a picture; the compositor stretches it
+    if !p.arrived && way.shown_pixels(p.id) is .None { let _ = way.present(p.id, [background], 1, 1, [])? }
+    let .Some(c) = std.mem.take(mut p.coming) else { return }
+    let (w, h) = p.pixels()
+    let all = [wayland.Rect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }]
+    let part = (ui.progress(c.start, FADE_MS, now, .InOutQuad) * 256.0).to_u32()
+    if part == 256 {
+        p.held = !way.present(p.id, c.new, w, h, all)?
+        if p.held { p.coming = .Some(move c) } else if p.painter is .None { way.rest(p.id) }
+        return
+    }
+    p.held = !way.present(p.id, mixed(c.old, c.new, part), w, h, all)?
+    p.coming = .Some(move c)
+    if !p.held { way.request_frame(p.id); p.waiting = true }
+}
+
+/// `part` of 256 of `new`, the rest `old`.
+@overflow(wrap)
+priv fn mixed(old: [u32], new: [u32], part: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(new.len())
+    let left = 256 - part
+    if old.len() < new.len() {
+        for n in new { out.push(mix(old[0], n, left, part)) }
+    } else {
+        for i in 0..new.len() { out.push(mix(old[i], new[i], left, part)) }
+    }
+    out
+}
+
+/// Two channels at a time.
+@inline(always) @overflow(wrap)
+priv fn mix(a: u32, b: u32, left: u32, part: u32) -> u32 {
+    let low = (a & 0xff00ff) * left + (b & 0xff00ff) * part
+    let high = ((a >> 8) & 0xff00ff) * left + ((b >> 8) & 0xff00ff) * part
+    ((low >> 8) & 0xff00ff) | (high & 0xff00ff00)
+}

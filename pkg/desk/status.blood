@@ -1,0 +1,122 @@
+/// What programs and small files say about the system.
+namespace desk
+
+/// `VPN_QUERY`'s output changes when `VPN_WATCH` prints something.
+pub const VPN_QUERY: [str; 6] = ["ip", "-j", "link", "show", "type", "wireguard"]
+pub const VPN_WATCH: [str; 3] = ["ip", "monitor", "link"]
+
+/// The wireguard interfaces in the output of `VPN_QUERY`; wg-quick names them after their config.
+pub fn parse_vpn(output: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let json: Option<std.json.Value> = try std.json.Value.parse(output)
+    let .Some(links) = json else { return names }
+    if !links.is_array() { return names }
+    for i in 0..links.len() {
+        let .Some(link) = links.at_view(i) else { continue }
+        let name = string(link, "ifname") ?? ""
+        if !name.is_empty() { names.push(name) }
+    }
+    names
+}
+
+/// What voxtype's daemon is doing.
+@derive(Copy, Eq, Show)
+pub enum Dictation { Off, Idle, Recording, Transcribing }
+
+pub const DICTATION_TOGGLE: [str; 3] = ["voxtype", "record", "toggle"]
+pub const DICTATION_CANCEL: [str; 3] = ["voxtype", "record", "cancel"]
+
+/// The daemon writes its state to this file, and removes it on exit.
+pub fn Dictation.path(d: Dirs) -> str { "${d.runtime}/voxtype/state" }
+
+pub fn Dictation.parse(state: str) -> Dictation {
+    match state.trim() {
+        "" | "stopped" => .Off
+        "recording" => .Recording
+        "transcribing" => .Transcribing
+        _ => .Idle
+    }
+}
+
+pub fn Dictation.load(d: Dirs) -> Dictation needs { std.sys.Fs } { Dictation.parse(read(Dictation.path(d)) ?? "") }
+
+/// The bars cava draws, from its raw output: a line of `12;100;0;` per frame.
+pub struct Cava {
+    /// 0 to 1, one per bar, from the last whole frame
+    pub levels: Vec<f32> = []
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// No frame is this long; without it, output that isn't cava's would pile up.
+priv const MAX_FRAME: u64 = 4096
+
+pub fn Cava.new() -> Cava { Cava {} }
+
+/// Takes a piece of output, cut anywhere. True when `levels` has a new frame.
+pub fn Cava.receive(mut c: Cava, bytes: [u8]) -> bool {
+    let fresh = false
+    for b in bytes {
+        if b != '\n' {
+            if c.line.len() < MAX_FRAME { c.line.push_byte(b) }
+            continue
+        }
+        c.levels.clear()
+        let at: u64 = 0
+        let line = c.line.view_of()
+        while at < line.len() {
+            let end = std.bytes.find_byte(line, at, line.len(), ';')
+            if end > at {
+                let digit: u64 = at
+                let level = std.bytes.parse_u64(line[0..end], 10, mut digit) ?? 0
+                c.levels.push(std.num.min(level, 100).to_f32() / 100.0)
+            }
+            at = end + 1
+        }
+        c.line.clear()
+        fresh = true
+    }
+    fresh
+}
+
+/// Which system this is, from os-release.
+@derive(Eq, Show)
+pub struct OsRelease {
+    /// `nixos`
+    pub id: str = ""
+    /// the icon name of its logo
+    pub logo: str = ""
+}
+
+pub fn OsRelease.parse(text: str) -> OsRelease {
+    let os = OsRelease {}
+    for line in text.lines_views() {
+        let eq = line.find_byte_in(0, line.len(), '=')
+        if eq == line.len() { continue }
+        let value = shell_word(line[eq + 1..line.len()])
+        match line[0..eq] {
+            "ID" => { os.id = value }
+            "LOGO" => { os.logo = value }
+            _ => {}
+        }
+    }
+    os
+}
+
+pub fn OsRelease.load() -> OsRelease needs { std.sys.Fs } {
+    OsRelease.parse(read("/etc/os-release") ?? read("/usr/lib/os-release") ?? "")
+}
+
+/// A value as a shell would read it: quotes and backslashes go.
+priv fn shell_word(value: view str) -> str {
+    let out = ""
+    let escaped = false
+    for c in value.trim_view().chars() {
+        if !escaped && c == '\\' {
+            escaped = true
+        } else {
+            if escaped || c != '"' && c != '\'' { out.push_scalar(c) }
+            escaped = false
+        }
+    }
+    out
+}

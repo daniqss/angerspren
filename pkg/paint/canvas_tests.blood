@@ -1,0 +1,356 @@
+namespace paint
+
+priv const RED: Color = Color { r: 255, a: 255 }
+priv const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+
+priv fn alpha(c: Canvas, x: u64, y: u64) -> u32 { c.px[at(c, x, y)] >> 24 }
+
+/// Alphas of a row, to compare with a list.
+priv fn row_of(c: Canvas, y: u64) -> Vec<u32> {
+    let out = []
+    for x in 0..c.w.to_u64() { out.push(alpha(c, x, y)) }
+    out
+}
+
+priv fn ch(p: u32, shift: u32) -> f32 { ((p >> shift) & 255).to_f32() }
+
+priv fn real(mut t: std.Tape, most: u64) -> f32 { t.pick(most * 8).to_f32() / 8.0 }
+
+/// Coordinates no sane caller sends, and some it does.
+priv fn odd(mut t: std.Tape) -> f32 {
+    match t.pick(12) {
+        0 => std.f32.from_bits(std.f32.INF)
+        1 => -std.f32.from_bits(std.f32.INF)
+        2 => std.f32.from_bits(0x7fc0_0000)
+        3 => 3.0e38
+        4 => -3.0e38
+        5 => 0.0
+        6 => 1.0e-40
+        _ => t.pick(1200).to_f32() / 16.0 - 20.0
+    }
+}
+
+priv fn odd_rect(mut t: std.Tape) -> Rect { Rect { x: odd(mut t), y: odd(mut t), w: odd(mut t), h: odd(mut t) } }
+
+test "a rectangle on whole pixels covers exactly those" {
+    let c = Canvas.new(5, 4)
+    c.fill_rect(Rect { x: 1.0, y: 1.0, w: 3.0, h: 2.0 }, Radii {}, .Solid(RED))
+    assert row_of(c, 0) == [0u32, 0, 0, 0, 0]
+    assert row_of(c, 1) == [0u32, 255, 255, 255, 0]
+    assert row_of(c, 2) == [0u32, 255, 255, 255, 0]
+    assert row_of(c, 3) == [0u32, 0, 0, 0, 0]
+    assert c.px[6] == 0xffff_0000
+}
+
+test "a rectangle on half pixels covers its edges by half and its corners by a quarter" {
+    let c = Canvas.new(4, 4)
+    c.fill_rect(Rect { x: 0.5, y: 0.5, w: 2.0, h: 2.0 }, Radii {}, .Solid(RED))
+    assert row_of(c, 0) == [64u32, 128, 64, 0]
+    assert row_of(c, 1) == [128u32, 255, 128, 0]
+    assert row_of(c, 2) == [64u32, 128, 64, 0]
+}
+
+test "a rectangle thinner than a pixel is as faint as it is thin" {
+    let c = Canvas.new(3, 1)
+    c.fill_rect(Rect { x: 1.25, y: 0.0, w: 0.5, h: 1.0 }, Radii {}, .Solid(RED))
+    assert row_of(c, 0) == [0u32, 128, 0]
+}
+
+test "rounded corners are symmetric and cover the area of the circle they come from" {
+    let c = Canvas.new(40, 30)
+    c.fill_rect(Rect { w: 40.0, h: 30.0 }, Radii.all(12.0), .Solid(RED))
+    let area: f32 = 0.0
+    for y in 0..30 {
+        for x in 0..40 {
+            let a = alpha(c, x, y)
+            assert a == alpha(c, 39 - x, y) && a == alpha(c, x, 29 - y)
+            if x < 12 && y < 12 { assert a == alpha(c, y, x) }
+            area += a.to_f32() / 255.0
+        }
+    }
+    let expected = 40.0 * 30.0 - (4.0 - 3.14159) * 144.0
+    assert (area - expected).abs() < 1.0
+    assert alpha(c, 0, 0) == 0 && alpha(c, 12, 0) == 255 && alpha(c, 20, 15) == 255
+}
+
+test "each corner has its own radius" {
+    let c = Canvas.new(20, 20)
+    c.fill_rect(Rect { w: 20.0, h: 20.0 }, Radii { tr: 8.0 }, .Solid(RED))
+    assert alpha(c, 0, 0) == 255 && alpha(c, 19, 0) == 0 && alpha(c, 19, 19) == 255 && alpha(c, 0, 19) == 255
+}
+
+test "a pill is as round as it can be when the radius is too big" {
+    let c = Canvas.new(20, 8)
+    c.fill_rect(Rect { w: 20.0, h: 8.0 }, Radii.all(100.0), .Solid(RED))
+    assert alpha(c, 0, 0) == 0 && alpha(c, 0, 4) > 200 && alpha(c, 4, 0) > 200 && alpha(c, 10, 0) == 255
+}
+
+test "the solid middle of a row agrees with the coverage of its pixels" (seed: u64, mut t: std.Tape) {
+    let c = Canvas.new(48, 40)
+    let r = Rect { x: real(mut t, 10), y: real(mut t, 10), w: real(mut t, 40), h: real(mut t, 30) }
+    let s = round(r, Radii { tl: real(mut t, 20), tr: real(mut t, 20), br: real(mut t, 20), bl: real(mut t, 20) })
+    let b = bounds(c, s.x0, s.y0, s.x1, s.y1)
+    for y in b.y0..b.y1 {
+        let (from, to) = solid(s, y, b)
+        assert from >= b.x0 && to <= b.x1
+        for x in from..to { assert cover(s, x, y) > 0.998 }
+    }
+}
+
+test "a border stays inside its rectangle and leaves the middle alone" {
+    let c = Canvas.new(12, 10)
+    c.stroke_rect(Rect { x: 1.0, y: 1.0, w: 10.0, h: 8.0 }, Radii {}, 1.0, RED)
+    assert row_of(c, 0) == [0u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert row_of(c, 1) == [0u32, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0]
+    assert row_of(c, 2) == [0u32, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0]
+    c.clear(Rect { w: 12.0, h: 10.0 })
+    c.stroke_rect(Rect { x: 1.0, y: 1.0, w: 10.0, h: 8.0 }, Radii {}, 50.0, RED)
+    assert alpha(c, 5, 5) == 255
+}
+
+test "a rounded border has the same weight along its corners" {
+    let c = Canvas.new(60, 60)
+    c.stroke_rect(Rect { w: 60.0, h: 60.0 }, Radii.all(20.0), 2.0, RED)
+    let ink: f32 = 0.0
+    for p in c.px { ink += (p >> 24).to_f32() / 255.0 }
+    let expected = 4.0 * 20.0 * 2.0 + 3.14159 * (20.0 * 20.0 - 18.0 * 18.0)
+    assert (ink - expected).abs() < 3.0
+}
+
+test "an accent gradient passes through its three stops" {
+    let c = Canvas.new(101, 1)
+    let (from, via, to) = (Color { r: 200, a: 255 }, Color { g: 200, a: 255 }, Color { b: 200, a: 255 })
+    let area = Rect { w: 101.0, h: 1.0 }
+    c.fill_rect(area, Radii {}, .Accent { from, via, to, area })
+    assert c.px[50] == 0xff00_c800
+    assert (c.px[0] >> 16) & 255 > 195 && c.px[100] & 255 > 195
+    assert (c.px[25] >> 16) & 255 == 99 && (c.px[25] >> 8) & 255 == 101
+}
+
+test "blending matches a reference in floating point" (seed: u64, mut t: std.Tape) {
+    let d = scale(t.pick(1 << 24).to_u32() | 0xff00_0000, t.pick(256).to_u32())
+    let s = scale(t.pick(1 << 24).to_u32() | 0xff00_0000, t.pick(256).to_u32())
+    let k = t.pick(256).to_u32()
+    let got: Vec<u32> = [d]
+    let masked: Vec<u32> = [d]
+    let source: Vec<u32> = [s]
+    let mask: Vec<u8> = [k.to_u8()]
+    blend_row(mut got, source, k)
+    blend_mask(mut masked, mask, s)
+    assert got == masked
+    for shift in [0u32, 8, 16, 24] {
+        let m = k.to_f32() / 255.0
+        let want = ch(s, shift) * m + ch(d, shift) * (1.0 - ch(s, 24) * m / 255.0)
+        assert (ch(got[0], shift) - want).abs() <= 1.51
+    }
+}
+
+test "nothing changes outside the clip, whatever is drawn" (seed: u64, mut t: std.Tape) {
+    let c = Canvas.new(32, 24)
+    c.clip = odd_rect(mut t)
+    let inside = bounds(c, 0.0, 0.0, 32.0, 24.0)
+    let color = Color { r: 9, g: 80, b: 200, a: 200 }
+    let radii = Radii { tl: odd(mut t), tr: odd(mut t), br: odd(mut t), bl: odd(mut t) }
+    let img = Image { w: 3, h: 2, px: [0xff00_00ffu32, 0xff00_ff00, 0xffff_0000, 0x8000_0000, 0, 0xffff_ffff] }
+    let accent = Paint.Accent { from: color, via: RED, to: color, area: odd_rect(mut t) }
+    let p = Path {}
+    for _ in 0..t.pick(8) {
+        match t.pick(4) {
+            0 => p.move_to(odd(mut t), odd(mut t))
+            1 => p.line_to(odd(mut t), odd(mut t))
+            2 => p.arc_to(odd(mut t), odd(mut t), odd(mut t), t.pick(2) == 0)
+            _ => p.close()
+        }
+    }
+    c.fill_rect(odd_rect(mut t), radii, .Solid(color))
+    c.fill_rect(odd_rect(mut t), radii, accent)
+    c.stroke_rect(odd_rect(mut t), radii, odd(mut t), color)
+    c.fill_path(p, color)
+    c.stroke_path(p, odd(mut t), color)
+    let mode = match t.pick(3) { 0 => Fit.Cover, 1 => Fit.Contain, _ => Fit.Stretch }
+    c.draw_image(img, odd_rect(mut t), radii, mode, odd(mut t))
+    c.tint_image(img, odd_rect(mut t), accent)
+    c.shadow_image(img, odd_rect(mut t), odd(mut t), odd(mut t))
+    c.composite(Canvas.new(5, 5), t.pick(1 << 32).to_i32(), t.pick(1 << 32).to_i32(), odd(mut t))
+    c.fade(odd_rect(mut t), odd(mut t))
+    c.clear(odd_rect(mut t))
+    for y in 0..24 {
+        for x in 0..32 {
+            let within = x >= inside.x0 && x < inside.x1 && y >= inside.y0 && y < inside.y1
+            assert within || alpha(c, x, y) == 0
+        }
+    }
+}
+
+test "a path of straight lines fills like the rectangle it is" {
+    let c = Canvas.new(8, 6)
+    let p = Path {}
+    p.move_to(1.5, 1.0); p.line_to(6.0, 1.0); p.line_to(6.0, 4.5); p.line_to(1.5, 4.5); p.close()
+    c.fill_path(p, RED)
+    assert row_of(c, 1) == [0u32, 128, 255, 255, 255, 255, 0, 0]
+    assert row_of(c, 4) == [0u32, 64, 128, 128, 128, 128, 0, 0]
+    assert row_of(c, 5) == [0u32, 0, 0, 0, 0, 0, 0, 0]
+}
+
+test "a path cut by the clip looks the same as one that isn't" {
+    let p = Path {}
+    p.move_to(-7.3, 2.0); p.line_to(20.9, -4.0); p.line_to(33.0, 22.0); p.arc_to(5.0, 30.0, 40.0, true); p.close()
+    let whole = Canvas.new(40, 40)
+    whole.fill_path(p, RED)
+    whole.stroke_path(p, 3.0, WHITE)
+    let cut = Canvas.new(40, 40)
+    cut.clip = Rect { x: 9.0, y: 7.0, w: 14.0, h: 15.0 }
+    cut.fill_path(p, RED)
+    cut.stroke_path(p, 3.0, WHITE)
+    for y in 7..22 {
+        for x in 9..23 {
+            let (a, b) = (alpha(whole, x, y), alpha(cut, x, y))
+            assert a.to_i32() - b.to_i32() <= 1 && b.to_i32() - a.to_i32() <= 1
+        }
+    }
+}
+
+/// mandra's bar: a strip joined to the top and bottom edges by concave corners.
+priv fn bar(edge: f32, r: f32, h: f32) -> Path {
+    let p = Path {}
+    p.move_to(-1.0, -1.0); p.line_to(edge + r, -1.0); p.line_to(edge + r, 0.0)
+    p.arc_to(edge, r, r, false)
+    p.line_to(edge, h - r)
+    p.arc_to(edge + r, h, r, false)
+    p.line_to(edge + r, h + 1.0); p.line_to(-1.0, h + 1.0); p.line_to(-1.0, -1.0)
+    p
+}
+
+test "the bar's concave corners are the square minus a quarter circle, the same at both ends" {
+    let c = Canvas.new(60, 80)
+    c.fill_path(bar(40.0, 16.0, 80.0), RED)
+    assert alpha(c, 10, 40) == 255 && alpha(c, 39, 40) == 255 && alpha(c, 40, 40) == 0
+    let corner: f32 = 0.0
+    for y in 0..16 {
+        for x in 40..56 {
+            corner += alpha(c, x, y).to_f32() / 255.0
+            assert alpha(c, x, y) == alpha(c, x, 79 - y)
+        }
+    }
+    assert (corner - (1.0 - 0.785398) * 256.0).abs() < 1.0
+    // the tip touches the screen edge far out, and the corner is empty near the circle's middle
+    assert alpha(c, 41, 0) > 240 && alpha(c, 55, 15) == 0
+}
+
+test "the bar's border follows its outline one pixel wide" {
+    let c = Canvas.new(60, 80)
+    c.stroke_path(bar(40.5, 16.0, 80.0), 1.0, RED)
+    assert row_of(c, 40)[38..43].to_vec() == [0u32, 0, 255, 0, 0]
+    assert alpha(c, 5, 5) == 0
+}
+
+test "arcs bulge to the side their direction says" {
+    let c = Canvas.new(20, 20)
+    let p = Path {}
+    p.move_to(0.0, 10.0); p.arc_to(10.0, 0.0, 10.0, true); p.line_to(10.0, 10.0); p.close()
+    c.fill_path(p, RED)
+    // clockwise from the left to the top bulges to the top left
+    assert alpha(c, 4, 4) == 255 && alpha(c, 0, 0) == 0
+    let q = Path {}
+    let d = Canvas.new(20, 20)
+    q.move_to(0.0, 10.0); q.arc_to(10.0, 0.0, 10.0, false); q.line_to(10.0, 10.0); q.close()
+    d.fill_path(q, RED)
+    assert alpha(d, 4, 4) == 0 && alpha(d, 8, 8) == 255
+}
+
+test "an image of the right size is copied, one of twice the size is averaged" {
+    let c = Canvas.new(4, 2)
+    let img = Image { w: 2, h: 2, px: [0xff00_0010u32, 0xff00_0020, 0xff00_0030, 0xff00_0040] }
+    c.draw_image(img, Rect { x: 1.0, w: 2.0, h: 2.0 }, Radii {}, .Stretch, 1.0)
+    assert c.px == [0u32, 0xff00_0010, 0xff00_0020, 0, 0, 0xff00_0030, 0xff00_0040, 0]
+    let d = Canvas.new(1, 1)
+    d.draw_image(img, Rect { w: 1.0, h: 1.0 }, Radii {}, .Stretch, 1.0)
+    assert d.px[0] == 0xff00_0028
+}
+
+test "cover crops the longer side and contain leaves bars" {
+    let img = Image { w: 4, h: 2, px: Vec.filled<u32>(8, 0xffff_ffff) }
+    let c = Canvas.new(4, 4)
+    c.draw_image(img, Rect { w: 4.0, h: 4.0 }, Radii {}, .Contain, 1.0)
+    assert row_of(c, 0) == [0u32, 0, 0, 0] && row_of(c, 1) == [255u32, 255, 255, 255] && row_of(c, 3) == [0u32, 0, 0, 0]
+    assert place(4, 2, Rect { w: 4.0, h: 4.0 }, .Cover) == .Some(Placing {
+        shown: Rect { w: 4.0, h: 4.0 }, from: Rect { x: 1.0, w: 2.0, h: 2.0 }
+    })
+}
+
+test "tinting keeps the image's shape and takes the paint's color" {
+    let img = Image { w: 2, h: 1, px: [0xff12_3456u32, 0x8012_3456] }
+    let c = Canvas.new(3, 2)
+    c.tint_image(img, Rect { w: 2.0, h: 1.0 }, .Solid(WHITE))
+    assert c.px[0] == 0xffff_ffff && c.px[1] == 0x8080_8080 && c.px[2] == 0
+    let d = Canvas.new(3, 2)
+    d.shadow_image(img, Rect { w: 2.0, h: 1.0 }, 1.0, 1.0)
+    assert d.px == [0u32, 0, 0, 0, 0xff00_0000, 0x8000_0000]
+}
+
+test "an image that lies about its size is not drawn" {
+    let c = Canvas.new(2, 2)
+    c.draw_image(Image { w: 100, h: 100, px: [0xffff_ffffu32] }, Rect { w: 2.0, h: 2.0 }, Radii {}, .Cover, 1.0)
+    assert c.px == [0u32, 0, 0, 0]
+}
+
+test "fading and compositing multiply opacity" {
+    let c = Canvas.new(2, 1)
+    c.fill_rect(Rect { w: 1.0, h: 1.0 }, Radii {}, .Solid(WHITE))
+    c.fade(Rect { w: 2.0, h: 1.0 }, 0.5)
+    assert c.px[0] == 0x8080_8080
+    let d = Canvas.new(2, 1)
+    d.composite(c, 1, 0, 0.5)
+    assert d.px == [0u32, 0x4040_4040]
+    d.composite(c, -1, 0, 1.0)
+    assert d.px[0] == 0
+}
+
+test "resizing clears and keeps memory" {
+    let c = Canvas.new(30, 30)
+    c.fill_rect(Rect { w: 30.0, h: 30.0 }, Radii {}, .Solid(RED))
+    let cap = c.px.cap()
+    c.resize(20, 10)
+    assert c.px.len() == 200 && c.px.cap() == cap && c.px[0] == 0
+    assert c.clip == Rect { w: 20.0, h: 10.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn draw_everything(mut c: Canvas, p: Path, img: Image) {
+    let area = Rect { x: 3.0, y: 3.0, w: 50.0, h: 40.0 }
+    c.fill_rect(area, Radii.all(9.0), .Accent { from: RED, via: WHITE, to: RED, area })
+    c.stroke_rect(area, Radii.all(9.0), 1.0, WHITE)
+    c.fill_path(p, RED)
+    c.stroke_path(p, 1.0, WHITE)
+    c.draw_image(img, area, Radii.all(4.0), .Cover, 0.5)
+    c.tint_image(img, area, .Solid(RED))
+}
+
+test "drawing doesn't allocate once warm" {
+    let c = Canvas.new(60, 80)
+    let img = Image { w: 2, h: 1, px: [0xff12_3456u32, 0x8012_3456] }
+    c.fill_path(bar(40.0, 16.0, 80.0), RED)
+    draw_everything(mut c, bar(40.0, 16.0, 80.0), img)
+    assert alpha(c, 20, 20) == 255
+}
+
+test "a filled path rounds the same whatever part of it is repainted" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..20 {
+        let p = Path {}
+        p.move_to(r.range_f32(-20.0, 420.0), r.range_f32(-20.0, 320.0))
+        for _ in 0..6 {
+            let (x, y) = (r.range_f32(-20.0, 420.0), r.range_f32(-20.0, 320.0))
+            if r.below(2) == 0 { p.line_to(x, y) } else { p.arc_to(x, y, r.range_f32(5.0, 300.0), r.below(2) == 0) }
+        }
+        let whole = Canvas.new(400, 300)
+        whole.fill_path(p, WHITE)
+        let parts = Canvas.new(400, 300)
+        let (cx, cy) = (r.range_f32(1.0, 399.0).round(), r.range_f32(1.0, 299.0).round())
+        for (x, y, w, h) in [(0.0f32, 0.0f32, cx, cy), (cx, 0.0, 400.0, cy), (0.0, cy, cx, 300.0), (cx, cy, 400.0, 300.0)] {
+            parts.clip = Rect { x, y, w, h }
+            parts.fill_path(p, WHITE)
+        }
+        assert parts.px == whole.px
+    }
+}

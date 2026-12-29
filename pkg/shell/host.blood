@@ -1,0 +1,468 @@
+/// The I/O around `App`: one thread, one `poll`. Every turn waits for something, feeds it to the
+/// state, carries out the effects, and paints the surfaces that changed.
+namespace shell
+
+/// What a pollable descriptor is for.
+@derive(Copy, Eq)
+enum Peer {
+    Wayland, Signals, Files, Session, System, Audio, HyprEvents, Ipc
+    Request { i: u64 }
+    Child { i: u64 }
+    Caller { i: u64 }
+    Painter { i: u64 }
+}
+
+/// A request on its way to Hyprland: written, then read until the end.
+struct Request { fd: i32, out: std.bytes.Bytes, reply: std.bytes.Bytes, snapshot: bool }
+
+/// A program whose output we read.
+struct Running { child: sys.Child, job: Job, out: std.bytes.Bytes }
+
+/// Somebody running `angerspren ipc`.
+struct Caller { fd: i32, bytes: std.bytes.Bytes }
+
+pub struct Host {
+    app: App
+    art: Art
+    images: ui.Images
+    engine: paint.TextEngine
+    clock: desk.Clock
+    way: wayland.Client
+    way_fd: i32
+    surfaces: Vec<Surface> = []
+    papers: Vec<Paper> = []
+    signals: i32
+    files: Watches
+    session_fd: i32 = -1
+    system_fd: i32 = -1
+    audio_fd: i32 = -1
+    events_fd: i32 = -1
+    events: hyprland.Events = hyprland.Events.new()
+    hypr: hyprland.Paths
+    requests: Vec<Request> = []
+    running: Vec<Running> = []
+    /// children told to stop that haven't been reaped yet
+    ending: Vec<i32> = []
+    ipc_fd: i32 = -1
+    callers: Vec<Caller> = []
+    /// when to dial what is down again, and when the clock's text changes
+    retry_at: u64 = 0
+    clock_at: u64 = 0
+    shortcuts: Vec<u32> = []
+    drag: str = ""
+    uid: u32
+    quit: bool = false
+}
+
+bundle Outside = { sys.Host, wayland.Xkb, wayland.Pixels, paint.Fonts, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+priv const RETRY_MS: u64 = 1000
+
+priv fn warn(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("angerspren: $line") }
+
+/// Where the running shell answers `angerspren ipc`.
+pub fn ipc_path(runtime: str) -> str { "$runtime/angerspren.sock" }
+
+/// Connects to the compositor and learns its monitors. Everything else may come later.
+pub fn Host.open(uid: u32) -> Option<Host> needs { Outside } {
+    let dirs = desk.Dirs.from_env()
+    let .Some(hypr) = hyprland.Paths.from_env() else { warn("not in a Hyprland session"); return .None }
+    let .Some(way_fd) = (try wayland.connect()).ok() else { warn("can't connect to the compositor"); return .None }
+    let .Some(signals) = (try sys.signals()).ok() else { return .None }
+    let settings = desk.Settings {}
+    settings.reload(dirs)
+    let clock = desk.Clock.load()
+    let icons = desk.Icons.load(dirs, desk.Icons.theme_name(dirs))
+    let app = App.new(dirs.clone(), clock.at(std.sys.Clock.wall()), move icons, uid)
+    app.settings = move settings
+    app.os = desk.OsRelease.load()
+    app.launches = desk.Launches.load(dirs)
+    app.recents = desk.Recents.load(dirs)
+    app.apps = desk.Apps.scan(dirs)
+    app.apply_settings()
+    let h = Host {
+        engine: paint.TextEngine.new(families(app.settings))
+        app, art: Art.new(), images: ui.Images.new(), clock, way: wayland.Client.new(std.sys.Env.var("LANG") ?? "C"), way_fd, signals
+        files: Watches.new(), hypr, uid
+    }
+    h.reload_colors()
+    h.app.emojis = desk.Emojis.load(h.app.settings.emoji_data)
+    h.app.dictation = desk.Dictation.load(dirs)
+    .Some(move h)
+}
+
+priv fn families(s: desk.Settings) -> Vec<str> { [s.fonts.mono.clone(), s.fonts.cjk.clone(), s.fonts.icons.clone(), s.fonts.emoji.clone()] }
+
+/// Sizes the settings decide.
+pub fn App.apply_settings(mut a: App) {
+    let w = a.settings.window
+    a.window = ui.kit.sizes.Window { gaps: w.gaps.to_f32(), border: w.border.to_f32(), rounding: w.rounding.to_f32() }
+}
+
+fn Host.reload_colors(mut h: Host) needs { std.sys.Fs } {
+    let c = desk.Colors {}
+    c.reload(h.app.settings.colors_file)
+    h.app.theme = theme_of(c)
+}
+
+/// Runs until a signal or the compositor ends it.
+pub fn Host.run(mut h: Host) needs { Outside } {
+    h.dial(now_ms())
+    h.listen()
+    h.app.run(.VpnWatch, [x.clone() for x in desk.VPN_WATCH])
+    h.app.run(.Vpn, [x.clone() for x in desk.VPN_QUERY])
+    h.watch_files()
+    while !h.quit {
+        h.settle()
+        h.wait()
+        if h.way.failed is .Some(why) { warn("the compositor hung up: $why"); break }
+    }
+    for r in h.running { sys.kill(r.child.pid) }
+    for i in 0..h.papers.len() { h.stop_painter(i) }
+    if h.ipc_fd >= 0 { let _ = try std.sys.Fs.remove(ipc_path(h.app.dirs.runtime)) }
+}
+
+/// Handles everything already at hand until nothing changes, then paints.
+fn Host.settle(mut h: Host) needs { Outside } {
+    let now = now_ms()
+    while h.way.next_event() is .Some(e) { h.wayland_event(move e, now) }
+    h.app.tick(now)
+    h.drain_messages(now)
+    h.effects(now)
+    if h.app.hypr.needs_refresh() && !h.requests.any({ r => r.snapshot }) && now >= h.retry_at {
+        let text = h.app.hypr.request()
+        h.request(text, true)
+    }
+    h.paint(now)
+    // painting enters and leaves things that moved under the pointer
+    h.drain_messages(now)
+    h.effects(now)
+    if h.art.load_one(mut h.images) { h.touch() }
+    h.art.sweep(mut h.images)
+}
+
+/// Messages from every surface, in the order they were made.
+fn Host.drain_messages(mut h: Host, now: u64) {
+    for i in 0..h.surfaces.len() {
+        while h.surfaces[i].scene.next_event() is .Some(e) {
+            let ui.Event { msg, info } = move e
+            h.app.update(move msg, info, now)
+            h.touch()
+        }
+    }
+}
+
+/// How long nothing has to happen: -1 for ever.
+fn Host.timeout(h: Host, now: u64) -> i32 {
+    if h.art.pending() { return 0 }
+    let at: Option<u64> = .Some(h.clock_at)
+    at = earliest(at, h.app.next_deadline())
+    at = earliest(at, h.way.next_deadline())
+    if h.down() || h.app.hypr.needs_refresh() { at = earliest(at, .Some(h.retry_at)) }
+    if h.surfaces.any({ s => s.wants_paint() }) { return 0 }
+    match at { .Some(t) => std.num.min(t.saturating_sub(now), 60000).to_i32(), .None => -1 }
+}
+
+fn Host.down(h: Host) -> bool { h.session_fd < 0 || h.system_fd < 0 || h.audio_fd < 0 || h.events_fd < 0 }
+
+fn Host.wait(mut h: Host) needs { Outside } {
+    h.way.flush(h.way_fd)
+    flush(h.session_fd, mut h.app.session.bus.conn.tx)
+    flush(h.system_fd, mut h.app.system.bus.conn.tx)
+    flush(h.audio_fd, mut h.app.audio.tx)
+    let fds: Vec<sys.Poll> = []
+    let sources: Vec<Peer> = []
+    add(mut fds, mut sources, h.way_fd, interest(!h.way.tx.is_empty()), .Wayland)
+    add(mut fds, mut sources, h.signals, sys.POLLIN, .Signals)
+    add(mut fds, mut sources, h.files.fd, sys.POLLIN, .Files)
+    add(mut fds, mut sources, h.session_fd, interest(!h.app.session.bus.conn.tx.is_empty()), .Session)
+    add(mut fds, mut sources, h.system_fd, interest(!h.app.system.bus.conn.tx.is_empty()), .System)
+    add(mut fds, mut sources, h.audio_fd, interest(!h.app.audio.tx.is_empty()), .Audio)
+    add(mut fds, mut sources, h.events_fd, sys.POLLIN, .HyprEvents)
+    add(mut fds, mut sources, h.ipc_fd, sys.POLLIN, .Ipc)
+    for i in 0..h.requests.len() { add(mut fds, mut sources, h.requests[i].fd, interest(!h.requests[i].out.is_empty()), .Request(i)) }
+    for i in 0..h.running.len() { add(mut fds, mut sources, h.running[i].child.out, sys.POLLIN, .Child(i)) }
+    for i in 0..h.callers.len() { add(mut fds, mut sources, h.callers[i].fd, sys.POLLIN, .Caller(i)) }
+    for i in 0..h.papers.len() { if h.papers[i].painter is .Some(p) { add(mut fds, mut sources, p.child.out, sys.POLLIN, .Painter(i)) } }
+    sys.poll(mut fds, h.timeout(now_ms()))
+    let now = now_ms()
+    // from the end, because handling one may remove it from its list
+    for n in 0..fds.len() {
+        let i = fds.len() - 1 - n
+        if fds[i].revents != 0 { h.ready(sources[i], now) }
+    }
+    h.way.tick(now)
+    if now >= h.clock_at {
+        let wall = std.sys.Clock.wall()
+        let text = h.clock.at(wall)
+        if text != h.app.now { h.app.now = move text; h.touch() }
+        h.clock_at = now + h.clock.next_change(wall)
+    }
+    if h.down() && now >= h.retry_at { h.dial(now) }
+    if earliest(h.app.next_deadline(), .None) is .Some(at) { if now >= at { h.touch() } }
+}
+
+priv fn interest(sending: bool) -> i16 { if sending { sys.POLLIN | sys.POLLOUT } else { sys.POLLIN } }
+
+priv fn add(mut fds: Vec<sys.Poll>, mut sources: Vec<Peer>, fd: i32, events: i16, source: Peer) {
+    if fd < 0 { return }
+    fds.push(sys.Poll { fd, events, revents: 0 })
+    sources.push(source)
+}
+
+/// Sends what the socket takes now; an error shows up when reading.
+priv fn flush(fd: i32, mut tx: std.bytes.Bytes) needs { sys.Host } {
+    if fd < 0 { return }
+    while !tx.is_empty() {
+        match sys.send(fd, tx, []) { .Moved(n) => tx.consume(n), _ => return }
+    }
+}
+
+fn Host.ready(mut h: Host, source: Peer, now: u64) needs { Outside } {
+    let bytes = std.bytes.Bytes.new()
+    match source {
+        .Wayland => h.way.read_from(h.way_fd, now)
+        .Signals => {
+            let _ = sys.read(h.signals, mut bytes)
+            if sys.signal_numbers(bytes).any({ n => n == 2 || n == 15 }) { h.quit = true }
+            // the others are reaped when their output ends
+            h.ending.retain { pid => sys.reap(pid) is .None }
+        }
+        .Files => { let _ = sys.read(h.files.fd, mut bytes); h.files_changed(sys.changes(bytes)) }
+        .Session => {
+            if sys.read(h.session_fd, mut bytes) is .Closed || h.app.session.bus.conn.failed.is_some() { return h.hang_up(source, now) }
+            h.app.session.receive(bytes)
+            h.service_events(now)
+        }
+        .System => {
+            if sys.read(h.system_fd, mut bytes) is .Closed || h.app.system.bus.conn.failed.is_some() { return h.hang_up(source, now) }
+            h.app.system.receive(bytes)
+            h.service_events(now)
+        }
+        .Audio => {
+            let fds: Vec<i32> = []
+            let gone = sys.recv(h.audio_fd, mut bytes, mut fds) is .Closed
+            for fd in fds { sys.close(fd) }
+            h.app.audio.receive(bytes)
+            if gone || h.app.audio.failed.is_some() { return h.hang_up(source, now) }
+            while h.app.audio.next_event() is .Some(e) { h.app.audio_event(e, now); h.touch() }
+        }
+        .HyprEvents => {
+            if sys.read(h.events_fd, mut bytes) is .Closed { return h.hang_up(source, now) }
+            let events: Vec<hyprland.Event> = []
+            h.events.receive(bytes, mut events)
+            if !events.is_empty() { h.touch() }
+            for e in move events { h.app.hypr.apply(move e) }
+        }
+        .Ipc => if (try sys.accept(h.ipc_fd)).ok() is .Some(fd) { h.callers.push(Caller { fd, bytes: std.bytes.Bytes.new() }) }
+        .Request(i) => h.request_ready(i, now)
+        .Child(i) => h.child_ready(i, now)
+        .Caller(i) => h.caller_ready(i, now)
+        .Painter(i) => h.painter_ready(i, now)
+    }
+}
+
+fn Host.service_events(mut h: Host, now: u64) {
+    while h.app.session.next_event() is .Some(e) { h.app.service_event(move e, now); h.touch() }
+    while h.app.system.next_event() is .Some(e) { h.app.service_event(move e, now); h.touch() }
+}
+
+/// A peer went away. What it told us is forgotten, and it's dialled again in a while.
+fn Host.hang_up(mut h: Host, source: Peer, now: u64) needs { sys.Host } {
+    match source {
+        .Session => { sys.close(h.session_fd); h.session_fd = -1 }
+        .System => { sys.close(h.system_fd); h.system_fd = -1 }
+        .Audio => { sys.close(h.audio_fd); h.audio_fd = -1; h.app.audio = pipewire.Client.new("angerspren") }
+        _ => { sys.close(h.events_fd); h.events_fd = -1 }
+    }
+    h.retry_at = now + RETRY_MS
+    h.touch()
+}
+
+/// Connects to whatever is down.
+fn Host.dial(mut h: Host, now: u64) needs { sys.Host, std.sys.Env } {
+    h.retry_at = now + RETRY_MS
+    if h.session_fd < 0 {
+        h.session_fd = dial_any(dbus.socket_paths(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${h.app.dirs.runtime}/bus"))
+        if h.session_fd >= 0 { h.app.session.restart(h.uid) }
+    }
+    if h.system_fd < 0 {
+        h.system_fd = dial_any(dbus.socket_paths(std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? dbus.SYSTEM_ADDRESS.clone()))
+        if h.system_fd >= 0 { h.app.system.restart(h.uid) }
+    }
+    if h.audio_fd < 0 { h.audio_fd = dial_any(["${h.app.dirs.runtime}/pipewire-0"]) }
+    if h.events_fd < 0 {
+        h.events_fd = dial_any([h.hypr.events.clone()])
+        // whatever happened meanwhile went unheard
+        if h.events_fd >= 0 { h.events = hyprland.Events.new(); h.app.hypr = hyprland.State.new() }
+    }
+}
+
+priv fn dial_any(paths: Vec<str>) -> i32 needs { sys.Host } {
+    for path in paths { if (try sys.connect(path)).ok() is .Some(fd) { return fd } }
+    -1
+}
+
+fn Host.listen(mut h: Host) needs { sys.Host, std.sys.Stdio } {
+    let path = ipc_path(h.app.dirs.runtime)
+    match try sys.listen(path) { .Ok(fd) => h.ipc_fd = fd, .Err(e) => warn("no ipc on $path: $e") }
+}
+
+// Hyprland's request socket
+
+fn Host.request(mut h: Host, text: str, snapshot: bool) needs { sys.Host } {
+    let .Some(fd) = (try sys.connect(h.hypr.request)).ok() else {
+        if snapshot { h.app.hypr.request_failed(); h.retry_at = now_ms() + RETRY_MS }
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    flush(fd, mut out)
+    h.requests.push(Request { fd, out, reply: std.bytes.Bytes.new(), snapshot })
+}
+
+fn Host.request_ready(mut h: Host, i: u64, now: u64) needs { sys.Host, std.sys.Stdio } {
+    flush(h.requests[i].fd, mut h.requests[i].out)
+    if !(sys.read(h.requests[i].fd, mut h.requests[i].reply) is .Closed) { return }
+    let r = h.requests.swap_remove(i) catch { std.NotFound { .. } => return }
+    sys.close(r.fd)
+    if r.snapshot {
+        if !h.app.hypr.load(r.reply) { h.retry_at = now + RETRY_MS }
+        h.touch()
+    } else if hyprland.dispatch_error(r.reply) is .Some(why) { warn("hyprland: $why") }
+}
+
+// Programs
+
+fn Host.effects(mut h: Host, now: u64) needs { Outside } {
+    let due = std.mem.take(mut h.app.effects)
+    for e in move due {
+        match move e {
+            .Launch { argv, cwd } => {
+                let home = std.sys.Env.var("HOME") ?? "/"
+                if sys.spawn(argv, if cwd.is_empty() { home } else { cwd }, detach: true) is .None { warn("can't start ${argv[0]}") }
+            }
+            .Run { job, argv } => {
+                h.stop(job)
+                if sys.spawn(argv, "", capture: true) is .Some(child) { h.running.push(Running { child, job, out: std.bytes.Bytes.new() }) }
+                else { h.app.job_done(job, .Some(-1), [], now) }
+            }
+            .Stop(job) => h.stop(job)
+            .Hypr(text) => h.request(text, false)
+            .Save { name, text } => {
+                let path = h.app.dirs.data_file(name)
+                try {
+                    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+                    // moved in place, so a crash never leaves half a file
+                    std.sys.write_text("$path.new", text)?
+                    std.sys.Fs.rename("$path.new", path)?
+                } catch { std.sys.IoError { .. } => warn("can't write $path") }
+            }
+            .Drag { uris, icon } => h.start_drag(move uris, icon)
+            .RescanApps => {
+                let apps = desk.Apps.scan(h.app.dirs)
+                // new icons come with new entries, and listing them all takes longer
+                if apps.entries != h.app.apps.entries {
+                    h.app.replace_apps(move apps)
+                    h.app.icons = desk.Icons.load(h.app.dirs, desk.Icons.theme_name(h.app.dirs))
+                }
+            }
+        }
+        h.touch()
+    }
+}
+
+fn Host.stop(mut h: Host, job: Job) needs { sys.Host } {
+    if h.running.find_index({ r => r.job == job }) is .Some(i) {
+        let r = h.running.swap_remove(i) catch { std.NotFound { .. } => return }
+        h.end(r.child)
+    }
+}
+
+/// Tells a child to stop. It takes a moment to: SIGCHLD says when it can be reaped.
+fn Host.end(mut h: Host, child: sys.Child) needs { sys.Host } {
+    sys.kill(child.pid)
+    sys.close(child.out)
+    if sys.reap(child.pid) is .None { h.ending.push(child.pid) }
+}
+
+/// More than this from a program that should print a list isn't a list.
+priv const MAX_OUTPUT: u64 = 67108864
+
+fn Host.child_ready(mut h: Host, i: u64, now: u64) needs { sys.Host } {
+    let ended = sys.read(h.running[i].child.out, mut h.running[i].out) is .Closed || h.running[i].out.len() > MAX_OUTPUT
+    let streams = h.running[i].job is .Cava | .VpnWatch
+    if !ended && !streams { return }
+    if !ended {
+        let out = std.mem.replace(mut h.running[i].out, std.bytes.Bytes.new())
+        let job = h.running[i].job.clone()
+        h.app.job_done(job, .None, out, now)
+        h.touch()
+        return
+    }
+    let r = h.running.swap_remove(i) catch { std.NotFound { .. } => return }
+    sys.close(r.child.out)
+    // it closed its output, so it is about to exit
+    let code = -1i32
+    for _ in 0..50u64 {
+        if sys.reap(r.child.pid) is .Some(c) { code = c; break }
+        let none: Vec<sys.Poll> = []
+        sys.poll(mut none, 1)
+    }
+    h.app.job_done(r.job, .Some(code), r.out, now)
+    h.touch()
+}
+
+// Scripts
+
+/// A call is its words, each ended by a NUL, and an empty one at the end; the answer is text.
+fn Host.caller_ready(mut h: Host, i: u64, now: u64) needs { sys.Host } {
+    let gone = sys.read(h.callers[i].fd, mut h.callers[i].bytes) is .Closed
+    let done = std.bytes.ends_with(h.callers[i].bytes, [0, 0])
+    if !gone && !done && h.callers[i].bytes.len() < 65536 { return }
+    let c = h.callers.swap_remove(i) catch { std.NotFound { .. } => return }
+    if done {
+        let text = std.text.from_utf8_lossy(c.bytes.view_range(0, c.bytes.len() - 2))
+        let answer = h.app.ipc(text.split("\0"), now)
+        let _ = sys.send(c.fd, std.bytes.of_str(answer), [])
+        h.touch()
+    }
+    sys.close(c.fd)
+}
+
+// Files
+
+fn Host.watch_files(mut h: Host) needs { sys.Host, std.sys.Env } {
+    let dirs = [parent(p) for p in desk.Settings.paths(h.app.dirs)]
+    dirs.push(parent(h.app.settings.colors_file))
+    dirs.push(h.app.dirs.runtime.clone())
+    dirs.push(parent(desk.Dictation.path(h.app.dirs)))
+    dirs.push("/etc")
+    h.files.set(dirs)
+}
+
+priv fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
+
+priv fn touched(w: Watches, changes: Vec<sys.Change>, path: str) -> bool { changes.any({ c => w.is(c, path) }) }
+
+fn Host.files_changed(mut h: Host, changes: Vec<sys.Change>) needs { Outside } {
+    let dirs = h.app.dirs.clone()
+    if desk.Settings.paths(dirs).any({ p => touched(h.files, changes, p) }) {
+        let before = h.app.settings.fonts.clone()
+        h.app.settings.reload(dirs)
+        h.app.apply_settings()
+        if before != h.app.settings.fonts { h.engine = paint.TextEngine.new(families(h.app.settings)) }
+        h.reload_colors()
+        for s in mut h.surfaces { s.scene.invalidate() }
+    }
+    if touched(h.files, changes, h.app.settings.colors_file) { h.reload_colors() }
+    if touched(h.files, changes, "/etc/localtime") { h.clock = desk.Clock.load(); h.clock_at = 0 }
+    let dictation = desk.Dictation.load(dirs)
+    if dictation != h.app.dictation { h.app.dictation = dictation }
+    h.files.drop_gone(changes)
+    // directories may have appeared: voxtype's, or the one of the first settings file
+    h.watch_files()
+    h.touch()
+}

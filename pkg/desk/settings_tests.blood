@@ -1,0 +1,112 @@
+namespace desk
+
+priv fn home() -> Dirs {
+    Dirs { home: "/home/u", config: "/home/u/.config", data: "/home/u/.local/share", cache: "/home/u/.cache", runtime: "/run/user/1", data_dirs: ["/home/u/.local/share", "/usr/share"] }
+}
+
+/// Writes a file and the directories above it.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, text)?
+}
+
+test "directories come from the environment, with the spec's defaults" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("XDG_CACHE_HOME", "relative"), ("XDG_DATA_DIRS", "/a:/b:/a::rel")])?) } {
+        let d = Dirs.from_env()
+        assert d.config == "/home/u/.config" && d.cache == "/home/u/.cache" && d.runtime == ""
+        assert d.data_dirs == ["/home/u/.local/share", "/a", "/b"]
+    }
+    provide { std.sys.Env.Empty } { assert Dirs.from_env().data_dirs == ["//.local/share", "/usr/local/share", "/usr/share"] }
+}
+
+test "home and file uris become plain paths, and back" {
+    let d = home()
+    assert d.expand("~/a b") == "/home/u/a b"
+    assert d.expand("~") == "/home/u"
+    assert d.expand("~other/x") == "~other/x"
+    assert d.expand("file:///tmp/a%20b%C3%A1%zz%2") == "/tmp/a bá%zz%2"
+    assert file_uri("/tmp/a bá%") == "file:///tmp/a%20b%C3%A1%25"
+}
+
+test "every setting is optional" {
+    let s = Settings.parse("""
+        {"window": {"gaps": 7}, "fonts": {"mono": "Mono"}, "terminal": ["foot"], "wallpaper": "~/w.png"}
+        """) ?? Settings {}
+    assert s == Settings { window: Window { gaps: 7 }, fonts: Fonts { mono: "Mono" }, terminal: ["foot"], wallpaper: "~/w.png" }
+    assert Settings.parse("{}") == .Some(Settings {})
+}
+
+test "a key with the wrong type falls back alone" {
+    let s = Settings.parse("""
+        {"window": {"gaps": "x", "border": -4, "rounding": 1e99}, "fonts": 3, "terminal": ["a", 1], "wallpaper": null}
+        """) ?? Settings {}
+    assert s == Settings { window: Window { border: 0, rounding: 1000 } }
+}
+
+test "a broken file keeps the settings there were, and a deleted one restores the defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("ANGERSPREN_SETTINGS", "/s.json")])?) } {
+        let d = home()
+        let s = Settings {}
+        put("/s.json", "{\"window\": {\"gaps\": 9}}")?
+        s.reload(d)
+        assert s.window.gaps == 9
+        put("/s.json", "{\"window\": {\"ga")?
+        s.reload(d)
+        assert s.window.gaps == 9
+        std.sys.Fs.remove("/s.json")?
+        s.reload(d)
+        assert s.window.gaps == 3
+    }
+}
+
+test "mandra's files are used until there are ours" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("QS_EMOJI_DATA", "/emoji.txt")])?) } {
+        let d = home()
+        let s = Settings {}
+        put("${d.config}/mandra/settings.json", "{\"window\": {\"gaps\": 9}, \"wallpaper\": \"~/w.png\"}")?
+        put("${d.data}/quickshell/mandra/colors.json", "{}")?
+        s.reload(d)
+        assert s.window.gaps == 9 && s.wallpaper == "/home/u/w.png" && s.emoji_data == "/emoji.txt"
+        assert s.colors_file == "/home/u/.local/share/quickshell/mandra/colors.json"
+        put("${d.config}/angerspren/settings.json", "{\"window\": {\"gaps\": 1}}")?
+        put("${d.data}/angerspren/colors.json", "{}")?
+        s.reload(d)
+        assert s.window.gaps == 1 && s.colors_file == "/home/u/.local/share/angerspren/colors.json"
+    }
+}
+
+test "colors are read in the three forms qt knows" {
+    assert Color.parse("#fa0") == .Some(Color { r: 255, g: 170, b: 0 })
+    assert Color.parse("#AFc6ff") == .Some(Color.of(0xafc6ff))
+    assert Color.parse("#80afc6ff") == .Some(Color { a: 128, ..Color.of(0xafc6ff) })
+    for bad in ["", "#", "afc6ff", "#12345", "#gggggg", "#áé"] { assert Color.parse(bad) == .None }
+    assert Color.of(0).with_alpha(0.35).a == 89
+}
+
+test "accents follow colors.json and neutrals don't" {
+    let c = Colors.parse("""
+        {"color": {"primary": "#010203", "background": "#ffffff", "error": "red", "tertiary": 4}}
+        """) ?? Colors {}
+    assert c == Colors { primary: Color.of(0x010203) }
+    assert Colors.parse("nope") == .None
+    provide { std.sys.MemFs } {
+        put("/c.json", "{\"color\"")?
+        c.reload("/c.json")
+        c.reload("/missing")
+        assert c.primary == Color.of(0x010203)
+    }
+}
+
+test "random text never traps the settings, colors and paths" {
+    verify.property(seed: 3, trials: 400) { mut t =>
+        let pieces = ["{", "}", "\"window\"", ":", "\"gaps\"", "[", "]", ",", "1e999", "-1", "\"color\"", "\"primary\"", "\"#ff\"", "null", "%", "%4", "file://", "~"]
+        let text = ""
+        for _ in 0..t.pick(12) { text.push(pieces[t.pick(pieces.len())]) }
+        text.push(std.text.from_utf8_lossy(t.bytes(8)))
+        let _ = Settings.parse(text)
+        let _ = Colors.parse(text)
+        let _ = Color.parse(text)
+        let _ = home().expand(text)
+        true
+    }
+}

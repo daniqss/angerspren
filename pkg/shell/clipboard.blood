@@ -1,0 +1,222 @@
+/// The clipboard page: cliphist's history with a preview of the selected entry. Enter copies it back,
+/// images can be dragged out to other apps, several at once after marking them with ctrl+click.
+namespace shell
+
+@derive(Eq, Show)
+pub enum ClipboardMsg {
+    /// the pointer picked a place in the search box
+    Typed
+    /// a click on a row of the results
+    Pick { row: u64 }
+    Copy { row: u64 }
+    /// the button that removes the selected entry
+    Remove
+    Wipe
+    /// the row of an image came into sight, so it needs its thumbnail
+    Seen { row: u64 }
+    /// an image is dragged out, shown as its thumbnail
+    Drag { row: u64, icon: ui.ImageId }
+}
+
+/// Decoding the image of an entry to its cache file.
+@derive(Copy, Eq, Show)
+enum Decoding { Running, Done, Failed }
+
+pub struct ClipboardPage {
+    pub search: ui.TextField
+    pub clips: Vec<desk.Clip> = []
+    /// indices of `clips` that have the text in `search`
+    pub results: Vec<u64> = []
+    /// a row of `results`
+    pub selected: u64 = 0
+    pub marks: desk.Marks = desk.Marks {}
+    /// counts searches, each of which starts at the top of the list
+    pub searches: u64 = 0
+    /// whether cliphist has answered at all
+    listed: bool = false
+    /// by entry id
+    images: Map<str, Decoding> = Map.new()
+}
+
+pub fn ClipboardPage.new() -> ClipboardPage { ClipboardPage { search: ui.TextField.new() } }
+
+pub fn App.enter_clipboard(mut a: App, now: u64) {
+    a.menu.clipboard.search.clear()
+    a.menu.clipboard.marks = desk.Marks {}
+    a.search_clips()
+    a.run(.ClipList, [x.clone() for x in desk.CLIPBOARD_LIST])
+}
+
+/// Finds what the search box asks for, and selects the first.
+pub fn App.search_clips(mut a: App) {
+    a.menu.clipboard.filter()
+    a.menu.clipboard.selected = 0
+    a.menu.clipboard.searches += 1
+}
+
+/// Lists the entries that match, with the selection where it was if possible.
+fn ClipboardPage.filter(mut p: ClipboardPage) {
+    p.results = [i for i in 0..p.clips.len() if p.clips[i].matches(p.search.text())]
+    p.selected = std.num.min(p.selected, p.results.len().saturating_sub(1))
+}
+
+/// The entry in a row of the results, as an index of `clips`.
+priv fn ClipboardPage.at(p: ClipboardPage, row: u64) -> Option<u64> { p.results.get_cloned(row) }
+
+fn ClipboardPage.has_image(p: ClipboardPage, id: str) -> bool { p.images.get_cloned(id) == .Some(.Done) }
+
+/// cliphist's answer. Whoever already went down the old list stays on the same entry.
+pub fn App.clips_listed(mut a: App, output: [u8]) {
+    let moved = a.menu.clipboard.selected > 0
+    let selected = if a.menu.clipboard.at(a.menu.clipboard.selected) is .Some(i) { a.menu.clipboard.clips[i].id.clone() } else { "" }
+    a.menu.clipboard.clips = desk.parse_clips(output)
+    a.menu.clipboard.listed = true
+    a.menu.clipboard.filter()
+    let row = a.menu.clipboard.results.find_index({ i => a.menu.clipboard.clips[i].id == selected }) ?? 0
+    a.menu.clipboard.selected = if moved { row } else { 0 }
+}
+
+pub fn App.clip_decoded(mut a: App, id: str, ok: bool) { a.menu.clipboard.images.insert(id.clone(), if ok { .Done } else { .Failed }) }
+
+pub fn App.update_clipboard(mut a: App, move msg: ClipboardMsg, info: ui.Info, now: u64) {
+    match msg {
+        .Typed => a.menu.clipboard.search.point(info)
+        .Pick(row) => a.pick_clip(row, info.mods.ctrl)
+        .Copy(row) => a.copy_clip(row)
+        .Remove => a.remove_clip()
+        .Wipe => {
+            a.menu.clipboard.clips.clear()
+            a.menu.clipboard.filter()
+            a.launch([x.clone() for x in desk.CLIPBOARD_WIPE])
+        }
+        .Seen(row) => a.decode_clip(row)
+        .Drag { row, icon } => if info.what == .DragStart && a.menu.clipboard.at(row) is .Some(i) {
+            let p = a.menu.clipboard
+            let uris = p.marks.drag_uris(p.clips, p.clips[i], a.dirs)
+            a.effects.push(.Drag { uris, icon })
+        }
+    }
+}
+
+/// Selects a row; with ctrl it's also marked or unmarked, and else every mark goes.
+priv fn App.pick_clip(mut a: App, row: u64, mark: bool) {
+    let .Some(i) = a.menu.clipboard.at(row) else { return }
+    if mark {
+        let current: Option<str> = if a.menu.clipboard.at(a.menu.clipboard.selected) is .Some(c) { .Some(a.menu.clipboard.clips[c].id.clone()) } else { .None }
+        a.menu.clipboard.marks.toggle(a.menu.clipboard.clips[i], current)
+    } else { a.menu.clipboard.marks = desk.Marks {} }
+    a.menu.clipboard.selected = row
+}
+
+priv fn App.copy_clip(mut a: App, row: u64) {
+    let .Some(i) = a.menu.clipboard.at(row) else { return }
+    a.launch(a.menu.clipboard.clips[i].copy_argv())
+    a.close_menu()
+}
+
+/// Removes the selected entry; the next one takes its place, so that several go one after another.
+priv fn App.remove_clip(mut a: App) {
+    let .Some(i) = a.menu.clipboard.at(a.menu.clipboard.selected) else { return }
+    a.launch(a.menu.clipboard.clips[i].delete_argv())
+    let _ = a.menu.clipboard.clips.try_remove(i)
+    a.menu.clipboard.filter()
+}
+
+/// Has an image decoded to its cache file, unless that's done.
+priv fn App.decode_clip(mut a: App, row: u64) {
+    let .Some(i) = a.menu.clipboard.at(row) else { return }
+    let id = a.menu.clipboard.clips[i].id.clone()
+    if a.menu.clipboard.images.get_cloned(id) is .Some(.Running | .Done) { return }
+    a.run(.ClipDecode { id: id.clone() }, a.menu.clipboard.clips[i].decode_argv(a.dirs))
+    a.menu.clipboard.images.insert(id, .Running)
+}
+
+pub fn App.clipboard_key(mut a: App, key: desk.Key, text: str, now: u64) -> bool {
+    match search_key(mut a.menu.clipboard.search, mut a.effects, key, text, false) {
+        .Edited => a.search_clips()
+        .Move { down, .. } => a.menu.clipboard.selected = stepped(a.menu.clipboard.selected, down, a.menu.clipboard.results.len())
+        .Accept => a.copy_clip(a.menu.clipboard.selected)
+        .Remove => a.remove_clip()
+        .Taken => {}
+        .Ignored => return false
+    }
+    true
+}
+
+/// How far the pointer goes with the button held before that drags: Qt's default.
+priv const DRAG_SLACK: f32 = 10.0
+
+pub fn draw_clipboard(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    let page = a.menu.clipboard
+    v.col("", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.row("", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            ui.kit.search_field(mut v, t, "search", page.search, "Search clipboard", "content_paste_search", true, .Menu(.Clipboard(.Typed)))
+            ui.kit.icon_button(mut v, t, "wipe", "delete_sweep", ui.kit.IconButton { color: .Some(t.error) })
+            v.on_click(.Menu(.Clipboard(.Wipe)))
+        }
+        v.row("", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            v.stack("", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_clips(mut v, a, mut art, scale)
+                if page.results.is_empty() && page.listed { empty_note(mut v, t, "Clipboard is empty") }
+            }
+            draw_preview(mut v, a, mut art, scale)
+        }
+    }
+}
+
+priv fn draw_clips(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    let page = a.menu.clipboard
+    let list = ui.List {
+        count: page.results.len(), row: ui.kit.sizes.MENU_ROW, gap: 2.0, focus: .Some(page.selected)
+        scroll: ui.Scroll { bar: .Some(t.scroll_bar()), rewind: page.searches }
+    }
+    let px = (ui.kit.sizes.MENU_ROW_ICON * scale).round().to_u32()
+    v.list("list", ui.Box { w: .Fill, h: .Fill }, list) { mut v, row =>
+        let clip = page.clips[page.results[row]]
+        let look = ui.kit.ListRow {
+            title: clip.text, symbol: "notes", leading: .Symbol(.Some(t.on_surface_variant))
+            selected: row == page.selected, marked: page.marks.ids.contains(clip.id)
+        }
+        if !clip.is_image() { ui.kit.list_row(mut v, t, clip.id, look) } else {
+            let details = clip.image_details()
+            let thumb = if page.has_image(clip.id) { art.file(clip.image_path(a.dirs), px, .Cover) } else { ui.ImageId.none() }
+            let leading = if thumb.is_none() { look.leading } else { ui.kit.Leading.Thumbnail(thumb) }
+            ui.kit.list_row(mut v, t, clip.id, ui.kit.ListRow { title: "Image", subtitle: details, symbol: "image", leading, ..look })
+            v.on_shown(.Menu(.Clipboard(.Seen { row })))
+            if !thumb.is_none() { v.on_drag(DRAG_SLACK, .Menu(.Clipboard(.Drag { row, icon: thumb }))) }
+        }
+        v.on_click(.Menu(.Clipboard(.Pick { row })))
+        v.on_double_click(.Menu(.Clipboard(.Copy { row })))
+    }
+}
+
+priv fn draw_preview(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    let page = a.menu.clipboard
+    let frame = ui.Box {
+        w: .Fill, h: .Fill, pad: ui.Insets.all(ui.kit.sizes.POPUP_PADDING), clip: true, bg: .Color(t.surface_container_lowest)
+        radius: paint.Radii.all(ui.kit.sizes.RADIUS), border: ui.kit.sizes.BORDER, border_color: t.outline_variant
+    }
+    v.stack("preview", frame) { mut v =>
+        let .Some(i) = page.at(page.selected) else { return }
+        let clip = page.clips[i]
+        if !clip.is_image() {
+            v.text(clip.text, ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface), w: .Fill, lines: PREVIEW_LINES, wrap_anywhere: true })
+        } else if page.has_image(clip.id) {
+            v.image(art.file(clip.image_path(a.dirs), (PREVIEW_SIDE * scale).round().to_u32(), .Contain), ui.Picture {})
+        }
+        v.row("", ui.Box { gap: 4.0, float: .Some(ui.Float { ax: .End, ay: .End, x: -8.0, y: -8.0 }) }) { mut v =>
+            ui.kit.icon_button(mut v, t, "copy", "content_copy", ui.kit.IconButton {})
+            v.on_click(.Menu(.Clipboard(.Copy { row: page.selected })))
+            ui.kit.icon_button(mut v, t, "remove", "delete", ui.kit.IconButton { color: .Some(t.error) })
+            v.on_click(.Menu(.Clipboard(.Remove)))
+        }
+    }
+}
+
+/// As many as fit the preview.
+priv const PREVIEW_LINES: u32 = 24
+/// The longer side of the room for a picture.
+priv const PREVIEW_SIDE: f32 = 396.0

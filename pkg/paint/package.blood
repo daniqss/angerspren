@@ -1,0 +1,11 @@
+/// `paint`: software canvas, text and image decoding.
+Package {
+    name: "paint"
+    caps: []
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "svg_icons" }]
+    ffi: Ffi {
+        symbols: ["ang_text_*"]
+        linux: Link { c_sources: ["text.c"], c_flags: ["-std=c23", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror"], libs: ["freetype", "harfbuzz", "fontconfig"] }
+    }
+}

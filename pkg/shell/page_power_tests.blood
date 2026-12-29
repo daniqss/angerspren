@@ -1,0 +1,77 @@
+namespace shell
+
+/// A battery UPower reports.
+priv fn battery(mut a: App, name: str, kind: u32, percentage: f64, supply: bool) {
+    let path = "/org/freedesktop/UPower/devices/$name"
+    told(mut a, "/org/freedesktop/UPower", "org.freedesktop.UPower", "DeviceAdded", [dbus.Value.path(path)])
+    for call in asked(mut a) {
+        if call.path != path { continue }
+        let props = dbus.Value.props([
+            ("Type", .U32(kind)), ("State", .U32(2)), ("Percentage", .F64(percentage)), ("Model", dbus.Value.str(name)), ("IsPresent", .Bool(true)), ("PowerSupply", .Bool(supply))
+        ])
+        a.system.receive(dbus.Message { kind: .Reply, serial: 9, reply_to: call.serial, sender: ":1.5", body: [props] }.to_bytes())
+    }
+}
+
+test "the keyboard goes around the actions, and enter closes the menu and runs one" {
+    provide { paint.Fonts } {
+        let p = Page.open(page_app(), .Power)
+        assert p.press('h') && p.app.menu.power.action == 4
+        assert p.press('l') && p.press(0xff53) && p.press(0xff51) && p.press('l') && p.app.menu.power.action == 1
+        assert p.app.effects.is_empty() && !p.press('j') && !p.press('e')
+        assert p.press(0xff0d)
+        assert !p.app.menu.at.opened && p.app.effects == [.Launch { argv: ["systemctl", "reboot"], cwd: "" }]
+        p.app.enter_power(p.now)
+        assert p.app.menu.power.action == 0
+    }
+}
+
+test "the pointer picks an action by touching it and runs it with a click" {
+    provide { paint.Fonts } {
+        let p = Page.open(page_app(), .Power)
+        // five shares of what the gaps leave
+        assert p.at("page/actions/action-0").w.round() == 130.0 && p.at("page/actions/action-0").h == 104.0
+        let r = p.at("page/actions/action-3")
+        p.scene.pointer_move(r.x + 9.0, r.y + 9.0)
+        assert p.frame() && p.app.menu.power.action == 3 && p.app.effects.is_empty()
+        // it stays there, but the keyboard can still go on
+        assert p.press('l') && p.app.menu.power.action == 4
+        p.click("page/actions/action-3")
+        assert p.app.effects == [.Launch { argv: ["loginctl", "lock-session"], cwd: "" }]
+    }
+}
+
+priv fn action_color(p: Page, i: u64) -> u32 {
+    let r = p.at("page/actions/action-$i")
+    p.canvas.px[(r.y + 10.0).to_u64() * 688 + (r.x + 20.0).to_u64()]
+}
+
+test "the chosen action takes 150 ms to its color, red for the first" {
+    provide { paint.Fonts } {
+        let p = Page.open(page_app(), .Power)
+        let t = p.app.theme
+        assert action_color(p, 0) == t.error.pixel() && action_color(p, 1) == t.surface_container.pixel()
+        let from = p.now
+        assert p.press('l') && p.now == from + 160
+        assert action_color(p, 0) == t.surface_container.pixel() && action_color(p, 1) == t.primary.pixel()
+    }
+}
+
+test "the page is as tall as its batteries, until they have to scroll" {
+    provide { paint.Fonts } {
+        let a = bus_app()
+        let empty = Page.open(bus_app(), .Power)
+        battery(mut a, "mouse", 5, 15.0, false)
+        battery(mut a, "laptop", 2, 80.0, true)
+        let p = Page.open(move a, .Power)
+        let (none, two) = (empty.at("page").h, p.at("page").h)
+        assert none > 150.0 && two > none && two < 300.0
+        for i in 0..12 { battery(mut p.app, "m$i", 5, 50.0, false) }
+        let _ = p.frame()
+        let list = p.at("page/batteries")
+        assert list.y + list.h == 472.0
+        p.scene.pointer_move(300.0, 400.0)
+        p.scene.pointer_wheel(-1200.0, p.now)
+        assert p.frame()
+    }
+}

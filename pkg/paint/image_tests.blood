@@ -1,0 +1,127 @@
+namespace paint
+
+/// A `w` by `h` file of one straight color.
+priv fn png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..w * h { for v in [r, g, b, a] { pixels.push(v) } }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+priv fn dims(file: [u8], w: u32, h: u32, fit: Fit) -> (u32, u32) {
+    if decode_image(file, w, h, fit) is .Ok(img) { (img.w, img.h) } else { (0, 0) }
+}
+
+test "decoding premultiplies and orders channels for the compositor" {
+    let .Ok(img) = decode_image(png(1, 1, 255, 0, 128, 128)?, 0, 0, .Stretch) else { assert false; return }
+    assert img.px == [0x8080_0040u32]
+}
+
+test "a picture is decoded at the size it will be shown at" {
+    let file = png(40, 20, 9, 9, 9, 255)?
+    assert dims(file, 0, 0, .Contain) == (40, 20)
+    assert dims(file, 10, 10, .Contain) == (10, 5)
+    assert dims(file, 10, 10, .Cover) == (10, 10)
+    assert dims(file, 10, 10, .Stretch) == (10, 10)
+    assert dims(file, 20, 0, .Cover) == (20, 10)
+    assert dims(file, 0, 40, .Contain) == (80, 40)
+}
+
+test "a big JPEG looks the same decoded small as decoded whole" {
+    let pixels: Vec<u8> = []
+    for y in 0..64u32 { for x in 0..64u32 { for v in [x * 4, y * 4, 100, 255] { pixels.push(v.to_u8()) } } }
+    let file = image.jpeg_encode(image.Image { w: 64, h: 64, pixels }, 95)?
+    let .Ok(small) = decode_image(file, 8, 8, .Cover) else { assert false; return }
+    let .Ok(all) = decode_image(file, 0, 0, .Cover) else { assert false; return }
+    let other = resample(all, 8, 8)
+    for i in 0..64 {
+        for shift in [0u32, 8, 16] { assert (ch(small.px[i], shift) - ch(other.px[i], shift)).abs() < 12.0 }
+    }
+}
+
+test "svg files are recognised and drawn at the asked size" {
+    let file = "\n<!-- hi --><svg viewBox='0 0 4 2'><rect width='4' height='2' fill='red'/></svg>"
+    let .Ok(img) = decode_image(std.bytes.of_str(file), 8, 8, .Contain) else { assert false; return }
+    assert (img.w, img.h) == (8, 4) && img.px[9] == 0xffff_0000
+}
+
+test "resampling keeps a flat color and refuses absurd sizes" {
+    let img = Image { w: 3, h: 3, px: Vec.filled<u32>(9, 0x8040_2010) }
+    let big = resample(img, 7, 5)
+    assert big.px.len() == 35 && big.px[17] == 0x8040_2010
+    assert resample(img, 0, 5).px.is_empty() && resample(img, 1_000_000, 1_000_000).px.is_empty()
+    assert resample(Image { w: 3, h: 3 }, 2, 2).px.is_empty()
+}
+
+test "a png made from a picture reads back the same" {
+    let img = Image { w: 2, h: 1, px: [0xff10_2030u32, 0x8040_2010] }
+    let .Ok(back) = decode_image(encode_png(img), 0, 0, .Stretch) else { assert false; return }
+    assert back.px == img.px
+}
+
+test "random bytes never trap a decoder" (seed: u64, mut t: std.Tape) {
+    let whole = png(5, 4, 1, 2, 3, 200)?
+    let file = [t.bytes(300), move whole][t.pick(2)].clone()
+    if file.len() > 0 { for _ in 0..t.pick(6) { file[t.pick(file.len())] = t.pick(256).to_u8() } }
+    let _ = decode_image(file, 7, 0, .Cover)
+    let _ = decode_image(file[0..t.pick(file.len() + 1)], 0, 0, .Contain)
+    if Animation.open(move file, 3, 3, .Cover) is .Some(a) { let _ = a.next() }
+}
+
+/// Two frames of 2 by 1 pixels: red for 50 ms, then green on the right for an unset time.
+priv const GIF: [u8; 73] = [
+    'G', 'I', 'F', '8', '9', 'a', 2, 0, 1, 0, 0x91, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0
+    0x21, 0xf9, 4, 4, 5, 0, 0, 0, 0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2, 2, 0x04, 0x0a, 0
+    0x21, 0xf9, 4, 4, 0, 0, 0, 0, 0x2c, 1, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4c, 0x01, 0, 0x3b, 0
+]
+
+test "a gif plays its frames over one another and starts over" {
+    let .Some(a) = Animation.open(GIF.to_vec(), 0, 0, .Stretch) else { assert false; return }
+    for _ in 0..3 {
+        assert a.next() == .Some(50)
+        assert a.frame.px == [0xffff_0000u32, 0xffff_0000]
+        assert a.next() == .Some(100)
+        assert a.frame.px == [0xffff_0000u32, 0xff00_ff00]
+    }
+}
+
+/// Wraps still WebP files as the frames of an animation on a `w` by 1 canvas.
+priv fn animated(w: u8, frames: Vec<(u8, u8, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF"); out.push_u32_le(0); out.push_str("WEBP")
+    out.push_str("VP8X"); out.push_u32_le(10); out.push_bytes([0x12u8, 0, 0, 0, w - 1, 0, 0, 0, 0, 0])
+    out.push_str("ANIM"); out.push_u32_le(6); out.push_bytes([0u8, 0, 0, 0, 0, 0])
+    for (x, flags, file) in frames {
+        out.push_str("ANMF"); out.push_u32_le((file.len() - 12 + 16).to_u32())
+        out.push_bytes([x / 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 40, 0, 0, flags])
+        out.push_bytes(file.view_of()[12..file.len()])
+    }
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    out.into_vec()
+}
+
+test "a webp frame can blend, replace and be disposed of" {
+    let red = image.webp_encode(image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 255, 0, 0, 255] })?
+    let hole = image.webp_encode(image.Image { w: 2, h: 1, pixels: [0, 0, 255, 255, 0, 0, 0, 0] })?
+    // red is disposed of; the next blends on nothing, the last replaces
+    let file = animated(4, [(0, 1, red.clone()), (2, 0, red), (2, 2, hole)])
+    let .Some(a) = Animation.open(move file, 0, 0, .Stretch) else { assert false; return }
+    let (r, b) = (0xffff_0000u32, 0xff00_00ffu32)
+    for _ in 0..2 {
+        assert a.next() == .Some(40)
+        assert a.frame.px == [r, r, 0, 0]
+        assert a.next() == .Some(40) && a.frame.px == [0, 0, r, r]
+        assert a.next() == .Some(40) && a.frame.px == [0, 0, b, 0]
+    }
+}
+
+test "a picture that doesn't move isn't an animation" {
+    assert Animation.open(png(2, 2, 0, 0, 0, 255)?, 0, 0, .Cover).is_none()
+    assert Animation.open(image.gif_encode(image.Image { w: 1, h: 1, pixels: [0, 0, 0, 255] })?, 0, 0, .Cover).is_none()
+}
+
+test "an image decoded for a box is copied into its middle, not blurred" {
+    let img = Image { w: 4, h: 1, px: [0xffff_ffffu32, 0, 0xffff_ffff, 0] }
+    let c = Canvas.new(4, 4)
+    c.draw_image(img, Rect { w: 4.0, h: 4.0 }, Radii {}, .Contain, 1.0)
+    assert c.px.view_of()[4..8].to_vec() == img.px && c.px[0] == 0 && c.px[8] == 0
+}

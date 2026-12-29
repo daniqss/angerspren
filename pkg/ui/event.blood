@@ -1,0 +1,85 @@
+/// What input turns into: the message a view attached to a node, and what happened to it.
+namespace ui
+
+@derive(Copy, Eq, Show)
+pub enum Button { Left, Right, Middle }
+
+@derive(Copy, Eq, Show)
+pub struct Mods { pub shift: bool = false, pub ctrl: bool = false, pub alt: bool = false, pub logo: bool = false }
+
+pub fn Mods.none(m: Mods) -> bool { !m.shift && !m.ctrl && !m.alt && !m.logo }
+
+@derive(Copy, Eq, Show)
+pub enum Happened {
+    /// pressed and released on the same node
+    Click
+    DoubleClick
+    Press
+    /// the pointer moved far enough with the button down; sent once, before the first `Drag`
+    DragStart
+    Drag
+    DragEnd
+    Enter
+    Leave
+    Wheel
+    /// `value` is the slider's new value
+    Slide
+    /// the pointer picked a place in a text field: give it to `TextField.point`
+    Caret
+    /// the node wasn't there in the frame before
+    Shown
+}
+
+/// The details of an event. Positions are logical pixels from the node's top left corner.
+@derive(Copy, Eq, Show)
+pub struct Info {
+    pub what: Happened = .Click
+    pub button: Button = .Left
+    pub mods: Mods = Mods {}
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// size of the node
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// position on the surface
+    pub surface_x: f32 = 0.0
+    pub surface_y: f32 = 0.0
+    /// wheel movement in 120ths of a notch, positive away from the user (up)
+    pub delta: f32 = 0.0
+    /// whole notches collected so far, which small touchpad deltas add up to
+    pub steps: i32 = 0
+    pub value: f32 = 0.0
+    /// `Caret`: byte offset in the text, and how many presses in a row landed there
+    pub index: u64 = 0
+    pub presses: u32 = 0
+}
+
+pub struct Event<Msg> { pub msg: Msg, pub info: Info }
+
+/// What a node reacts to. Its message is at the same index in `View.msgs`.
+@derive(Copy, Eq)
+enum On {
+    Press { button: Button }
+    Click { button: Button }
+    DoubleClick
+    Drag { slack: f32 }
+    Slide { value: f32, vertical: bool }
+    Enter
+    Leave
+    Wheel
+    Caret
+    Shown
+}
+
+@derive(Copy)
+priv struct Handler { node: u32, on: On }
+
+/// Whether a press of `button` belongs to this handler's node.
+fn On.takes(o: On, button: Button) -> bool {
+    match o {
+        .Press(b) => b == button
+        .Click(b) => b == button
+        .DoubleClick | .Drag(_) | .Slide { .. } | .Caret => button == .Left
+        .Enter | .Leave | .Wheel | .Shown => false
+    }
+}

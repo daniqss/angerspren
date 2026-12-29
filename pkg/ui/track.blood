@@ -1,0 +1,116 @@
+/// Values that move by themselves between frames, found again by id.
+namespace ui
+
+@derive(Copy)
+struct Track {
+    id: u64
+    /// the pass that last asked for it; tracks nobody asks for are forgotten, like a deleted QML item
+    pass: u64
+    start: u64
+    duration: u64
+    easing: Easing
+    from: f32
+    to: f32
+    from_color: paint.Color
+    to_color: paint.Color
+}
+
+struct Tracks {
+    all: Vec<Track> = []
+    /// where the next one asked for probably is, since views ask in the same order every frame
+    next: u64 = 0
+    pass: u64 = 0
+    moving: bool = false
+}
+
+fn Tracks.begin(mut t: Tracks) {
+    t.next = 0
+    t.pass += 1
+    t.moving = false
+}
+
+fn Tracks.sweep(mut t: Tracks) {
+    let pass = t.pass
+    t.all.retain { x => x.pass == pass }
+}
+
+/// The index of `id`, made at rest at the given values if it's new.
+fn Tracks.find(mut t: Tracks, id: u64, value: f32, color: paint.Color) -> u64 {
+    let n = t.all.len()
+    let at = t.next
+    if !(at < n && t.all[at].id == id) { at = t.all.find_index({ x => x.id == id }) ?? n }
+    if at == n {
+        t.all.push(Track {
+            id, pass: 0, start: 0, duration: 0, easing: .Linear
+            from: value, to: value, from_color: color, to_color: color
+        })
+    }
+    t.all[at].pass = t.pass
+    t.next = at + 1
+    at
+}
+
+fn Track.at(t: Track, now: u64) -> f32 { progress(t.start, t.duration, now, t.easing) }
+
+fn Tracks.go(mut t: Tracks, i: u64, now: u64, ms: u64, easing: Easing) {
+    t.all[i].start = now
+    t.all[i].duration = ms
+    t.all[i].easing = easing
+}
+
+fn Tracks.note(mut t: Tracks, i: u64, now: u64) {
+    if now < t.all[i].start.saturating_add(t.all[i].duration) { t.moving = true }
+}
+
+/// `Behavior on`: follows `target`, starting over from the current value when it changes.
+fn Tracks.value(mut t: Tracks, id: u64, target: f32, now: u64, ms: u64, easing: Easing) -> f32 {
+    let to = tame(target)
+    let i = t.find(id, to, paint.Color {})
+    if t.all[i].to != to {
+        t.all[i].from = lerp(t.all[i].from, t.all[i].to, t.all[i].at(now))
+        t.all[i].to = to
+        t.go(i, now, ms, easing)
+    }
+    t.note(i, now)
+    lerp(t.all[i].from, t.all[i].to, t.all[i].at(now))
+}
+
+fn Tracks.color(mut t: Tracks, id: u64, target: paint.Color, now: u64, ms: u64, easing: Easing) -> paint.Color {
+    let i = t.find(id, 0.0, target)
+    if t.all[i].to_color != target {
+        t.all[i].from_color = mix_color(t.all[i].from_color, t.all[i].to_color, t.all[i].at(now))
+        t.all[i].to_color = target
+        t.go(i, now, ms, easing)
+    }
+    t.note(i, now)
+    mix_color(t.all[i].from_color, t.all[i].to_color, t.all[i].at(now))
+}
+
+/// Phase 0..1 of a loop that runs while `on` and finishes the round it's in when turned off. Here `to`
+/// is 1 while running and `duration` is how long it still runs once off.
+fn Tracks.cycle(mut t: Tracks, id: u64, on: bool, now: u64, period: u64) -> f32 {
+    let i = t.find(id, 0.0, paint.Color {})
+    if period == 0 { return 0.0 }
+    let spent = now.saturating_sub(t.all[i].start)
+    let resting = t.all[i].to == 0.0 && spent >= t.all[i].duration
+    if on {
+        if resting { t.all[i].start = now; spent = 0 }
+        t.all[i].to = 1.0
+    } else {
+        if resting { return 0.0 }
+        if t.all[i].to == 1.0 {
+            t.all[i].duration = (spent / period + 1).saturating_mul(period)
+            t.all[i].to = 0.0
+        }
+    }
+    t.moving = true
+    ((spent % period).to_f64() / period.to_f64()).to_f32()
+}
+
+/// Whether `on` has just become true. Something new that's already on counts.
+fn Tracks.rose(mut t: Tracks, id: u64, on: bool) -> bool {
+    let i = t.find(id, 0.0, paint.Color {})
+    let was = t.all[i].to == 1.0
+    t.all[i].to = if on { 1.0 } else { 0.0 }
+    on && !was
+}

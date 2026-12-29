@@ -1,0 +1,39 @@
+/// Reads this machine's desktop entries, icons and emojis, says how long it took, and lists the launcher's
+/// apps without an icon. Only reads.
+namespace desk.probe
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dirs = desk.Dirs.from_env()
+    let start = std.perf.now_ns()
+    let apps = desk.Apps.scan(dirs)
+    let scanned = std.perf.now_ns()
+    let theme = desk.Icons.theme_name(dirs)
+    let icons = desk.Icons.load(dirs, theme)
+    let loaded = std.perf.now_ns()
+    let missing: Vec<str> = []
+    for e in apps.entries {
+        if e.listed && icons.path(e.icon, "", 48).is_none() { missing.push("${e.id} (${e.icon})") }
+    }
+    let found = std.perf.now_ns()
+    let settings = desk.Settings {}
+    settings.reload(dirs)
+    let read = std.perf.now_ns()
+    let emojis = desk.Emojis.load(settings.emoji_data)
+    let parsed = std.perf.now_ns()
+    let results = apps.search("e", desk.Launches.load(dirs))
+    let searched = std.perf.now_ns()
+    std.sys.Stdio.eprintln("${apps.entries.len()} entries in ${us(start, scanned)} us")
+    std.sys.Stdio.eprintln("icons of $theme in ${us(scanned, loaded)} us, looked up all entries' in ${us(loaded, found)} us")
+    std.sys.Stdio.eprintln("search with ${results.len()} results in ${us(parsed, searched)} us")
+    std.sys.Stdio.eprintln("settings in ${us(found, read)} us, ${emojis.all.len()} emojis in ${us(read, parsed)} us")
+    std.sys.Stdio.eprintln("summer noon in greenwich is here ${desk.Clock.load().at(std.time.Timestamp { ns: 1_782_907_200_000_000_000 })}")
+    for m in missing { std.sys.Stdio.eprintln("no icon: $m") }
+    // anything named on the command line, as the bar would look it up
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(name) {
+        std.sys.Stdio.eprintln("$name: ${icons.for_window(apps, name, "", "", 48) ?? "none"}")
+        i += 1
+    }
+}
+
+priv fn us(from: u64, to: u64) -> u64 { (to - from) / 1000 }

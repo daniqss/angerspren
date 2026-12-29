@@ -1,0 +1,169 @@
+/// D-Bus values: an owned tree with constructors for what we send and forgiving readers for what we get.
+namespace dbus
+
+/// One value of any D-Bus type. Containers carry their element signatures so empty ones still encode.
+@derive(Eq, Show)
+pub enum Value {
+    Byte(u8)
+    Bool(bool)
+    I16(i16)
+    U16(u16)
+    I32(i32)
+    U32(u32)
+    I64(i64)
+    U64(u64)
+    F64(f64)
+    /// An index into the message's file descriptors, which we never ask for.
+    Fd(u32)
+    Str(str)
+    Path(str)
+    Sig(str)
+    /// `ay`, packed: a pixmap is megabytes of these.
+    Bytes(Vec<u8>)
+    Array { of: str, items: Vec<Value> }
+    Dict { key: str, of: str, entries: Vec<Entry> }
+    Struct(Vec<Value>)
+    /// Exactly one value; a `Vec` because the compiler can lend from it and not from a `Box`.
+    Variant(Vec<Value>)
+}
+
+@derive(Eq, Show)
+pub struct Entry { pub key: Value, pub value: Value }
+
+pub fn Value.str(s: str) -> Value { .Str(s.clone()) }
+pub fn Value.path(s: str) -> Value { .Path(s.clone()) }
+pub fn Value.variant(move v: Value) -> Value { .Variant([move v]) }
+
+/// `as`
+pub fn Value.strs(items: [str]) -> Value { .Array { of: "s", items: [Value.str(s) for s in items] } }
+
+/// `a{sv}`; `Value.props([])` is the empty one.
+pub fn Value.props(move entries: Vec<(str, Value)>) -> Value {
+    let out: Vec<Entry> = []
+    for (k, v) in move entries { out.push(Entry { key: .Str(k), value: Value.variant(move v) }) }
+    .Dict { key: "s", of: "v", entries: out }
+}
+
+// Every reader below looks through variants, since that is how properties and hints arrive, and
+// answers "nothing" for a value of another type: what a peer sends is never worth an error.
+
+/// The value inside any number of variants.
+pub fn Value.inner(v: Value) -> view Value from { v } {
+    match v { .Variant(b) => b[0].inner(), _ => v }
+}
+
+/// A string, object path or signature.
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v.inner() {
+        .Str(s) => .Some(s)
+        .Path(s) => .Some(s)
+        .Sig(s) => .Some(s)
+        _ => .None
+    }
+}
+
+/// Its text, `""` when it is not text.
+pub fn Value.text(v: Value) -> str { if v.as_str() is .Some(s) { s.to_owned() } else { "" } }
+
+/// Any integer that fits.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v.inner() {
+        .Byte(n) => .Some(n.to_i64())
+        .I16(n) => .Some(n.to_i64())
+        .U16(n) => .Some(n.to_i64())
+        .I32(n) => .Some(n.to_i64())
+        .U32(n) => .Some(n.to_i64())
+        .I64(n) => .Some(n)
+        .U64(n) => if n <= std.i64.MAX.to_u64() { .Some(n.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Its integer, 0 when it is not one.
+pub fn Value.int(v: Value) -> i64 { v.as_i64() ?? 0 }
+
+pub fn Value.as_f64(v: Value) -> Option<f64> { if v.inner() is .F64(n) { .Some(n) } else { .None } }
+pub fn Value.as_bool(v: Value) -> Option<bool> { if v.inner() is .Bool(b) { .Some(b) } else { .None } }
+
+/// The bytes of an `ay`, empty for anything else.
+pub fn Value.as_bytes(v: Value) -> [u8] { if v.inner() is .Bytes(b) { b } else { [] } }
+
+/// The elements of an array or the fields of a struct.
+pub fn Value.as_items(v: Value) -> Option<[Value]> {
+    match v.inner() {
+        .Array { items, .. } => .Some(items)
+        .Struct(fields) => .Some(fields)
+        _ => .None
+    }
+}
+
+pub fn Value.as_entries(v: Value) -> Option<[Entry]> { if v.inner() is .Dict { entries, .. } { .Some(entries) } else { .None } }
+
+/// The strings of an `as` or `ao`, empty for anything else.
+pub fn Value.to_strs(v: Value) -> Vec<str> { [v.str_at(i) for i in 0..v.len()] }
+
+/// How many elements or fields there are, 0 for anything else.
+pub fn Value.len(v: Value) -> u64 { if v.as_items() is .Some(xs) { xs.len() } else { 0 } }
+
+/// Element or field `i`.
+pub fn Value.at(v: Value, i: u64) -> Option<view Value> { if v.as_items() is .Some(xs) { at(xs, i) } else { .None } }
+
+/// The text of element `i`, `""` when there is none.
+pub fn Value.str_at(v: Value, i: u64) -> str { if v.at(i) is .Some(x) { x.text() } else { "" } }
+
+/// The integer of element `i`, 0 when there is none.
+pub fn Value.i64_at(v: Value, i: u64) -> i64 { if v.at(i) is .Some(x) { x.int() } else { 0 } }
+
+/// The value under text `key` in a dict.
+pub fn Value.get(v: Value, key: str) -> Option<view Value> {
+    let .Some(entries) = v.as_entries() else { return .None }
+    for i in 0..entries.len() {
+        if entries[i].key.as_str() is .Some(k) && k == key { return .Some(entries[i].value.inner()) }
+    }
+    .None
+}
+
+/// The text under `key`, `""` when there is none.
+pub fn Value.get_str(v: Value, key: str) -> str { if v.get(key) is .Some(x) { x.text() } else { "" } }
+
+/// Whether `key` holds a true boolean.
+pub fn Value.get_bool(v: Value, key: str) -> bool { v.get(key) is .Some(x) && x.as_bool() is .Some(true) }
+
+/// The integer under `key`, 0 when there is none.
+pub fn Value.get_i64(v: Value, key: str) -> i64 { if v.get(key) is .Some(x) { x.int() } else { 0 } }
+
+priv fn at(items: [Value], i: u64) -> Option<view Value> { if i < items.len() { .Some(items[i].inner()) } else { .None } }
+
+priv fn push_signature(mut out: str, v: Value) {
+    match v {
+        .Byte(_) => out.push("y")
+        .Bool(_) => out.push("b")
+        .I16(_) => out.push("n")
+        .U16(_) => out.push("q")
+        .I32(_) => out.push("i")
+        .U32(_) => out.push("u")
+        .I64(_) => out.push("x")
+        .U64(_) => out.push("t")
+        .F64(_) => out.push("d")
+        .Fd(_) => out.push("h")
+        .Str(_) => out.push("s")
+        .Path(_) => out.push("o")
+        .Sig(_) => out.push("g")
+        .Bytes(_) => out.push("ay")
+        .Array { of, .. } => out.push("a$of")
+        .Dict { key, of, .. } => out.push("a{$key$of}")
+        .Struct(fields) => {
+            out.push("(")
+            for f in fields { push_signature(mut out, f) }
+            out.push(")")
+        }
+        .Variant(_) => out.push("v")
+    }
+}
+
+/// The signature of `values` one after another, as a message body has it.
+pub fn signature_of(values: [Value]) -> str {
+    let out = ""
+    for v in values { push_signature(mut out, v) }
+    out
+}

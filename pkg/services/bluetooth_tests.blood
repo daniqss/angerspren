@@ -1,0 +1,130 @@
+namespace services
+
+priv const HCI: str = "/org/bluez/hci0"
+
+priv fn dev(n: u32) -> str { "$HCI/dev_00_00_00_00_00_0$n" }
+
+priv fn device_props(name: str, connected: bool, paired: bool) -> dbus.Value {
+    dbus.Value.props([
+        ("Adapter", dbus.Value.path(HCI)), ("Alias", dbus.Value.str(name)), ("Address", dbus.Value.str("00:00:00:00:00:01")), ("Icon", dbus.Value.str("audio-headset"))
+        ("Paired", .Bool(paired)), ("Trusted", .Bool(paired)), ("Connected", .Bool(connected)), ("RSSI", .I16(-60))
+    ])
+}
+
+/// What GetManagedObjects and InterfacesAdded say about one object.
+priv fn object(move ifaces: Vec<(str, dbus.Value)>) -> dbus.Value {
+    let entries: Vec<dbus.Entry> = []
+    for (name, props) in move ifaces { entries.push(dbus.Entry { key: .Str(name), value: props }) }
+    .Dict { key: "s", of: "a{sv}", entries }
+}
+
+/// A powered adapter with a found, a connected (with battery) and a paired device.
+priv fn tooth() -> System needs { std.test.Asserts } {
+    let (s, calls) = system()
+    let objects: dbus.Value = .Dict { key: "o", of: "a{sa{sv}}", entries: [
+        dbus.Entry { key: dbus.Value.path("/org/bluez"), value: object([("org.bluez.AgentManager1", dbus.Value.props([]))]) }
+        dbus.Entry { key: dbus.Value.path(HCI), value: object([(BLUEZ_ADAPTER, dbus.Value.props([("Alias", dbus.Value.str("box")), ("Powered", .Bool(true)), ("Discovering", .Bool(false))]))]) }
+        dbus.Entry { key: dbus.Value.path(dev(1)), value: object([(BLUEZ_DEVICE, device_props("zeta", false, false))]) }
+        dbus.Entry { key: dbus.Value.path(dev(2)), value: object([(BLUEZ_DEVICE, device_props("Mike", true, true)), (BLUEZ_BATTERY, dbus.Value.props([("Percentage", .Byte(70))]))]) }
+        dbus.Entry { key: dbus.Value.path(dev(3)), value: object([(BLUEZ_DEVICE, device_props("alpha", false, true))]) }
+    ] }
+    s.receive(reply(call_to(calls, "GetManagedObjects", "/"), ":1.5", [objects]))
+    let _ = system_events(mut s)
+    s
+}
+
+test "devices load and sort: connected, paired, found, then by name" {
+    let s = tooth()
+    let b = s.bluetooth.clone()
+    assert [d.name.clone() for d in b.rows()] == ["Mike", "alpha", "zeta"] && b.rows()[0].battery == .Some(70)
+    assert b.bar_icon() == "bluetooth_connected" && b.bar_label() == "Mike" && b.summary() == "1 connected"
+    let more = BtDevice { path: "/x", adapter: HCI, name: "Beta", paired: true }
+    s.bluetooth.devices.push(more)
+    s.bluetooth.devices.push(BtDevice { path: "/y", adapter: "/org/bluez/hci1", name: "elsewhere" })
+    assert [d.name.clone() for d in s.bluetooth.rows()] == ["Mike", "alpha", "Beta", "zeta"]
+}
+
+test "a click connects, disconnects or pairs, and the device says so meanwhile" {
+    let s = tooth()
+    for n in [1u32, 2, 3, 3] { s.bluetooth.activate(mut s.bus, dev(n)) }
+    let calls = sent(mut s.bus)
+    assert members(calls) == ["RegisterAgent", "Set", "Pair", "Disconnect", "Connect"]
+    assert calls[1].str_at(1) == "Trusted" && calls[1].path == dev(1)
+    assert [d.state_text() for d in s.bluetooth.devices] == ["Pairing…", "Disconnecting…", "Connecting…"]
+    s.receive(changed(":1.5", dev(3), BLUEZ_DEVICE, [("Connected", .Bool(true))]))
+    // a pairing device connects long before it is done
+    s.receive(changed(":1.5", dev(1), BLUEZ_DEVICE, [("Connected", .Bool(true))]))
+    s.receive(failure(calls[3]))
+    assert [d.state_text() for d in s.bluetooth.devices] == ["Pairing…", "Connected", "Connected"]
+    s.receive(changed(":1.5", dev(1), BLUEZ_DEVICE, [("Connected", .Bool(false)), ("Paired", .Bool(true))]))
+    s.receive(reply(calls[2], ":1.5", []))
+    assert s.bluetooth.devices[0].state_text() == "Paired"
+}
+
+/// A question from BlueZ to our agent.
+priv fn ask(member: str, path: str) -> std.bytes.Bytes {
+    method(":1.5", AGENT_PATH, BLUEZ_AGENT, member, [dbus.Value.path(path), .U32(1234)])
+}
+
+test "the agent is registered once, and speaks only for devices we pair or trust" {
+    let s = tooth()
+
+    s.receive(ask("RequestConfirmation", dev(1)))
+    s.bluetooth.pair(mut s.bus, dev(1))
+    s.receive(ask("RequestConfirmation", dev(1)))
+    s.receive(ask("AuthorizeService", dev(2)))
+    s.receive(ask("RequestAuthorization", dev(9)))
+    s.receive(ask("RequestPinCode", dev(1)))
+    s.receive(ask("Cancel", "/"))
+    let answers = [m.kind for m in sent(mut s.bus) if m.kind is .Reply | .Error]
+    assert answers == [.Error, .Reply, .Reply, .Error, .Error, .Reply]
+    s.receive(failure(dbus.Message { kind: .Call, serial: s.bluetooth.devices[0].call }))
+    s.bluetooth.pair(mut s.bus, dev(1))
+    assert members(sent(mut s.bus)) == ["Set", "Pair"]
+}
+
+test "the adapter's buttons act on it" {
+    let s = tooth()
+    s.bluetooth.toggle_scan(mut s.bus)
+    s.receive(changed(":1.5", HCI, BLUEZ_ADAPTER, [("Discovering", .Bool(true))]))
+    assert s.bluetooth.summary() == "scanning for devices…"
+    s.bluetooth.toggle_scan(mut s.bus)
+    s.bluetooth.toggle_power(mut s.bus)
+    s.bluetooth.forget(mut s.bus, dev(2))
+    let calls = sent(mut s.bus)
+    assert members(calls) == ["StartDiscovery", "StopDiscovery", "Set", "RemoveDevice"]
+    assert calls[3].path == HCI && calls[3].str_at(0) == dev(2)
+    s.receive(changed(":1.5", HCI, BLUEZ_ADAPTER, [("Powered", .Bool(false)), ("Discovering", .Bool(false))]))
+    assert s.bluetooth.summary() == "off" && s.bluetooth.bar_icon() == "bluetooth_disabled"
+}
+
+priv fn gone(path: str, iface: str) -> std.bytes.Bytes {
+    signal(":1.5", "/", OBJECTS, "InterfacesRemoved", [dbus.Value.path(path), dbus.Value.strs([iface.clone()])])
+}
+
+test "devices, batteries and adapters come and go" {
+    let s = tooth()
+    s.receive(changed(":1.5", dev(1), BLUEZ_DEVICE, [("RSSI", .I16(-70))]))
+    assert system_events(mut s).is_empty()
+
+    s.receive(gone(dev(2), BLUEZ_BATTERY))
+    assert s.bluetooth.devices[1].battery.is_none()
+    s.receive(gone(dev(2), BLUEZ_DEVICE))
+    assert s.bluetooth.devices.len() == 2 && s.bluetooth.bar_icon() == "bluetooth"
+    let fresh = object([(BLUEZ_DEVICE, device_props("new", false, false))])
+    s.receive(signal(":1.5", "/", OBJECTS, "InterfacesAdded", [dbus.Value.path(dev(4)), fresh]))
+    assert s.bluetooth.rows().len() == 3
+    s.receive(gone(HCI, BLUEZ_ADAPTER))
+    assert s.bluetooth.rows().is_empty() && s.bluetooth.adapter().is_none()
+    s.receive(owner_changed(BLUEZ, ":1.5", ""))
+    assert s.bluetooth.devices.is_empty()
+}
+
+test "a device's symbol comes from its icon" {
+    for (icon, symbol) in [
+        ("audio-headset", "headphones"), ("audio-headphones", "headphones"), ("audio-card", "speaker"), ("phone", "smartphone"), ("input-mouse", "mouse")
+        ("input-keyboard", "keyboard"), ("input-gaming", "sports_esports"), ("computer", "computer"), ("", "bluetooth")
+    ] { assert BtDevice { path: "/", icon: icon.clone() }.symbol() == symbol }
+    let d = BtDevice { path: "/", address: "00:00" }
+    assert d.title() == "00:00" && d.state_text() == "00:00"
+}

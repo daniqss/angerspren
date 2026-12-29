@@ -1,0 +1,192 @@
+namespace ui
+
+@derive(Copy, Eq, Show)
+enum Say { Hi, Row { n: u64 }, In, Out, Moved, Close }
+
+struct Stage { scene: Scene<Say>, canvas: paint.Canvas, engine: paint.TextEngine, images: Images }
+
+fn stage() -> Stage needs { paint.Fonts } {
+    let scene = Scene.new<Say>()
+    scene.boxes = true
+    Stage { scene, canvas: paint.Canvas.new(0, 0), engine: paint.TextEngine.new([]), images: Images.new() }
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Option<paint.Rect> { .Some(paint.Rect { x, y, w, h }) }
+
+test "a row shares what is left by weight and centers its children across" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 300.0, 100.0, 0) { mut v =>
+            v.row("r", Box { w: .Fill, h: .Px(50.0), pad: Insets.xy(10.0, 5.0), gap: 5.0 }) { mut v =>
+                v.rect("a", Box { w: .Px(30.0), h: .Px(20.0) })
+                v.rect("b", Box { w: .Fill, h: .Fill })
+                v.rect("c", Box { w: .Grow(3.0), h: .Px(10.0), own: .End })
+            }
+        }
+        // 280 inside, minus 30 and two gaps leaves 240 for one part and three
+        assert s.scene.rect("r/a") == rect(10.0, 15.0, 30.0, 20.0)
+        assert s.scene.rect("r/b") == rect(45.0, 5.0, 60.0, 40.0)
+        assert s.scene.rect("r/c") == rect(110.0, 35.0, 180.0, 10.0)
+    }
+}
+
+test "whoever reaches a limit leaves the rest to the others" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 300.0, 100.0, 0) { mut v =>
+            v.row("r", Box { w: .Fill, h: .Fill, align: .Start }) { mut v =>
+                v.rect("a", Box { w: .Fill, max_w: 40.0, h: .Fill, max_h: 30.0 })
+                v.rect("b", Box { w: .Fill, h: .Fill })
+                v.rect("c", Box { w: .Fill, min_w: 200.0, h: .Fill })
+            }
+        }
+        assert s.scene.rect("r/a") == rect(0.0, 0.0, 40.0, 30.0)
+        assert s.scene.rect("r/b") == rect(40.0, 0.0, 60.0, 100.0)
+        assert s.scene.rect("r/c") == rect(100.0, 0.0, 200.0, 100.0)
+    }
+}
+
+test "boxes hug their content, and text its characters" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 300.0, 300.0, 0) { mut v =>
+            v.col("c", Box { pad: Insets.all(4.0), gap: 2.0, align: .Center }) { mut v =>
+                v.row("t", Box {}) { mut v => v.text("abcd", Text { size: 10.0 }) }
+                v.rect("a", Box { w: .Px(50.0), h: .Px(8.0) })
+                v.row("up", Box {}) { mut v => v.text("abcd", Text { size: 10.0, vertical: true }) }
+            }
+        }
+        // four characters of 6 pixels on a line of 12
+        assert s.scene.rect("c/t") == rect(17.0, 4.0, 24.0, 12.0)
+        assert s.scene.rect("c/a") == rect(4.0, 18.0, 50.0, 8.0)
+        assert s.scene.rect("c/up") == rect(23.0, 28.0, 12.0, 24.0)
+        assert s.scene.rect("c") == rect(0.0, 0.0, 58.0, 56.0)
+    }
+}
+
+test "text wraps to the width it gets and stops at its last line" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 60.0, 300.0, 0) { mut v =>
+            v.col("c", Box { w: .Fill }) { mut v =>
+                v.col("two", Box { w: .Fill }) { mut v => v.text("abcdefghijklmno", Text { size: 10.0, w: .Fill, lines: 9 }) }
+                v.col("one", Box { w: .Fill }) { mut v => v.text("abcdefghijklmno", Text { size: 10.0, w: .Fill }) }
+                v.col("most", Box {}) { mut v => v.text("abcdefghijklmno", Text { size: 10.0, max_w: 30.0, lines: 9 }) }
+            }
+        }
+        assert s.scene.rect("c/two") == rect(0.0, 0.0, 60.0, 24.0)
+        assert s.scene.rect("c/one") == rect(0.0, 24.0, 60.0, 12.0)
+        assert s.scene.rect("c/most") == rect(0.0, 36.0, 30.0, 36.0)
+    }
+}
+
+test "floats hang from the whole box of their parent and move nobody" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 100.0, 100.0, 0) { mut v =>
+            v.col("p", Box { w: .Px(80.0), h: .Px(60.0), pad: Insets.all(10.0), dx: 5.0, dy: 7.0 }) { mut v =>
+                v.rect("under", Box { w: .Fill, h: .Fill, float: .Some(Float {}) })
+                v.rect("a", Box { w: .Px(10.0), h: .Px(10.0) })
+                v.rect("corner", Box { w: .Px(6.0), h: .Px(6.0), float: .Some(Float { ax: .End, ay: .End, x: -2.0, y: -3.0 }) })
+                v.rect("mid", Box { w: .Px(20.0), h: .Px(10.0), float: .Some(Float.center()) })
+            }
+        }
+        assert s.scene.rect("p/under") == rect(5.0, 7.0, 80.0, 60.0)
+        assert s.scene.rect("p/a") == rect(15.0, 17.0, 10.0, 10.0)
+        assert s.scene.rect("p/corner") == rect(77.0, 58.0, 6.0, 6.0)
+        assert s.scene.rect("p/mid") == rect(35.0, 32.0, 20.0, 10.0)
+    }
+}
+
+test "justify places what a column does not fill" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let all = [Justify.Start, Justify.Center, Justify.End, Justify.Between]
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 100.0, 100.0, 0) { mut v =>
+            v.row("r", Box { h: .Fill }) { mut v =>
+                for i in 0..4u64 {
+                    v.col("$i", Box { w: .Px(10.0), h: .Fill, justify: all[i] }) { mut v =>
+                        v.rect("a", Box { w: .Fill, h: .Px(20.0) })
+                        v.rect("b", Box { w: .Fill, h: .Px(20.0) })
+                    }
+                }
+            }
+        }
+        assert s.scene.rect("r/0/b") == rect(0.0, 20.0, 10.0, 20.0)
+        assert s.scene.rect("r/1/a") == rect(10.0, 30.0, 10.0, 20.0)
+        assert s.scene.rect("r/2/a") == rect(20.0, 60.0, 10.0, 20.0)
+        assert s.scene.rect("r/3/b") == rect(30.0, 80.0, 10.0, 20.0)
+    }
+}
+
+test "a hugging parent with a limit squeezes the child that fills it" {
+    provide { paint.Fonts } {
+        let s = stage()
+        for (rows, h) in [(2u64, 40.0f32), (9, 100.0)] {
+            let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 100.0, 300.0, 0) { mut v =>
+                v.col("page", Box { w: .Fill, max_h: 100.0 }) { mut v =>
+                    v.scroll("list", Box { w: .Fill, h: .Fill }, Scroll {}) { mut v =>
+                        for i in 0..rows { v.rect("$i", Box { w: .Fill, h: .Px(20.0) }) }
+                    }
+                }
+            }
+            assert s.scene.rect("page/list") == rect(0.0, 0.0, 100.0, h)
+        }
+    }
+}
+
+fn morph_frame(mut s: Stage, m: Morph, now: u64) -> bool needs { paint.Fonts } {
+    let out = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 400.0, 400.0, now) { mut v =>
+        v.morph("m", m, Box { pad: Insets.all(10.0) }) { mut v, page =>
+            let k = if page == 0 { 100.0f32 } else { 200.0 }
+            v.rect("p", Box { w: .Px(k), h: .Px(k) })
+        }
+    }
+    out.animating
+}
+
+test "a morphing box is between its pages in size, with both centered" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let m = Morph.new(0)
+        assert !morph_frame(mut s, m, 0)
+        assert s.scene.rect("m") == rect(0.0, 0.0, 120.0, 120.0)
+        m.go(1, 1000)
+        assert morph_frame(mut s, m, 1110)
+        // half way through InOutCubic
+        assert s.scene.rect("m") == rect(0.0, 0.0, 170.0, 170.0)
+        assert s.scene.rect("m/0/p") == rect(35.0, 35.0, 100.0, 100.0)
+        assert s.scene.rect("m/1/p") == rect(-15.0, -15.0, 200.0, 200.0)
+        assert !morph_frame(mut s, m, 1220)
+        assert s.scene.rect("m") == rect(0.0, 0.0, 220.0, 220.0)
+        assert s.scene.rect("m/0/p") == .None
+    }
+}
+
+test "measuring gives the natural size without painting" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let size = s.scene.measure(mut s.engine, 1.0, 320.0, 1000.0, 0) { mut v =>
+            v.col("", Box { w: .Fill, pad: Insets.all(12.0) }) { mut v => v.text("abcdefghij", Text { size: 100.0, w: .Fill, lines: 3 }) }
+        }
+        // 296 pixels hold four characters of 60
+        assert size == (624.0, 384.0)
+        assert s.canvas.w == 0
+    }
+}
+
+test "physical edges are whole pixels at any scale and neighbours touch" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let white = Fill.Color(paint.Color { r: 255, g: 255, b: 255, a: 255 })
+        for scale in [1.0f32, 1.25, 1.5, 1.7, 2.0] {
+            let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, scale, 100.0, 10.0, 0) { mut v =>
+                v.row("", Box { w: .Fill, h: .Fill }) { mut v =>
+                    for _ in 0..7u64 { v.rect("", Box { w: .Fill, h: .Fill, bg: white }) }
+                }
+            }
+            assert s.canvas.w == (100.0 * scale).round().to_u32()
+            for p in s.canvas.px { assert p == 0xffff_ffff }
+        }
+    }
+}

@@ -1,0 +1,426 @@
+namespace pipewire
+
+priv fn captured(base64: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(base64, .Standard)? }
+
+/// A message the client sent.
+priv struct Sent { id: u32, opcode: u32, args: Vec<Pod> }
+
+priv fn Sent.is(s: Sent, id: u32, opcode: u32) -> bool { s.id == id && s.opcode == opcode }
+
+/// Everything in `tx`, which is left empty.
+priv fn sent(mut c: Client) -> Vec<Sent> {
+    let out: Vec<Sent> = []
+    let at: u64 = 0
+    while at + 16 <= c.tx.len() {
+        let word = std.bytes.load_u32_le(c.tx, at + 4)
+        let body = c.tx.view_range(at + 16, at + 16 + (word & 0xffffff).to_u64())
+        let next: u64 = 0
+        let args: Vec<Pod> = match move Pod.decode(body, mut next) { .Some(.Struct(items)) => items, _ => [] }
+        out.push(Sent { id: std.bytes.load_u32_le(c.tx, at), opcode: word >> 24, args })
+        at += 16 + body.len()
+    }
+    c.tx.clear()
+    out
+}
+
+/// A message from the daemon, in bytes.
+priv fn message(id: u32, opcode: u32, move args: Vec<Pod>) -> std.bytes.Bytes {
+    let body = encoded(.Struct(args))
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(id)
+    out.push_u32_le(opcode << 24 | body.len().to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_bytes(body)
+    out
+}
+
+priv fn dict(pairs: [(str, str)]) -> Pod {
+    let items: Vec<Pod> = [.Int(pairs.len().to_i32())]
+    for (k, v) in pairs { items.push(.Str(k.clone())); items.push(.Str(v.clone())) }
+    .Struct(items)
+}
+
+priv fn global(mut c: Client, id: i32, interface: str, props: [(str, str)]) {
+    c.receive(message(REGISTRY, 0, [.Int(id), .Int(456), .Str("PipeWire:Interface:$interface"), .Int(3), dict(props)]))
+}
+
+priv fn props(volumes: [f32], muted: bool) -> Pod {
+    .Object { kind: OBJECT_PROPS, id: PARAM_PROPS, props: [
+        Prop { key: PROP_MUTE, value: .Bool(muted) }
+        Prop { key: PROP_CHANNEL_VOLUMES, value: .Array([.Float(v) for v in volumes]) }
+    ] }
+}
+
+priv fn node_info(mut c: Client, proxy: u32, pairs: [(str, str)]) {
+    c.receive(message(proxy, 0, [.Int(0), .Int(0), .Int(0), .Long(31), .Int(0), .Int(0), .Id(1), .None, dict(pairs), .Struct([.Int(1), .Id(PARAM_PROPS), .Int(6)])]))
+}
+
+priv fn node_props(mut c: Client, proxy: u32, volumes: [f32], muted: bool) {
+    c.receive(message(proxy, 1, [.Int(0), .Id(PARAM_PROPS), .Int(0), .Int(1), props(volumes, muted)]))
+}
+
+priv fn device_info(mut c: Client, proxy: u32) {
+    c.receive(message(proxy, 0, [.Int(0), .Long(3), dict([]), .Struct([.Int(1), .Id(PARAM_ROUTE), .Int(6)])]))
+}
+
+priv fn route_param(mut c: Client, proxy: u32, listing: Pod, index: i32, port: i32, volumes: [f32]) {
+    c.receive(message(proxy, 1, [listing.clone(), .Id(PARAM_ROUTE), .Int(0), .Int(1), .Object { kind: OBJECT_ROUTE, id: PARAM_ROUTE, props: [
+        Prop { key: ROUTE_INDEX, value: .Int(index) }
+        Prop { key: ROUTE_DEVICE, value: .Int(port) }
+        Prop { key: ROUTE_PROPS, value: props(volumes, false) }
+    ] }]))
+}
+
+/// Answers every sync in `messages`.
+priv fn finish(mut c: Client, messages: [Sent]) {
+    for m in messages { if m.is(CORE, 2) { c.receive(message(CORE, 1, [m.args[0].clone(), m.args[1].clone()])) } }
+}
+
+/// Answers syncs until there are none, and forgets the events.
+priv fn settle(mut c: Client) {
+    while !c.tx.is_empty() { let m = sent(mut c); finish(mut c, m) }
+    let _ = events(mut c)
+}
+
+priv fn events(mut c: Client) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while c.next_event() is .Some(e) { out.push(e) }
+    out
+}
+
+/// A sink (node 40, proxy 3), a stream (node 50, proxy 4) and the metadata (proxy 5), all at rest.
+priv fn playing() -> Client {
+    let c = Client.new("test")
+    global(mut c, 40, "Node", [("media.class", "Audio/Sink"), ("node.name", "speakers"), ("object.serial", "140")])
+    global(mut c, 50, "Node", [("media.class", "Stream/Output/Audio"), ("node.name", "player")])
+    global(mut c, 60, "Metadata", [("metadata.name", "default")])
+    node_info(mut c, 3, [])
+    node_info(mut c, 4, [("application.name", "Player")])
+    node_props(mut c, 3, [0.125, 0.125], false)
+    node_props(mut c, 4, [1.0], false)
+    settle(mut c)
+    c
+}
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.002 }
+
+test "a new client says hello, who it is, and asks for the registry" {
+    let c = Client.new("angerspren")
+    assert c.tx.view_range(0, 8) == b"\0\0\0\0\x18\0\0\x01"
+    let m = sent(mut c)
+    assert m[0].args == [.Int(4)]
+    assert m[1].is(CLIENT, 2) && m[1].args == [dict([("application.name", "angerspren")])]
+    assert m[2].is(CORE, 5) && m[2].args == [.Int(3), .Int(2)]
+    assert m[3].is(CORE, 2)
+}
+
+test "the start is over when a round trip raises no more questions" {
+    let c = Client.new("test")
+    let first = sent(mut c)
+    global(mut c, 40, "Node", [("media.class", "Audio/Sink")])
+    finish(mut c, first)
+    let second = sent(mut c)
+    assert second[0].is(REGISTRY, 1) && second[1].is(CORE, 2)
+    node_info(mut c, 3, [])
+    finish(mut c, second)
+    let third = sent(mut c)
+    assert third[0].is(3, 2) && third[1].is(CORE, 2)
+    node_props(mut c, 3, [1.0], false)
+    assert events(mut c) == []
+    finish(mut c, third)
+    assert events(mut c) == [.Ready]
+}
+
+test "captured messages of a daemon become nodes and volumes" {
+    let c = Client.new("test")
+    let _ = sent(mut c)
+    c.receive(captured(CAPTURED_GLOBALS)?)
+    assert [n.title() for n in c.nodes] == ["Speakers A", "Speakers B", "Mic B"]
+    assert [n.kind for n in c.nodes] == [.Sink, .Sink, .Source] && c.nodes[0].serial == "29"
+    c.receive(captured(CAPTURED_INFO)?)
+    let m = sent(mut c)
+    assert m[m.len() - 1].is(3, 2) && m[m.len() - 1].args[1] == .Id(PARAM_PROPS)
+    c.receive(captured(CAPTURED_PROPS)?)
+    assert c.volume(29) == 1.0 && !c.muted(29)
+    c.receive(captured(CAPTURED_PROPS_HALF)?)
+    assert near(c.volume(29), 0.5)
+}
+
+test "the registry generation of a footer goes back with the next message, once" {
+    let c = Client.new("test")
+    c.tx.clear()
+    c.receive(captured(CAPTURED_GLOBALS)?)
+    let size = (std.bytes.load_u32_le(c.tx, 4) & 0xffffff).to_u64()
+    let at: u64 = 16
+    let _ = Pod.decode(c.tx, mut at)
+    assert Pod.decode(c.tx, mut at) == .Some(.Struct([.Id(0), .Struct([.Long(55)])])) && at == 16 + size
+    c.tx.clear()
+    c.receive(message(CORE, 2, [.Int(0), .Int(9)]))
+    assert c.tx.len() == 16 + 40
+    assert sent(mut c)[0].args == [.Int(0), .Int(9)]
+}
+
+priv fn all_captured() -> std.bytes.Bytes fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for part in [CAPTURED_GLOBALS, CAPTURED_INFO, CAPTURED_PROPS, CAPTURED_PROPS_HALF] { out.push_bytes(captured(part)?) }
+    out
+}
+
+test "how the stream is split makes no difference" (seed: u64, mut t: std.Tape) {
+    let bytes = all_captured()?
+    let whole = Client.new("test")
+    whole.receive(bytes)
+    let parts = Client.new("test")
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.num.min(1 + t.pick(900), bytes.len() - at)
+        parts.receive(bytes.view_range(at, at + n))
+        at += n
+    }
+    assert parts.tx.view_of() == whole.tx.view_of() && parts.rx.is_empty()
+    assert levels(parts) == levels(whole) && parts.nodes.len() == 3
+}
+
+/// Calls everything there is on whatever state the client is in; volumes must stay numbers.
+priv fn assert_usable(mut c: Client) {
+    let ids = [n.id for n in c.nodes]
+    for id in ids {
+        c.nudge_volume(id, 0.1)
+        c.set_muted(id, true)
+        c.set_default_sink(id)
+        c.route(id, id)
+        let _ = c.target(id)
+        assert std.f32.is_finite(c.volume(id))
+    }
+    let _ = pipewire.mixer.Items.of(c)
+    let _ = events(mut c)
+}
+
+test "random bytes never trap a client" (seed: u64, mut t: std.Tape) {
+    let c = playing()
+    c.receive(t.bytes(300))
+    assert_usable(mut c)
+}
+
+test "a damaged stream never traps a client" (seed: u64, mut t: std.Tape) {
+    let bytes = all_captured()?
+    for _ in 0..12 { bytes.set(t.pick(bytes.len()), t.draw<u8>()) }
+    let c = Client.new("test")
+    c.receive(bytes)
+    assert_usable(mut c)
+    c.receive(bytes)
+    assert_usable(mut c)
+}
+
+test "well formed messages with any arguments never trap a client" (seed: u64, mut t: std.Tape) {
+    let c = playing()
+    for _ in 0..12 {
+        let args = [any_pod(mut t, 2) for _ in 0..t.pick(11)]
+        c.receive(message(t.pick(8).to_u32(), t.pick(9).to_u32(), args))
+        assert_usable(mut c)
+    }
+}
+
+test "a set goes to the node, is read back and synced, and shows at once" {
+    let c = playing()
+    c.set_volume(40, 0.8)
+    assert near(c.volume(40), 0.8) && events(mut c) == [.VolumeChanged { node: 40 }]
+    let m = sent(mut c)
+    assert m.len() == 3 && m[0].is(3, 3) && m[1].is(3, 2) && m[2].is(CORE, 2)
+    assert m[0].args[0] == .Id(PARAM_PROPS)
+    let .Some(.Array(volumes)) = m[0].args[2].prop(PROP_CHANNEL_VOLUMES) else { assert false; return }
+    assert volumes.len() == 2 && volumes[0] is .Float(v) && near(v, 0.512)
+    assert m[0].args[2].prop(PROP_MUTE).is_none()
+}
+
+test "a drag has one set in flight, hides the echoes, and ends on its last value" {
+    let c = playing()
+    c.set_volume(40, 0.6)
+    let first = sent(mut c)
+    for v in [0.7f32, 0.8, 0.9] { c.set_volume(40, v) }
+    assert c.tx.is_empty()
+    node_props(mut c, 3, [0.216, 0.216], false)
+    assert near(c.volume(40), 0.9)
+    finish(mut c, first)
+    let second = sent(mut c)
+    let .Some(.Array(volumes)) = second[0].args[2].prop(PROP_CHANNEL_VOLUMES) else { assert false; return }
+    assert volumes[0] is .Float(v) && near(v, 0.729)
+    let _ = events(mut c)
+    node_props(mut c, 3, [0.729, 0.729], false)
+    finish(mut c, second)
+    assert c.tx.is_empty() && near(c.volume(40), 0.9) && events(mut c) == []
+}
+
+test "after a set the daemon has the last word, if it refused or someone else moved it" {
+    let c = playing()
+    c.set_volume(40, 0.9)
+    c.set_muted(40, true)
+    let _ = events(mut c)
+    settle(mut c)
+    assert near(c.volume(40), 0.5) && !c.muted(40)
+    node_props(mut c, 3, [0.027, 0.027], true)
+    assert events(mut c) == [.VolumeChanged { node: 40 }] && near(c.volume(40), 0.3) && c.muted(40)
+}
+
+test "a volume keeps the balance, and rises from silence evenly" {
+    let c = playing()
+    node_props(mut c, 3, [0.512, 0.064], false)
+    assert near(c.volume(40), 0.6)
+    c.set_volume(40, 0.3)
+    assert level_at(c, 0) is .Some(l) && near(l.volumes[0], 0.064) && near(l.volumes[1], 0.008)
+    c.set_volume(40, -3.0)
+    assert c.volume(40) == 0.0
+    c.set_volume(40, 0.5)
+    assert level_at(c, 0) is .Some(l) && l.volumes[0] == l.volumes[1] && near(c.volume(40), 0.5)
+    c.set_volume(40, std.f32.NAN)
+    assert near(c.volume(40), 0.5)
+}
+
+/// Fake Speaker (node 57, proxy 4) on port 3 of a card (device 56, proxy 3) with two routes.
+priv fn with_card() -> Client {
+    let c = Client.new("test")
+    global(mut c, 56, "Device", [("media.class", "Audio/Device")])
+    global(mut c, 57, "Node", [("media.class", "Audio/Sink"), ("device.id", "56"), ("node.description", "Fake Speaker")])
+    let _ = sent(mut c)
+    device_info(mut c, 3)
+    node_info(mut c, 4, [("card.profile.device", "3")])
+    let m = sent(mut c)
+    route_param(mut c, 3, m[0].args[0], 1, 5, [0.027, 0.027])
+    route_param(mut c, 3, m[0].args[0], 4, 3, [1.0, 1.0])
+    node_props(mut c, 4, [0.001, 0.001], false)
+    finish(mut c, m)
+    settle(mut c)
+    c.ready = true
+    c
+}
+
+test "a node on a card has the volume of its route, and a set is what wpctl sends" {
+    let c = with_card()
+    assert c.volume(57) == 1.0
+    c.set_volume(57, 0.5)
+    let m = sent(mut c)
+    assert m[0].is(3, 3) && m[0].args[0] == .Id(PARAM_ROUTE) && m[0].args[1] == .Int(0)
+    let want = std.bytes.Bytes.new()
+    want.push_hex_decoded(WPCTL_ROUTE)?
+    assert encoded(m[0].args[2]).view_of() == want.view_of()
+    assert m[1].is(3, 2) && m[1].args[1] == .Id(PARAM_ROUTE) && m[2].is(CORE, 2)
+}
+
+test "a route that is missing from the next complete listing is forgotten" {
+    let c = with_card()
+    device_info(mut c, 3)
+    device_info(mut c, 3)
+    let m = sent(mut c)
+    route_param(mut c, 3, m[0].args[0], 1, 5, [0.027, 0.027])
+    assert c.volume(57) == 1.0
+    // the first listing was overtaken by the second, so its end says nothing
+    finish(mut c, m[0..2])
+    assert c.volume(57) == 1.0
+    finish(mut c, m[2..])
+    assert near(c.volume(57), 0.1) && c.devices[0].routes.is_empty()
+}
+
+test "the default devices come from the metadata, and preferring one asks the session manager" {
+    let c = playing()
+    let say = [("default.audio.sink", "speakers"), ("default.audio.source", "nobody")]
+    for (key, name) in say { c.receive(message(5, 0, [.Int(0), .Str(key.clone()), .Str("Spa:String:JSON"), .Str("{ \"name\": \"$name\" }")])) }
+    assert c.sink() == .Some(40) && c.source() == .None
+    assert events(mut c) == [.DefaultsChanged]
+    c.set_default_sink(40)
+    c.set_default_source(40)
+    let m = sent(mut c)
+    assert m.len() == 1 && m[0].is(5, 1)
+    assert m[0].args == [.Int(0), .Str("default.configured.audio.sink"), .Str("Spa:String:JSON"), .Str("{\"name\":\"speakers\"}")]
+    c.receive(message(REGISTRY, 1, [.Int(60)]))
+    assert c.sink() == .None && events(mut c) == [.DefaultsChanged]
+    c.set_default_sink(40)
+    assert c.tx.is_empty()
+}
+
+test "a stream feeds the sink it is linked to, and routing it names the sink's serial" {
+    let c = playing()
+    assert c.target(50) == .None
+    global(mut c, 70, "Link", [("link.output.node", "50"), ("link.input.node", "40")])
+    assert c.target(50) == .Some(40) && events(mut c) == [.LinksChanged]
+    c.route(50, 40)
+    let m = sent(mut c)
+    assert m[0].is(5, 1) && m[0].args == [.Int(50), .Str("target.object"), .Str("Spa:Id"), .Str("140")]
+    c.receive(message(REGISTRY, 1, [.Int(70)]))
+    assert c.target(50) == .None && events(mut c) == [.LinksChanged]
+}
+
+test "a removed node is gone at once, takes no more sets, and its proxy id is used again" {
+    let c = playing()
+    c.receive(message(CORE, 4, [.Int(3)]))
+    assert c.node(40).is_none() && events(mut c) == [.NodesChanged]
+    c.receive(message(REGISTRY, 1, [.Int(40)]))
+    c.set_volume(40, 0.1)
+    assert c.tx.is_empty() && events(mut c) == []
+    global(mut c, 41, "Node", [("media.class", "Audio/Source")])
+    assert sent(mut c)[0].args == [.Int(41), .Str("PipeWire:Interface:Node"), .Int(3), .Int(3)]
+}
+
+test "a new song is reported, the same info again is not" {
+    let c = playing()
+    node_info(mut c, 4, [("application.name", "Player"), ("media.name", "Song")])
+    assert events(mut c) == [.NodesChanged] && pipewire.mixer.stream_title(c.nodes[1]) == "Player · Song"
+    node_info(mut c, 4, [("application.name", "Player"), ("media.name", "Song")])
+    assert events(mut c) == []
+}
+
+test "an error about the connection or an absurd size ends it, one about an object does not" {
+    let c = playing()
+    c.receive(message(CORE, 3, [.Int(3), .Int(1), .Int(-2), .Str("no such param")]))
+    assert c.failed.is_none()
+    c.receive(message(CORE, 3, [.Int(0), .Int(1), .Int(-71), .Str("protocol error")]))
+    assert c.failed == .Some("protocol error")
+    let d = playing()
+    d.receive(b"\x03\0\0\0\xff\xff\xff\0\0\0\0\0\0\0\0\0")
+    assert d.failed.is_some()
+}
+
+/// A daemon that takes messages when it feels like it.
+priv struct Daemon { level: Level, info: bool = false, inbox: Vec<Sent> = [] }
+
+priv fn Daemon.step(mut d: Daemon, mut c: Client) {
+    let m = d.inbox.remove(0) catch { NotFound { .. } => { return } }
+    if m.is(3, 3) {
+        if m.args[2].prop(PROP_CHANNEL_VOLUMES) is .Some(.Array(items)) {
+            for i in 0..items.len() { if items[i] is .Float(v) { d.level.volumes[i] = v } }
+        }
+        if m.args[2].prop(PROP_MUTE) is .Some(.Bool(muted)) { d.level.muted = muted }
+        node_info(mut c, 3, [])
+    } else if m.is(3, 2) {
+        node_props(mut c, 3, d.level.volumes, d.level.muted)
+    } else {
+        finish(mut c, [m])
+    }
+}
+
+test "whatever the timing, both sides end on the same volume, and on the last wish if nobody else spoke" {
+    verify.property(seed: 7, trials: 200) { mut t =>
+        let c = playing()
+        let d = Daemon { level: Level { volumes: [0.125, 0.125], muted: false } }
+        let wish: Option<f32> = .None
+        for _ in 0..t.pick(30) {
+            match t.pick(5) {
+                0 | 1 => { let v = t.pick(101).to_f32() / 100.0; c.set_volume(40, v); wish = .Some(v) }
+                2 => c.set_muted(40, t.bool())
+                3 => d.step(mut c)
+                _ => {
+                    d.level.volumes = [0.027, 0.027]
+                    node_info(mut c, 3, [])
+                    wish = .None
+                }
+            }
+            for m in move sent(mut c) { d.inbox.push(m) }
+        }
+        while !d.inbox.is_empty() {
+            d.step(mut c)
+            for m in move sent(mut c) { d.inbox.push(m) }
+        }
+        let agrees = level_at(c, 0) == .Some(d.level.clone())
+        agrees && near(c.volume(40), wish ?? c.volume(40))
+    }
+}

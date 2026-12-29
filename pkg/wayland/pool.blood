@@ -1,0 +1,119 @@
+/// Which of a surface's buffers may be written, and what each of them is missing.
+///
+/// Pure bookkeeping: `present` does the writing. A buffer belongs to the compositor from the
+/// commit that shows it until its release, and skips every frame drawn in between, so each one
+/// remembers the damage it missed.
+namespace wayland
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Hold {
+    Free
+    /// Attached but not committed: still ours to write.
+    Attached
+    Compositor
+}
+
+/// Three is enough to always draw while the compositor holds one buffer and is about to swap to another.
+priv const MAX_SLOTS: u64 = 3
+
+@derive(Eq, Hash)
+priv struct Slot {
+    priv hold: Hold = .Free
+    /// The shared memory; -1 until there is some.
+    priv fd: i32 = -1
+    priv capacity: u64 = 0
+    /// `wl_shm_pool` and `wl_buffer`, 0 while there is none.
+    priv pool: u32 = 0
+    priv buffer: u32 = 0
+    /// Where its pixels are older than the newest frame.
+    priv stale: Vec<Rect> = []
+    /// The size of `buffer`.
+    priv width: u32 = 0
+    priv height: u32 = 0
+}
+
+@derive(Eq, Hash)
+priv struct Pool {
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv slots: Vec<Slot> = []
+    /// Changed since the last attached buffer, so the compositor hasn't been told.
+    priv unshown: Vec<Rect> = []
+    /// A frame found no free buffer and waits for a release.
+    priv starved: bool = false
+    /// Only the newest frame is worth its memory.
+    priv resting: bool = false
+}
+
+/// Records a new frame that differs from the previous one inside `damage`, or everywhere when its
+/// size changed.
+priv fn pool_damage(mut p: Pool, width: u32, height: u32, damage: [Rect]) {
+    if p.width != width || p.height != height {
+        p.width = width
+        p.height = height
+        let all = Rect { x: 0, y: 0, w: width.to_i32(), h: height.to_i32() }
+        p.unshown = [all]
+        for s in mut p.slots { s.stale = [all] }
+        return
+    }
+    for d in damage {
+        let r = clip(d, width, height)
+        add_rect(mut p.unshown, r)
+        for s in mut p.slots { add_rect(mut s.stale, r) }
+    }
+}
+
+/// The buffer to draw the newest frame into: the one that misses the least among those the
+/// compositor doesn't hold. `None` leaves the pool waiting for a release.
+priv fn pool_pick(mut p: Pool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..p.slots.len() {
+        match p.slots[i].hold {
+            // an attached buffer must be reused: replacing it would mean it is never released
+            .Attached => return .Some(i)
+            .Compositor => {}
+            .Free => {
+                let better = if best is .Some(b) { area(p.slots[i].stale) < area(p.slots[b].stale) } else { true }
+                if better { best = .Some(i) }
+            }
+        }
+    }
+    if best.is_none() && p.slots.len() < MAX_SLOTS {
+        p.slots.push(Slot { stale: [Rect { x: 0, y: 0, w: p.width.to_i32(), h: p.height.to_i32() }] })
+        best = .Some(p.slots.len() - 1)
+    }
+    p.starved = best.is_none()
+    best
+}
+
+/// Slot `i` now holds the newest frame and will be shown by the next commit.
+priv fn pool_attached(mut p: Pool, i: u64) {
+    p.slots[i].stale.clear()
+    p.slots[i].hold = .Attached
+    p.unshown.clear()
+}
+
+priv fn pool_committed(mut p: Pool) {
+    for s in mut p.slots { if s.hold is .Attached { s.hold = .Compositor } }
+}
+
+/// The compositor let go of `buffer`. True when a frame was waiting for that.
+priv fn pool_released(mut p: Pool, buffer: u32) -> bool {
+    for s in mut p.slots { if s.buffer == buffer && s.hold is .Compositor { s.hold = .Free } }
+    std.mem.replace(mut p.starved, false)
+}
+
+/// The slot with the whole newest frame.
+priv fn pool_newest(p: Pool) -> Option<u64> { p.slots.find_index { s => s.fd >= 0 && s.stale.is_empty() } }
+
+/// Takes out the slots a resting pool can do without: free ones with an older frame.
+priv fn pool_idle(mut p: Pool) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    if !p.resting { return out }
+    let i: u64 = 0
+    while i < p.slots.len() {
+        let idle = p.slots[i].hold is .Free && !p.slots[i].stale.is_empty()
+        if idle && p.slots.try_remove(i) is .Some(s) { out.push(move s) } else { i += 1 }
+    }
+    out
+}

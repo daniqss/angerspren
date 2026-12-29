@@ -1,0 +1,375 @@
+namespace paint
+
+priv const FAMILIES: [str; 4] = ["CaskaydiaCove Nerd Font", "Noto Sans CJK JP", "Material Symbols Rounded", "Noto Color Emoji"]
+priv const BODY: Font = Font { size: 15.0 }
+priv const LINE: TextOptions = TextOptions {}
+
+/// Whether the system has the real family, not a stand-in: these look at glyphs only it has.
+priv fn has_glyph(mut t: TextEngine, family: u32, ch: u32) -> bool needs { Fonts } {
+    Fonts.c_has(family_face(mut t.faces, family, 400, false), ch) != 0
+}
+
+test "a longer string is wider, and an empty one is a line high" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let empty = t.measure("", BODY, LINE)
+        assert empty.w == 0.0 && empty.h > 15.0 && empty.lines == 1
+        assert t.measure("ab", BODY, LINE).w > t.measure("a", BODY, LINE).w
+        assert t.measure("ab", BODY, LINE).h == empty.h
+        assert empty.baseline > empty.h / 2.0 && empty.baseline < empty.h
+    }
+}
+
+test "letter spacing adds up per character" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let plain = t.measure("abcd", BODY, LINE).w
+        let spaced = t.measure("abcd", Font { spacing: 2.0, ..BODY }, LINE).w
+        assert (spaced - plain - 8.0).abs() <= 1.0
+    }
+}
+
+test "wrapped lines fit their width and end at words" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let text = "one two three four five six seven eight nine ten"
+        let o = TextOptions { width: .Some(120.0), max_lines: 50 }
+        let size = t.measure(text, BODY, o)
+        assert size.lines > 2 && size.w <= 120.0
+        let l = t.layouts[layout_of(mut t, text, BODY, o)]
+        for i in 1..l.spots.len() {
+            let starts = l.spots[i].y != l.spots[i - 1].y
+            if starts { assert text.byte(l.spots[i].cluster.to_u64() - 1) == ' ' }
+        }
+    }
+}
+
+test "a word too long for a line breaks anywhere" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let size = t.measure("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", BODY, TextOptions { width: .Some(100.0), max_lines: 50 })
+        assert size.lines > 3 && size.w <= 100.0
+    }
+}
+
+test "what doesn't fit ends in an ellipsis within the width" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        for (text, o) in [
+            ("a long line that can't possibly fit", TextOptions { width: .Some(90.0) })
+            ("words that go on and on over the two lines there are", TextOptions { width: .Some(90.0), max_lines: 2 })
+            ("first\nsecond", TextOptions { width: .Some(900.0) })
+            ("first\nsecond", TextOptions {})
+        ] {
+            let i = layout_of(mut t, text, BODY, o)
+            let size = t.layouts[i].size
+            assert size.lines == o.max_lines && size.w <= (o.width ?? 900.0)
+            let last = t.layouts[i].spots[t.layouts[i].spots.len() - 1]
+            let dots = layout_of(mut t, "…", BODY, LINE)
+            assert last.glyph == t.layouts[dots].spots[0].glyph
+        }
+        // a line break at the very end hides nothing
+        assert t.measure("first\n", BODY, LINE).w == t.measure("first", BODY, LINE).w
+    }
+}
+
+test "alignment makes the box as wide as asked and moves the lines in it" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let w = t.measure("abc", BODY, LINE).w
+        let center = layout_of(mut t, "abc", BODY, TextOptions { width: .Some(200.0), align: .Center })
+        assert t.layouts[center].size.w == 200.0 && (t.layouts[center].spots[0].x - (200.0 - w) / 2.0).abs() < 1.0
+        let end = layout_of(mut t, "abc", BODY, TextOptions { width: .Some(200.0), align: .End })
+        assert (t.layouts[end].spots[0].x - (200.0 - w)).abs() < 1.0
+    }
+}
+
+test "a clipboard entry of megabytes costs no more than what shows" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let huge = "lorem ipsum dolor sit amet ".repeat(200_000)
+        let before = std.perf.now_ns()
+        let size = t.measure(huge, BODY, TextOptions { width: .Some(600.0), max_lines: 2 })
+        assert size.lines == 2 && size.w <= 600.0 && size.w > 500.0
+        assert t.measure(huge, BODY, LINE).lines == 1
+        assert std.perf.now_ns() - before < 500_000_000
+    }
+}
+
+test "the caret moves right through a line and a click finds it again" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let text = "fi -> é日本 x"
+        let at: u64 = 0
+        let x: f32 = -1.0
+        while true {
+            let now = t.caret_x(text, at, BODY)
+            assert now > x
+            assert t.index_at(text, now, BODY) == at && t.index_at(text, now + 1.0, BODY) == at
+            x = now
+            if at == text.len() { break }
+            at = std.text.next_grapheme(text, at)
+        }
+        assert t.caret_x(text, 0, BODY) == 0.0 && t.index_at(text, -50.0, BODY) == 0 && t.index_at(text, 9000.0, BODY) == text.len()
+        assert t.caret_x("", 5, BODY) == 0.0 && t.index_at("", 5.0, BODY) == 0
+    }
+}
+
+priv fn ink(c: Canvas) -> u64 { let n: u64 = 0; for p in c.px { if p != 0 { n += 1 } }; n }
+
+test "text is drawn inside its box, in its color, and faded" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let size = t.measure("Hxgy", BODY, LINE)
+        let c = Canvas.new(120, 60)
+        t.draw(mut c, "Hxgy", 20.0, 10.0, BODY, LINE, .Solid(RED), 0.5)
+        assert ink(c) > 60
+        for y in 0..60 {
+            for x in 0..120 {
+                let p = c.px[y * 120 + x]
+                if p == 0 { continue }
+                assert p >> 24 <= 128 && p & 0xffff == 0
+                assert x >= 19 && x.to_f32() <= 21.0 + size.w && y >= 10 && y.to_f32() < 10.0 + size.h
+            }
+        }
+    }
+}
+
+test "rotated text is the same picture on its side" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        for text in ["Vertical 1", "日本", "😀"] {
+            let size = t.measure(text, BODY, LINE)
+            let flat = Canvas.new(120, 30)
+            t.draw(mut flat, text, 0.0, 4.0, BODY, LINE, .Solid(WHITE), 1.0)
+            let turned = Canvas.new(30, 120)
+            t.draw_rotated(mut turned, text, 4.0, 0.0, BODY, LINE, .Solid(WHITE), 1.0)
+            assert ink(flat) > 10 && ink(flat) == ink(turned)
+            let w = size.w.to_u64()
+            for y in 0..30 { for x in 0..w { assert flat.px[y * 120 + x] == turned.px[(w - 1 - x) * 30 + y] } }
+        }
+    }
+}
+
+test "a paint gradient runs through text" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let c = Canvas.new(200, 40)
+        let size = t.measure("HHHHHHHH", BODY, LINE)
+        let blue = Color { b: 255, a: 255 }
+        t.draw(mut c, "HHHHHHHH", 0.0, 0.0, BODY, LINE, .Accent { from: RED, via: RED, to: blue, area: Rect { w: size.w, h: size.h } }, 1.0)
+        let (left, right): (u32, u32) = (0, 0)
+        for y in 0..40 {
+            for x in 0..10 { left |= c.px[y * 200 + x] }
+            for x in size.w.to_u64() - 6..size.w.to_u64() { right |= c.px[y * 200 + x] }
+        }
+        assert left & 255 == 0 && (left >> 16) & 255 > 200 && right & 255 > 150
+    }
+}
+
+test "an icon's name becomes one glyph, and FILL fills it" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        if !has_glyph(mut t, 2, 0xe87d) { return }
+        let icon = Font { family: 2, size: 24.0 }
+        assert t.measure("favorite", icon, LINE).w == 24.0
+        let hollow = Canvas.new(24, 40)
+        let full = Canvas.new(24, 40)
+        t.draw(mut hollow, "favorite", 0.0, 0.0, icon, LINE, .Solid(WHITE), 1.0)
+        t.draw(mut full, "favorite", 0.0, 0.0, Font { fill: true, ..icon }, LINE, .Solid(WHITE), 1.0)
+        assert ink(hollow) > 50 && ink(full) > ink(hollow) + 50
+    }
+}
+
+test "emoji sequences are one colored glyph the size of the text" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        if !has_glyph(mut t, 3, 0x1f600) { return }
+        let one = t.measure("😀", BODY, LINE).w
+        assert one > 14.0 && one < 24.0
+        for s in ["👩🏽‍🚀", "🇪🇸", "1️⃣", "❤️"] { assert t.measure(s, BODY, LINE).w == one }
+        let c = Canvas.new(30, 30)
+        t.draw(mut c, "😀", 0.0, 0.0, BODY, LINE, .Solid(WHITE), 1.0)
+        let yellow = false
+        for p in c.px { if (p >> 16) & 255 > 200 && p & 255 < 90 { yellow = true } }
+        assert yellow
+    }
+}
+
+test "any text, size and place draws without trapping or leaving the clip" (seed: u64) {
+    let pieces = [
+        "a", " ", "\n", "\t", "\r\n", "\0", "\u{7f}", "\u{200d}", "\u{fe0f}", "\u{301}", "😀", "👩‍👩‍👧", "🇪", "العربية", "עברית", "日本語、", "\u{e000}", "\u{10ffff}",
+        "->", "volume_up", "\u{202e}", "\u{ad}", "Ⓐ", "क्षि", "ﷺ", "-", "wordwordword"
+    ]
+    let r = std.rand.seeded(seed)
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        for _ in 0..12 {
+            let text: str = ""
+            for _ in 0..r.below(30) { text.push(pieces[r.below(pieces.len())]) }
+            let odd = [0.0f32, -5.0, 3.0, 40.0, 1.0e9, std.f32.from_bits(std.f32.INF), std.f32.from_bits(0x7fc0_0000)]
+            let font = Font {
+                family: r.below(6).to_u32(), weight: r.below(1200).to_u32(), italic: r.below(2) == 0, fill: r.below(2) == 0
+                size: [15.0f32, 0.0, 9.5, 700.0, std.f32.from_bits(0x7fc0_0000)][r.below(5)], spacing: [0.0f32, 1.5, -40.0][r.below(3)]
+            }
+            let o = TextOptions {
+                width: if r.below(3) == 0 { .None } else { .Some(odd[r.below(7)]) }
+                max_lines: r.below(5).to_u32(), wrap_anywhere: r.below(2) == 0
+                align: [Align.Start, Align.Center, Align.End][r.below(3)]
+            }
+            let c = Canvas.new(40, 40)
+            c.clip = Rect { x: 10.0, y: 10.0, w: 20.0, h: 20.0 }
+            t.draw(mut c, text, odd[r.below(7)], odd[r.below(7)], font, o, .Solid(RED), odd[r.below(7)])
+            t.draw_rotated(mut c, text, odd[r.below(7)], odd[r.below(7)], font, o, .Solid(RED), 1.0)
+            for i in 0..1600 { if c.px[i] != 0 { assert i % 40 >= 10 && i % 40 < 30 && i / 40 >= 10 && i / 40 < 30 } }
+            let x = t.caret_x(text, r.below(40), font)
+            let at = t.index_at(text, x, font)
+            assert text.is_char_boundary(at)
+        }
+    }
+}
+
+test "color glyphs survive making room for others" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let draw = "😀"
+        let first = Canvas.new(120, 120)
+        let last = first.clone()
+        // each size is a glyph of its own: far more than fit
+        for i in 0..400 {
+            let c = Canvas.new(120, 120)
+            t.draw(mut c, draw, 0.0, 0.0, Font { family: 3, size: 60.0 + i.to_f32() / 10.0 }, LINE, .Solid(RED), 1.0)
+            if i == 0 { first = c.clone() }
+            if i == 399 { last = c.clone() }
+        }
+        assert t.glyphs.color.len() <= MAX_COLOR && t.glyphs.color.len() >= MAX_COLOR / 2
+        let again = Canvas.new(120, 120)
+        t.draw(mut again, draw, 0.0, 0.0, Font { family: 3, size: 99.9 }, LINE, .Solid(RED), 1.0)
+        assert again.px == last.px
+        let anew = Canvas.new(120, 120)
+        t.draw(mut anew, draw, 0.0, 0.0, Font { family: 3, size: 60.0 }, LINE, .Solid(RED), 1.0)
+        assert anew.px == first.px
+    }
+}
+
+test "layouts and glyphs stay within their budgets" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let c = Canvas.new(300, 300)
+        for i in 0..1500 {
+            t.draw(mut c, "$i items", 0.0, 0.0, BODY, LINE, .Solid(RED), 1.0)
+            if i % 10 == 0 { t.draw(mut c, "Wg😀", 0.0, 0.0, Font { size: 40.0 + i.to_f32() / 10.0 }, LINE, .Solid(RED), 1.0) }
+        }
+        assert t.layouts.len() <= MAX_LAYOUTS && t.index.len() == t.layouts.len()
+        assert t.glyphs.coverage.len() <= MAX_COVERAGE && t.glyphs.color.len() <= MAX_COLOR
+        let spots: u64 = 0
+        for i in 0..t.layouts.len() {
+            spots += t.layouts[i].spots.len()
+            assert t.index.lookup(t.layouts[i].key) == .Some(i)
+        }
+        assert spots == t.spots
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn draw_again(mut t: TextEngine, mut c: Canvas) needs { Fonts } {
+    t.draw(mut c, "warm 😀 text", 3.0, 3.0, BODY, LINE, .Solid(RED), 1.0)
+    t.draw_rotated(mut c, "warm 😀 text", 3.0, 3.0, BODY, LINE, .Solid(RED), 1.0)
+    let _ = t.measure("warm 😀 text", BODY, LINE)
+    let _ = t.caret_x("warm 😀 text", 4, BODY)
+}
+
+test "text already seen draws without allocating" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let c = Canvas.new(120, 120)
+        t.draw(mut c, "warm 😀 text", 3.0, 3.0, BODY, LINE, .Solid(RED), 1.0)
+        t.draw_rotated(mut c, "warm 😀 text", 3.0, 3.0, BODY, LINE, .Solid(RED), 1.0)
+        let once = c.px.clone()
+        c.clear(c.clip)
+        draw_again(mut t, mut c)
+        assert ink(c) > 100 && c.px == once
+    }
+}
+
+test "spinning by nothing is drawing, and turning keeps the ink around the middle" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        // its line is 30 pixels high, so the middle is between two rows
+        let icon = Font { family: 2, size: 25.0 }
+        for text in ["radar", "Ab"] {
+            let size = t.measure(text, icon, LINE)
+            let still = Canvas.new(100, 100)
+            t.draw(mut still, text, 50.0 - size.w / 2.0, 50.0 - size.h / 2.0, icon, LINE, .Solid(WHITE), 1.0)
+            let first = Canvas.new(100, 100)
+            t.draw_spun(mut first, text, 50.0, 50.0, 0.0, icon, .Solid(WHITE), 1.0)
+            assert ink(still) > 50
+            for i in 0..10_000 { assert ch(still.px[i], 24) - ch(first.px[i], 24) <= 1.0 && ch(first.px[i], 24) - ch(still.px[i], 24) <= 1.0 }
+            let (weight, cx, cy) = middle(first)
+            for angle in [0.7f32, 1.5707964, 3.1415927, -2.0, 40.0] {
+                let c = Canvas.new(100, 100)
+                t.draw_spun(mut c, text, 50.0, 50.0, angle, icon, .Solid(WHITE), 1.0)
+                let (w, x, y) = middle(c)
+                assert (w - weight).abs() < weight * 0.03
+                // clockwise on screen, where y points down
+                let (sin, cos) = angle.sin_cos()
+                assert (x - (cx * cos - cy * sin)).abs() < 0.2 && (y - (cx * sin + cy * cos)).abs() < 0.2
+            }
+        }
+    }
+}
+
+/// How much ink there is and where its centre is, from the middle of a 100 pixel square.
+priv fn middle(c: Canvas) -> (f32, f32, f32) {
+    let (w, x, y): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..c.px.len() {
+        let a = ch(c.px[i], 24)
+        w += a
+        x += a * ((i % 100).to_f32() + 0.5 - 50.0)
+        y += a * ((i / 100).to_f32() + 0.5 - 50.0)
+    }
+    (w, x / w, y / w)
+}
+
+/// One of everything there is to draw, at fractions of a pixel.
+priv fn draw_all(mut t: TextEngine, mut c: Canvas, d: f32, p: Path, img: Image) needs { Fonts } {
+    let accent = Paint.Accent { from: RED, via: Color { g: 200, a: 90 }, to: WHITE, area: Rect { x: d, w: 77.3, h: 9.0 } }
+    let area = Rect { x: 4.3 + d, y: 3.7 + d, w: 71.4, h: 60.9 }
+    c.fill_rect(area, Radii { tl: 13.3, tr: 4.0, br: 20.5 }, accent)
+    c.stroke_rect(area, Radii.all(11.2), 1.7, WHITE)
+    c.fill_path(p, Color { r: 90, g: 30, b: 200, a: 177 })
+    c.stroke_path(p, 1.3, Color { g: 255, a: 200 })
+    c.draw_image(img, Rect { x: 9.1 + d, y: 40.6, w: 33.3, h: 21.9 }, Radii.all(5.5), .Cover, 0.6)
+    c.draw_image(img, Rect { x: 50.0, y: 50.0, w: 7.0, h: 5.0 }, Radii {}, .Stretch, 1.0)
+    c.tint_image(img, Rect { x: 30.2, y: 5.9 + d, w: 40.7, h: 30.1 }, accent)
+    c.shadow_image(img, Rect { x: 2.2, y: 50.4 + d, w: 30.0, h: 20.0 }, 1.0, 0.7)
+    let o = TextOptions { width: .Some(60.0), max_lines: 3, align: .Center }
+    t.draw(mut c, "some 😀 wrapped text 日本", 11.6 + d, 9.3 + d, BODY, o, accent, 0.8)
+    t.draw_rotated(mut c, "turned 😀", 60.4, 3.2 + d, BODY, LINE, .Solid(WHITE), 0.9)
+    t.draw_spun(mut c, "radar", 40.4 + d, 40.9, 0.6 + d, Font { family: 2, size: 24.0 }, accent, 0.9)
+}
+
+test "painting in two clipped halves gives the very pixels of painting at once" {
+    provide { Fonts } {
+        let t = TextEngine.new(FAMILIES)
+        let img = Image { w: 7, h: 5, px: [] }
+        for i in 0..35u32 { img.px.push(scale(0xff00_0000 | (i * 456_789 & 0xff_ffff), 90 + i * 4)) }
+        for i in 0..8 {
+            let d = i.to_f32() * 0.137
+            let p = bar(35.3 + d, 17.7, 78.9 + d)
+            p.move_to(50.2 + d, 20.1); p.line_to(77.7, 44.4 + d); p.arc_to(48.8, 61.3 + d, 30.0, true); p.close()
+            let whole = Canvas.new(80, 80)
+            draw_all(mut t, mut whole, d, p, img)
+            for cut in [1.0f32, 13.0, 40.0, 41.0, 66.0] {
+                for sideways in [false, true] {
+                    let halves = Canvas.new(80, 80)
+                    halves.clip = if sideways { Rect { w: cut, h: 80.0 } } else { Rect { w: 80.0, h: cut } }
+                    draw_all(mut t, mut halves, d, p, img)
+                    halves.clip = if sideways { Rect { x: cut, w: 80.0 - cut, h: 80.0 } } else { Rect { y: cut, w: 80.0, h: 80.0 - cut } }
+                    draw_all(mut t, mut halves, d, p, img)
+                    assert halves.px == whole.px
+                }
+            }
+        }
+    }
+}

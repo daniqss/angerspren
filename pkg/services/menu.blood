@@ -1,0 +1,172 @@
+/// A com.canonical.dbusmenu client: the menu behind a tray icon.
+namespace services
+
+priv const DBUSMENU: str = "com.canonical.dbusmenu"
+priv const MENU_SIGNALS: str = "type='signal',interface='com.canonical.dbusmenu'"
+
+@derive(Copy, Eq, Show)
+pub enum Toggle { None, Check, Radio }
+
+@derive(Eq, Show)
+pub struct MenuItem {
+    pub id: i64 = 0
+    /// Without the underscores that mark keyboard mnemonics.
+    pub label: str = ""
+    pub enabled: bool = true
+    pub visible: bool = true
+    pub separator: bool = false
+    pub toggle: Toggle = .None
+    /// Checked, or neither checked nor unchecked.
+    pub checked: bool = false
+    pub icon_name: str = ""
+    /// A PNG file, when the item brings its own icon.
+    pub icon_png: Vec<u8> = []
+    /// Whether it opens a submenu, which may load its `children` only once opened.
+    pub submenu: bool = false
+    pub children: Vec<MenuItem> = []
+}
+
+/// The one open tray menu. Its layout is kept up to date for as long as it is open.
+pub struct Menu {
+    /// The tray item it belongs to.
+    pub item: str
+    /// The invisible root; what to draw is in its `children`. Empty until the app answered.
+    pub root: MenuItem
+    pub loaded: bool
+    priv dest: str
+    priv owner: str
+    priv path: str
+    /// The AboutToShow call we wait for, which lets the app fill the menu before we ask for it.
+    priv preparing: u32
+    /// The GetLayout call we wait for.
+    priv loading: u32
+    /// The layout changed again while we were loading it.
+    priv stale: bool
+}
+
+pub fn Menu.open(mut bus: Bus, item: TrayItem) -> Menu {
+    bus.conn.add_match(MENU_SIGNALS)
+    let m = Menu {
+        item: item.address.clone(), root: MenuItem {}, loaded: false, dest: item.dest.clone(), owner: item.owner.clone()
+        path: item.menu_path.clone(), preparing: 0, loading: 0, stale: false
+    }
+    m.prepare(mut bus, 0)
+    m
+}
+
+pub fn Menu.close(m: Menu, mut bus: Bus) {
+    m.event(mut bus, 0, "closed")
+    bus.conn.remove_match(MENU_SIGNALS)
+}
+
+/// Tells the app that `id` (0 for the whole menu) is about to be seen, then loads what it made of it.
+pub fn Menu.prepare(mut m: Menu, mut bus: Bus, id: i64) {
+    m.preparing = bus.conn.call(m.dest, m.path, DBUSMENU, "AboutToShow", [.I32(id.to_i32())])
+    m.event(mut bus, id, "opened")
+}
+
+pub fn Menu.event(m: Menu, mut bus: Bus, id: i64, what: str) {
+    // the time is only for focus stealing prevention, and 0 stands for now
+    bus.conn.tell(m.dest, m.path, DBUSMENU, "Event", [.I32(id.to_i32()), dbus.Value.str(what), dbus.Value.variant(.I32(0)), .U32(0)])
+}
+
+priv fn Menu.load(mut m: Menu, mut bus: Bus) {
+    m.stale = m.loading != 0
+    if m.stale { return }
+    m.loading = bus.conn.call(m.dest, m.path, DBUSMENU, "GetLayout", [.I32(0), .I32(-1), dbus.Value.strs([])])
+}
+
+pub fn Menu.handle(mut m: Menu, mut bus: Bus, msg: dbus.Message) {
+    if msg.reply_to != 0 && msg.reply_to == m.preparing {
+        // many apps don't implement AboutToShow, so an error is no reason to stop
+        m.preparing = 0
+        m.load(mut bus)
+    } else if msg.reply_to != 0 && msg.reply_to == m.loading {
+        m.loading = 0
+        if msg.kind is .Reply && msg.arg(1) is .Some(layout) {
+            m.root = parse_item(layout)
+            m.loaded = true
+            bus.raise(.MenuChanged)
+        }
+        if m.stale { m.load(mut bus) }
+    } else if msg.sender != m.owner || msg.path != m.path {
+        return
+    } else if msg.is_signal(DBUSMENU, "LayoutUpdated") {
+        m.load(mut bus)
+    } else if msg.is_signal(DBUSMENU, "ItemsPropertiesUpdated") {
+        for i in 0..count(msg, 0) {
+            let .Some(change) = nth(msg, 0, i) else { continue }
+            let .Some(props) = change.at(1) else { continue }
+            change_item(mut m.root, change.i64_at(0), props)
+        }
+        for i in 0..count(msg, 1) {
+            let .Some(change) = nth(msg, 1, i) else { continue }
+            let .Some(names) = change.at(1) else { continue }
+            change_item(mut m.root, change.i64_at(0), defaults(names.to_strs()))
+        }
+        bus.raise(.MenuChanged)
+    }
+}
+
+priv fn count(m: dbus.Message, arg: u64) -> u64 { if m.arg(arg) is .Some(v) { v.len() } else { 0 } }
+priv fn nth(m: dbus.Message, arg: u64, i: u64) -> Option<dbus.Value> {
+    if m.arg(arg) is .Some(v) && v.at(i) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+/// `(ia{sv}av)`: an item, its properties and its children. The decoder already bounds the depth.
+priv fn parse_item(v: dbus.Value) -> MenuItem {
+    let item = MenuItem { id: v.i64_at(0) }
+    if v.at(1) is .Some(props) { apply(mut item, props) }
+    if v.at(2) is .Some(children) {
+        for i in 0..children.len() { if children.at(i) is .Some(c) { item.children.push(parse_item(c)) } }
+    }
+    item
+}
+
+priv fn change_item(mut item: MenuItem, id: i64, props: dbus.Value) {
+    if item.id == id { apply(mut item, props) }
+    for child in mut item.children { change_item(mut child, id, props) }
+}
+
+/// The value each removed property falls back to.
+priv fn defaults(names: Vec<str>) -> dbus.Value {
+    let props: Vec<(str, dbus.Value)> = []
+    for name in names {
+        let value: dbus.Value = match name {
+            "enabled" | "visible" => .Bool(true)
+            "toggle-state" => .I32(0)
+            "icon-data" => .Bytes([])
+            _ => dbus.Value.str("")
+        }
+        props.push((name.clone(), value))
+    }
+    dbus.Value.props(props)
+}
+
+priv fn apply(mut item: MenuItem, props: dbus.Value) {
+    if props.get("label") is .Some(v) { item.label = plain_label(v.text()) }
+    set_flag(mut item.enabled, props, "enabled")
+    set_flag(mut item.visible, props, "visible")
+    set_text(mut item.icon_name, props, "icon-name")
+    if props.get("type") is .Some(v) { item.separator = v.text() == "separator" }
+    if props.get("children-display") is .Some(v) { item.submenu = v.text() == "submenu" }
+    if props.get("toggle-state") is .Some(v) { item.checked = v.int() != 0 }
+    if props.get("icon-data") is .Some(v) { item.icon_png = v.as_bytes().to_vec() }
+    if props.get("toggle-type") is .Some(v) {
+        item.toggle = match v.text() { "checkmark" => .Check, "radio" => .Radio, _ => .None }
+    }
+}
+
+/// `label` without mnemonics: an underscore marks the character after it, two are a real one.
+pub fn plain_label(label: str) -> str {
+    let src = std.bytes.of_str(label)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < src.len() {
+        if src[at] == '_' && at + 1 < src.len() { at += 1 }
+        out.push_byte(src[at])
+        at += 1
+    }
+    // dropping whole ASCII characters keeps UTF-8 intact
+    out.to_str() ?? ""
+}

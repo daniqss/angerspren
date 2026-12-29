@@ -1,0 +1,171 @@
+/// The two hubs the event loop talks to, and what every service shares.
+///
+/// Each service has the same methods for its hub, which nobody else needs to call: `new`; `start` to
+/// ask for signals and `load` to ask for the state; `clear` when the daemon went away; `handle` for
+/// replies and signals; and `serve` for calls, answering whether it took the call.
+namespace services
+
+/// Something the UI may want to redraw or react to; the state itself is in the hub.
+@derive(Eq, Show)
+pub enum Event {
+    NotificationAdded { id: u32 }
+    /// An app replaced the content of one that is still shown.
+    NotificationReplaced { id: u32 }
+    NotificationClosed { id: u32 }
+    /// Tray items came, went or look different.
+    TrayChanged
+    /// The open tray menu loaded, changed or closed.
+    MenuChanged
+    /// The followed player appeared, disappeared or changed anything.
+    PlayerChanged
+    /// The followed player moved on to another song.
+    TrackChanged
+    PowerChanged
+    /// The battery passed a level worth a critical notification.
+    BatteryLow { title: str, body: str }
+    NetworkChanged
+    BluetoothChanged
+}
+
+/// A connection and the events its services raised.
+pub struct Bus {
+    pub conn: dbus.Conn
+    priv events: Vec<Event>
+}
+
+pub fn Bus.new(uid: u32) -> Bus { Bus { conn: dbus.Conn.new(uid), events: [] } }
+
+/// Queues `event` once: ten changes in one read are one redraw.
+pub fn Bus.raise(mut b: Bus, move event: Event) { if !b.events.contains(event) { b.events.push(event) } }
+
+priv const OWNER_CHANGES: str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+
+/// The bus name `m` says changed hands and its new owner, `""` when it has none.
+priv fn owner_change(m: dbus.Message) -> Option<(str, str)> {
+    if m.sender == dbus.BUS && m.is_signal(dbus.BUS, "NameOwnerChanged") { .Some((m.str_at(0), m.str_at(2))) } else { .None }
+}
+
+/// The interface and the properties in a `PropertiesChanged` signal.
+priv fn property_change(m: dbus.Message) -> Option<(str, dbus.Value)> {
+    if !m.is_signal(dbus.PROPERTIES, "PropertiesChanged") { return .None }
+    let .Some(props) = m.arg(1) else { return .None }
+    .Some((m.str_at(0), props.to_owned()))
+}
+
+/// The answer to a call that asked for one value, nothing when it failed.
+priv fn answer(m: dbus.Message) -> dbus.Value {
+    if m.kind is .Reply && m.arg(0) is .Some(v) { v.to_owned() } else { dbus.Value.props([]) }
+}
+
+// These leave the old value alone when `props` doesn't mention `key`, as partial updates need.
+priv fn set_text(mut to: str, props: dbus.Value, key: str) { if props.get(key) is .Some(v) { to = v.text() } }
+priv fn set_flag(mut to: bool, props: dbus.Value, key: str) { if props.get(key) is .Some(v) { to = v.as_bool() ?? false } }
+priv fn set_int(mut to: i64, props: dbus.Value, key: str) { if props.get(key) is .Some(v) { to = v.int() } }
+
+/// Everything on the user's bus: notifications, the tray and media players.
+///
+/// The loop passes what it reads to `receive`, handles `next_event` until it is empty, and sends
+/// `bus.conn.tx`. When the socket closes or `bus.conn.failed` is set it connects again and calls
+/// `restart`. UI actions are methods of the services, which queue on the same bus:
+/// `s.notifications.dismiss(mut s.bus, id)`.
+pub struct Session {
+    pub bus: Bus
+    pub notifications: Notifications
+    pub tray: Tray
+    pub players: Players
+}
+
+/// `player` picks the media player to follow: the first whose name contains it.
+pub fn Session.new(uid: u32, player: str) -> Session {
+    let s = Session { bus: Bus.new(uid), notifications: Notifications.new(), tray: Tray.new(), players: Players.new(player) }
+    s.start()
+    s
+}
+
+/// Starts over on a new connection. Notifications on screen stay; the rest is asked again.
+pub fn Session.restart(mut s: Session, uid: u32) {
+    s.bus = Bus.new(uid)
+    s.tray = Tray.new()
+    s.players = Players.new(s.players.filter)
+    s.bus.raise(.TrayChanged)
+    s.bus.raise(.MenuChanged)
+    s.bus.raise(.PlayerChanged)
+    s.start()
+}
+
+priv fn Session.start(mut s: Session) {
+    s.bus.conn.add_match(OWNER_CHANGES)
+    s.notifications.start(mut s.bus)
+    s.tray.start(mut s.bus)
+    s.players.start(mut s.bus)
+}
+
+pub fn Session.receive(mut s: Session, bytes: [u8]) {
+    s.bus.conn.receive(bytes)
+    while s.bus.conn.next_message() is .Some(m) {
+        if m.kind is .Call {
+            if !s.notifications.serve(mut s.bus, m) && !s.tray.serve(mut s.bus, m) { refuse(mut s.bus, m) }
+        } else {
+            s.tray.handle(mut s.bus, m)
+            s.players.handle(mut s.bus, m)
+        }
+    }
+}
+
+pub fn Session.next_event(mut s: Session) -> Option<Event> { s.bus.events.try_remove(0) }
+
+/// Everything on the system bus: batteries, the network and bluetooth. Used like `Session`.
+pub struct System {
+    pub bus: Bus
+    pub power: Power
+    pub network: Network
+    pub bluetooth: Bluetooth
+}
+
+pub fn System.new(uid: u32) -> System {
+    let s = System { bus: Bus.new(uid), power: Power.new(), network: Network.new(), bluetooth: Bluetooth.new() }
+    s.start()
+    s
+}
+
+/// Starts over on a new connection.
+pub fn System.restart(mut s: System, uid: u32) {
+    s.bus = Bus.new(uid)
+    s.power.clear(mut s.bus)
+    s.network.clear(mut s.bus)
+    s.bluetooth.clear(mut s.bus)
+    s.start()
+}
+
+priv fn System.start(mut s: System) {
+    for name in [UPOWER, NM, BLUEZ] { s.bus.conn.add_match("$OWNER_CHANGES,arg0='$name'") }
+    s.power.start(mut s.bus)
+    s.network.start(mut s.bus)
+    s.bluetooth.start(mut s.bus)
+}
+
+pub fn System.receive(mut s: System, bytes: [u8]) {
+    s.bus.conn.receive(bytes)
+    while s.bus.conn.next_message() is .Some(m) {
+        if m.kind is .Call {
+            if !s.bluetooth.serve(mut s.bus, m) { refuse(mut s.bus, m) }
+            continue
+        }
+        if owner_change(m) is .Some((name, owner)) {
+            // a daemon that restarted has forgotten its objects and we have to ask again
+            if name == UPOWER { s.power.clear(mut s.bus); if owner != "" { s.power.load(mut s.bus) } }
+            if name == NM { s.network.clear(mut s.bus); if owner != "" { s.network.load(mut s.bus) } }
+            if name == BLUEZ { s.bluetooth.clear(mut s.bus); if owner != "" { s.bluetooth.load(mut s.bus) } }
+            continue
+        }
+        s.power.handle(mut s.bus, m)
+        s.network.handle(mut s.bus, m)
+        s.bluetooth.handle(mut s.bus, m)
+    }
+}
+
+pub fn System.next_event(mut s: System) -> Option<Event> { s.bus.events.try_remove(0) }
+
+priv fn refuse(mut b: Bus, call: dbus.Message) {
+    b.conn.reply_error(call, "org.freedesktop.DBus.Error.UnknownMethod", "no such method")
+}

@@ -1,0 +1,63 @@
+/// Decoding pictures in a process of its own: the shell doesn't wait for it, and what a decoder needs,
+/// or breaks, goes when it ends.
+namespace shell
+
+/// Our own program, running `paint_file`. It puts pictures of the size asked for into `fd`, which has
+/// room for two, and says where on `child.out`: a byte 0 or 1. A still picture is one of those and the
+/// end; an animation goes on, always into the place that isn't being shown.
+pub struct Painter { pub child: sys.Child, pub fd: i32 }
+
+/// Starts on `path`, to cover `w` by `h` pixels. What is transparent shows `background`.
+pub fn Painter.start(path: str, w: u32, h: u32, background: u32) -> Option<Painter> needs { sys.Host } {
+    // two of the size; pages nobody writes take no memory
+    let fd = (try sys.memfd("angerspren-picture", w.to_u64() * h.to_u64() * 8)).ok()?
+    // this file is still the running version after an update
+    let argv = ["/proc/self/exe", "paint", path.clone(), "$w", "$h", "$background"]
+    let .Some(child) = sys.spawn(argv, "", capture: true, stdin: fd) else { sys.close(fd); return .None }
+    .Some(Painter { child, fd })
+}
+
+/// The process's side. Returns its exit status; the shell reports failures.
+pub fn paint_file(args: [str]) -> u8 needs { sys.Host, wayland.Pixels, std.sys.Fs, std.sys.Stdio } {
+    let number = [std.num.parse_u64(a) ?? 0 for a in args[1..4]]
+    let (w, h, background) = (number[0].to_u32(), number[1].to_u32(), number[2].to_u32())
+    let count = number[0] * number[1]
+    let .Some(film) = paint.Animation.open(read_file(args[0]) ?? { return 1 }, w, h, .Cover) else {
+        let .Ok(image) = paint.decode_image(read_file(args[0]) ?? { return 1 }, w, h, .Cover) else { return 1 }
+        return if show(image.px, background, count, 0) { 0 } else { 1 }
+    }
+    let place: u8 = 0
+    let due = now_ms()
+    loop {
+        let .Some(stay) = film.next() else { return 0 }
+        sleep_until(due)
+        if !show(film.frame.px, background, count, place) { return 1 }
+        place = 1 - place
+        // one that takes longer to decode than it stays makes the film slow, not hurried later
+        due = std.num.max(due + stay.to_u64(), now_ms())
+    }
+}
+
+priv fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { (try std.sys.Fs.read(path)).ok() }
+
+priv fn sleep_until(due: u64) needs { sys.Host } {
+    let none: Vec<sys.Poll> = []
+    while now_ms() < due { sys.poll(mut none, std.num.min(due - now_ms(), 60000).to_i32()) }
+}
+
+/// Hands over a picture; false when nobody wants it anymore.
+priv fn show(px: [u32], background: u32, count: u64, place: u8) -> bool needs { wayland.Pixels, std.sys.Stdio } {
+    if px.len() != count { return false }
+    let solid = [flat(p, background) for p in px]
+    (try wayland.store_pixels(0, solid, place.to_u64() * count)).is_ok() && (try std.sys.Stdio.write_out([place])).is_ok()
+}
+
+/// Premultiplied `p` over an opaque color.
+@inline(always) @overflow(wrap)
+priv fn flat(p: u32, background: u32) -> u32 {
+    let left = 256 - (p >> 24)
+    if left == 1 { return p }
+    let low = ((background & 0xff00ff) * left >> 8) & 0xff00ff
+    let high = ((background >> 8) & 0xff00ff) * left & 0xff00ff00
+    (p + (low | high)) | 0xff000000
+}

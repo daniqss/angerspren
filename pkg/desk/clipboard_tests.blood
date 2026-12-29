@@ -1,0 +1,56 @@
+namespace desk
+
+priv const HISTORY: str = "12\thello\tworld\n11\t[[ binary data 52 KiB png 800x600 ]]\nnoise\n\tno id\n../9\tpath\n10\t[[ binary data 3 MiB jpeg 10x10 ]]\n9\t[[ binary data 1 B pdf ]]\n"
+
+test "the history is read with its images told apart" {
+    let clips = parse_clips(HISTORY)
+    assert clips.map { c => c.id.clone() } == ["12", "11", "10", "9"]
+    assert clips.map { c => c.ext.clone() } == ["", "png", "jpg", ""]
+    assert clips[0].text == "hello\tworld" && !clips[0].is_image() && clips[1].is_image()
+    assert clips[1].image_details() == "52 KiB png 800x600"
+    assert clips[0].matches("O WOR") == false && clips[0].matches("HELLO") && clips[1].matches("")
+}
+
+test "bytes that aren't text don't lose the entry" {
+    let clips = parse_clips(b"7\ta\xff\x00b\n")
+    assert clips.len() == 1 && clips[0].text == "a\u{fffd}\u{0}b"
+    // the odd bytes never reach a command line
+    assert clips[0].copy_argv()[4] == "7\t" && clips[0].delete_argv()[4] == "7\t"
+}
+
+test "an image is decoded into our cache under its real extension" {
+    let clip = parse_clips(HISTORY)[1].clone()
+    let argv = clip.decode_argv(home())
+    assert argv[0] == "sh" && argv[1] == "-c" && argv[4] == "11\t"
+    assert argv[5] == "/home/u/.cache/angerspren/clipboard/clipboard-11.png"
+}
+
+test "ctrl+click marks like a file manager, and marked images are dragged together" {
+    let clips = parse_clips(HISTORY)
+    let d = home()
+    let m = Marks {}
+    m.toggle(clips[1], .Some("12"))
+    assert m.ids == ["12", "11"]
+    m.toggle(clips[2], .Some("12"))
+    m.toggle(clips[0], .None)
+    assert m.ids == ["11", "10"]
+    let both = "file:///home/u/.cache/angerspren/clipboard/clipboard-11.png\r\nfile:///home/u/.cache/angerspren/clipboard/clipboard-10.jpg\r\n"
+    assert m.drag_uris(clips, clips[2], d) == both
+    m.toggle(clips[1], .None)
+    assert m.drag_uris(clips, clips[1], d) == "file:///home/u/.cache/angerspren/clipboard/clipboard-11.png\r\n"
+    let alone = Marks {}
+    alone.toggle(clips[1], .Some("11"))
+    assert alone.ids == ["11"]
+}
+
+test "random history never traps" {
+    verify.property(seed: 10, trials: 300) { mut t =>
+        let bytes = std.bytes.of_str(["", "1\t", "1\t[[ binary data ", "1\t[[ binary data png ]]"][t.pick(4)])
+        bytes.push_bytes(t.bytes(30))
+        for c in parse_clips(bytes) {
+            let _ = c.image_details()
+            if c.id.contains("/") { return false }
+        }
+        true
+    }
+}

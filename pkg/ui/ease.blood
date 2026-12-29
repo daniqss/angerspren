@@ -1,0 +1,39 @@
+/// Easing curves exactly as Qt defines them, and the interpolations built on them.
+namespace ui
+
+@derive(Copy, Eq, Show)
+pub enum Easing { Linear, OutCubic, InCubic, InOutCubic, InOutQuad, InOutSine }
+
+/// How far along a movement is when `t` of its time has passed. Both run from 0 to 1.
+pub fn Easing.at(e: Easing, t: f32) -> f32 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let u = t * 2.0
+    match e {
+        .Linear => t
+        .InCubic => t * t * t
+        .OutCubic => { let r = t - 1.0; r * r * r + 1.0 }
+        .InOutCubic => if u < 1.0 { 0.5 * u * u * u } else { let r = u - 2.0; 0.5 * (r * r * r + 2.0) }
+        .InOutQuad => if u < 1.0 { u * u / 2.0 } else { let r = u - 1.0; -0.5 * (r * (r - 2.0) - 1.0) }
+        .InOutSine => -0.5 * ((t * PI).cos() - 1.0)
+    }
+}
+
+priv const PI: f32 = 3.14159265
+
+/// Eased progress of something that began at `start` and takes `duration`, both in ms.
+pub fn progress(start: u64, duration: u64, now: u64, easing: Easing) -> f32 {
+    if now <= start { return if duration == 0 { 1.0 } else { 0.0 } }
+    let spent = now - start
+    if spent >= duration { return 1.0 }
+    easing.at((spent.to_f64() / duration.to_f64()).to_f32())
+}
+
+/// Exactly `b` at 1.
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 { if t >= 1.0 { b } else { a + (b - a) * t } }
+
+priv fn lerp_byte(a: u8, b: u8, t: f32) -> u8 { (lerp(a.to_f32(), b.to_f32(), t) + 0.5).to_u8() }
+
+pub fn mix_color(a: paint.Color, b: paint.Color, t: f32) -> paint.Color {
+    paint.Color { r: lerp_byte(a.r, b.r, t), g: lerp_byte(a.g, b.g, t), b: lerp_byte(a.b, b.b, t), a: lerp_byte(a.a, b.a, t) }
+}

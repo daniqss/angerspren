@@ -1,0 +1,127 @@
+/// Notification cards at the top of the screen.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum ToastsMsg { Enter { id: u32 }, Leave { id: u32 }, Dismiss { id: u32 } }
+
+pub struct Toasts {
+    /// in the order they came, the oldest on top
+    pub shown: Vec<Toast> = []
+    /// the last tick
+    priv seen: u64 = 0
+}
+
+/// A card and the time it has left.
+pub struct Toast {
+    pub id: u32
+    pub countdown: ui.Countdown
+    /// names the picture sent along, which is too big to hash for every frame
+    priv picture: str = ""
+}
+
+priv const SPACING: f32 = 10.0
+priv const PICTURE: f32 = 48.0
+/// More text than the tallest screen has room for. Bodies come from anybody and can be megabytes.
+priv const MOST_BYTES: u64 = 8192
+priv const MOST_LINES: u32 = 200
+/// Pixels the countdown runs through, and how often it's worth looking at one.
+priv const TRACK: u64 = 318
+priv const FRAME_MS: u64 = 16
+
+pub fn App.update_toasts(mut a: App, move msg: ToastsMsg, info: ui.Info, now: u64) {
+    match msg {
+        .Enter(id) => for t in mut a.toasts.shown { if t.id == id { t.countdown.pause(now) } }
+        .Leave(id) => for t in mut a.toasts.shown { if t.id == id { t.countdown.resume(now) } }
+        .Dismiss(id) => { a.session.notifications.dismiss(mut a.session.bus, id); a.sync_toasts(now) }
+    }
+}
+
+/// Notifications came, changed or went. One that is replaced keeps its place and its time, as in mandra.
+pub fn App.sync_toasts(mut a: App, now: u64) {
+    let left: Vec<Toast> = []
+    for n in a.session.notifications.list {
+        let countdown = match a.toasts.shown.find_index({ t => t.id == n.id }) {
+            .Some(i) => a.toasts.shown[i].countdown
+            .None => ui.Countdown.new(n.duration().to_u64(), now)
+        }
+        let picture = if n.image is .Some(p) { "${std.hash.fnv1a(p.rgba)}" } else { "" }
+        left.push(Toast { id: n.id, countdown, picture })
+    }
+    a.toasts.shown = move left
+}
+
+/// When a card is over or its bar gets a pixel shorter. All cards share one beat, so that many of them
+/// don't wake the shell more often than one.
+pub fn Toasts.deadline(t: Toasts) -> Option<u64> {
+    let next: Option<u64> = .None
+    for one in t.shown {
+        let .Some(end) = one.countdown.deadline() else { continue }
+        if end <= t.seen { return .Some(end) }
+        let pixels = (end - t.seen) * TRACK / one.countdown.duration
+        let shorter = end - pixels * one.countdown.duration / TRACK
+        if shorter <= t.seen { shorter += one.countdown.duration / TRACK + 1 }
+        next = earliest(next, .Some((shorter + FRAME_MS - 1) / FRAME_MS * FRAME_MS))
+    }
+    next
+}
+
+pub fn App.tick_toasts(mut a: App, now: u64) {
+    a.toasts.seen = now
+    let over = [t.id for t in a.toasts.shown if !t.countdown.paused() && t.countdown.done(now)]
+    if over.is_empty() { return }
+    for id in over { a.session.notifications.expire(mut a.session.bus, id) }
+    a.sync_toasts(now)
+}
+
+pub fn draw_toasts(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    // hundreds may come at once, but only so many fit
+    let most = (v.height() / (2.0 * ui.kit.sizes.POPUP_PADDING + SPACING)).to_u64() + 1
+    v.col("cards", ui.Box { w: .Fill, gap: SPACING, float: .Some(ui.Float { y: ui.kit.sizes.POPUP_MARGIN }) }) { mut v =>
+        for t in a.toasts.shown[0..std.num.min(a.toasts.shown.len(), most)] {
+            if a.session.notifications.find(t.id) is .Some(n) { card(mut v, a, t, n, mut art, scale) }
+        }
+    }
+}
+
+priv fn card(mut v: ui.View<Msg>, a: App, toast: Toast, n: services.Notification, mut art: Art, scale: f32) {
+    let t = a.theme
+    let box = ui.Box {
+        w: .Fill, bg: .Color(t.background), radius: paint.Radii.all(ui.kit.sizes.RADIUS)
+        border: ui.kit.sizes.BORDER, border_color: t.outline_variant, cursor: .Hand
+    }
+    v.stack("${toast.id}", box) { mut v =>
+        // whole pixels, the last one until its time is over, as `Toasts.deadline` counts them
+        let left = (toast.countdown.remaining(v.now()) * TRACK.to_f32() - 0.0005).ceil() / TRACK.to_f32()
+        ui.kit.countdown_bar(mut v, left, t.primary)
+        v.row("", ui.Box { w: .Fill, pad: ui.Insets.all(ui.kit.sizes.POPUP_PADDING), gap: 12.0 }) { mut v =>
+            if picture(a, toast, n, mut art, (PICTURE * scale).round().to_u32()) is .Some(id) {
+                v.image(id, ui.Picture { w: .Px(PICTURE), h: .Px(PICTURE), fit: .Cover, radius: paint.Radii.all(ui.kit.sizes.RADIUS_SMALL), own: .Start })
+            }
+            v.col("", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text(short(n.summary), ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, weight: 600, color: .Color(t.on_surface), w: .Fill })
+                if !n.body.is_empty() {
+                    v.text(short(n.body), ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface_variant), w: .Fill, lines: MOST_LINES })
+                }
+            }
+        }
+    }
+    v.on_click(.Toasts(.Dismiss(toast.id)))
+    v.on_enter(.Toasts(.Enter(toast.id)))
+    v.on_leave(.Toasts(.Leave(toast.id)))
+}
+
+/// The start of a text, as much as could be seen.
+priv fn short(text: view str) -> view str { text[0..text.floor_char_boundary(std.num.min(text.len(), MOST_BYTES))] }
+
+/// The picture sent along, else an icon. `.None` leaves no room for one.
+priv fn picture(a: App, toast: Toast, n: services.Notification, mut art: Art, px: u32) -> Option<ui.ImageId> {
+    if n.image is .Some(p) { return .Some(art.named_pixels(toast.picture, p, px, .Cover)) }
+    icon_file(a, n, px).map { move file => art.file(file, px, .Cover) }
+}
+
+/// The first icon that can be found. Apps often leave it out but name their desktop entry.
+priv fn icon_file(a: App, n: services.Notification, px: u32) -> Option<str> {
+    if a.icons.path(n.image_path, "", px) is .Some(file) { return .Some(file) }
+    if a.icons.path(n.app_icon, "", px) is .Some(file) { return .Some(file) }
+    a.icons.for_window(a.apps, n.desktop_entry, "", "", px)
+}

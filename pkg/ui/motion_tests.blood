@@ -1,0 +1,202 @@
+namespace ui
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.0005 }
+
+test "easings match Qt's curves" {
+    // QEasingCurve::valueForProgress at 0.1, 0.25, 0.5, 0.75 and 0.9
+    let at = [0.1f32, 0.25, 0.5, 0.75, 0.9]
+    let table: [(Easing, [f32; 5]); 6] = [
+        (.Linear, [0.1, 0.25, 0.5, 0.75, 0.9])
+        (.InCubic, [0.001, 0.015625, 0.125, 0.421875, 0.729])
+        (.OutCubic, [0.271, 0.578125, 0.875, 0.984375, 0.999])
+        (.InOutCubic, [0.004, 0.0625, 0.5, 0.9375, 0.996])
+        (.InOutQuad, [0.02, 0.125, 0.5, 0.875, 0.98])
+        (.InOutSine, [0.0244717, 0.1464466, 0.5, 0.8535534, 0.9755283])
+    ]
+    for (easing, want) in table {
+        for i in 0..5u64 { assert near(easing.at(at[i]), want[i]) }
+        assert easing.at(0.0) == 0.0 && easing.at(1.0) == 1.0
+        assert easing.at(-3.0) == 0.0 && easing.at(9.0) == 1.0 && easing.at(std.f32.NAN) == 0.0
+    }
+}
+
+test "a reveal decelerates in, accelerates out, and turns around where it is" {
+    let r = Reveal.new()
+    assert !r.active(0) && !r.moving(0)
+    r.set(true, 1000)
+    assert near(r.progress(1140), 0.875) && r.active(1140) && r.moving(1140)
+    r.set(false, 1140)
+    assert near(r.progress(1140), 0.875)
+    // InCubic from 0.875, half way
+    assert near(r.progress(1280), 0.875 * 0.875)
+    assert r.active(1419) && !r.active(1420) && !r.moving(1420)
+}
+
+test "a slide is off its edge when hidden and fades faster than it moves" {
+    let r = Reveal.new()
+    assert r.slide(0, .Left, 41.0) == Slide { dx: -41.0, opacity: 0.0 }
+    r.set(true, 0)
+    let s = r.slide(140, .Bottom, 80.0)
+    assert s == Slide { dy: 10.0, opacity: 1.0 }
+    assert r.slide(280, .Top, 80.0) == Slide {}
+}
+
+test "a morph fades out, resizes, fades in" {
+    let m = Morph { duration: 1000 }
+    m.go(2, 0)
+    assert m.opacity(0, 0) == 1.0 && m.opacity(2, 0) == 0.0 && m.opacity(7, 0) == 0.0
+    // progress 0.5: both pages are gone
+    assert m.opacity(0, 500) == 0.0 && m.opacity(2, 500) == 0.0
+    assert m.between(100.0, 200.0, 500) == 150.0
+    // progress 0.9375
+    assert near(m.opacity(2, 750), 0.2375 / 0.3)
+    assert m.opacity(2, 1000) == 1.0 && m.leaving(1000) == 2 && m.between(100.0, 200.0, 1000) == 200.0
+}
+
+test "switching again mid morph starts from what is on screen" {
+    let early = Morph { duration: 1000 }
+    early.go(1, 0)
+    early.go(2, 300)
+    assert early.leaving(300) == 0
+    let late = Morph { duration: 1000 }
+    late.go(1, 0)
+    late.go(2, 700)
+    assert late.leaving(700) == 1
+    late.finish()
+    assert !late.moving(701) && late.opacity(2, 701) == 1.0
+}
+
+test "a countdown stands still while paused" {
+    let c = Countdown.new(1000, 0)
+    assert c.deadline() == .Some(1000)
+    c.pause(400)
+    c.pause(500)
+    assert near(c.remaining(9000), 0.6) && c.deadline() == .None && c.paused()
+    c.resume(2000)
+    c.resume(2100)
+    assert c.deadline() == .Some(2600) && !c.done(2599) && c.done(2600)
+    assert c.remaining(2600) == 0.0 && c.remaining(std.u64.MAX) == 0.0
+    assert Countdown.new(0, 5).done(5)
+}
+
+// ---- models: the clock ticks in quarters of a movement, and the user acts at any tick, a few times
+
+fn broken_law(why: str) -> verify.FailureId { verify.FailureId.invariant("motion", .Custom(why.clone())) }
+
+/// `jumped` is set when an action itself changed what's on screen.
+@derive(Copy, Eq, Hash)
+struct RevealState { r: Reveal, now: u64, left: u8, jumped: bool }
+
+@derive(Copy, Eq, Show)
+enum RevealAct { Show, Hide, Tick }
+
+@derive(Copy)
+struct RevealModel {}
+
+impl verify.Model<RevealState, RevealAct> for RevealModel {
+    fn init(_m: Self, mut out: Vec<RevealState>) { out.push(RevealState { r: Reveal { duration: 4 }, now: 0, left: 5, jumped: false }) }
+    fn actions(_m: Self, s: RevealState, mut out: Vec<RevealAct>) {
+        if s.r.moving(s.now) { out.push(.Tick) }
+        if s.left > 0 { out.push(.Show); out.push(.Hide) }
+    }
+    fn step(_m: Self, s: RevealState, a: RevealAct) -> Option<RevealState> {
+        let next = s
+        if a == .Tick { next.now += 1; next.jumped = false; return .Some(next) }
+        next.left -= 1
+        next.r.set(a == .Show, s.now)
+        next.jumped = next.r.progress(s.now) != s.r.progress(s.now)
+        .Some(next)
+    }
+    fn check(_m: Self, s: RevealState, mut broken: Vec<verify.FailureId>) {
+        let p = s.r.progress(s.now)
+        let target: f32 = if s.r.shown { 1.0 } else { 0.0 }
+        if !(p >= 0.0 && p <= 1.0) { broken.push(broken_law("progress leaves 0..=1")) }
+        if s.r.active(s.now) != (s.r.shown || p > 0.0) { broken.push(broken_law("active isn't shown or visible")) }
+        if !s.r.moving(s.now) && p != target { broken.push(broken_law("stopped before the end")) }
+        if s.r.moving(s.now + 4) || s.r.progress(s.now + 4) != target { broken.push(broken_law("stuck")) }
+        if s.jumped { broken.push(broken_law("turning around jumps")) }
+    }
+}
+
+test "a reveal always ends where it should, whenever it's turned around" {
+    let _ = verify.spec<RevealModel, RevealState, RevealAct>(RevealModel {}).explore(name: "reveal")
+}
+
+@derive(Copy, Eq, Hash)
+struct MorphState { m: Morph, now: u64, left: u8 }
+
+@derive(Copy, Eq, Show)
+enum MorphAct { Go { page: u32 }, Finish, Tick }
+
+@derive(Copy)
+struct MorphModel {}
+
+impl verify.Model<MorphState, MorphAct> for MorphModel {
+    fn init(_m: Self, mut out: Vec<MorphState>) { out.push(MorphState { m: Morph { duration: 8 }, now: 0, left: 4 }) }
+    fn actions(_m: Self, s: MorphState, mut out: Vec<MorphAct>) {
+        if s.m.moving(s.now) { out.push(.Tick) }
+        if s.left > 0 { for page in 0..3u32 { out.push(.Go(page)) }; out.push(.Finish) }
+    }
+    fn step(_m: Self, s: MorphState, a: MorphAct) -> Option<MorphState> {
+        let next = s
+        match a {
+            .Tick => next.now += 1
+            .Go(page) => { next.left -= 1; next.m.go(page, s.now) }
+            .Finish => { next.left -= 1; next.m.finish() }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: MorphState, mut broken: Vec<verify.FailureId>) {
+        let seen: u64 = 0
+        for page in 0..3u32 {
+            let o = s.m.opacity(page, s.now)
+            if !(o >= 0.0 && o <= 1.0) { broken.push(broken_law("opacity leaves 0..=1")) }
+            if o > 0.0 { seen += 1 }
+        }
+        if seen > 1 { broken.push(broken_law("two pages at once")) }
+        if !s.m.moving(s.now) && (s.m.opacity(s.m.page, s.now) != 1.0 || s.m.progress(s.now) != 1.0) { broken.push(broken_law("stopped before the end")) }
+        if s.m.moving(s.now + 8) { broken.push(broken_law("stuck")) }
+        if s.m.moving(s.now) && s.m.leaving(s.now) == s.m.page { broken.push(broken_law("morphs a page into itself")) }
+    }
+}
+
+test "a morph always ends on the page asked for last and never shows two" {
+    let _ = verify.spec<MorphModel, MorphState, MorphAct>(MorphModel {}).explore(name: "morph")
+}
+
+/// `ran` counts the ticks it wasn't paused.
+@derive(Copy, Eq, Hash)
+struct CountState { c: Countdown, now: u64, ran: u64, left: u8 }
+
+@derive(Copy, Eq, Show)
+enum CountAct { Pause, Resume, Tick }
+
+@derive(Copy)
+struct CountModel {}
+
+impl verify.Model<CountState, CountAct> for CountModel {
+    fn init(_m: Self, mut out: Vec<CountState>) { out.push(CountState { c: Countdown.new(5, 0), now: 0, ran: 0, left: 5 }) }
+    fn actions(_m: Self, s: CountState, mut out: Vec<CountAct>) {
+        if s.now < 12 { out.push(.Tick) }
+        if s.left > 0 { out.push(.Pause); out.push(.Resume) }
+    }
+    fn step(_m: Self, s: CountState, a: CountAct) -> Option<CountState> {
+        let next = s
+        match a {
+            .Tick => { next.now += 1; if !s.c.paused() { next.ran = std.num.min(s.ran + 1, 5) } }
+            .Pause => { next.left -= 1; next.c.pause(s.now) }
+            .Resume => { next.left -= 1; next.c.resume(s.now) }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: CountState, mut broken: Vec<verify.FailureId>) {
+        if s.c.done(s.now) != (s.ran == 5) { broken.push(broken_law("over at the wrong time")) }
+        if (s.c.remaining(s.now) - (5 - s.ran).to_f32() / 5.0).abs() > 0.0001 { broken.push(broken_law("remaining is wrong")) }
+        if s.c.deadline() is .Some(at) && (s.c.done(at) == false || (at > s.now && s.c.done(at - 1))) { broken.push(broken_law("the deadline is wrong")) }
+        if s.c.deadline() is .None && !s.c.paused() { broken.push(broken_law("stuck")) }
+    }
+}
+
+test "a countdown is over after exactly its duration of not being paused" {
+    let _ = verify.spec<CountModel, CountState, CountAct>(CountModel {}).explore(name: "countdown")
+}

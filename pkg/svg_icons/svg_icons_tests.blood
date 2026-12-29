@@ -1,0 +1,125 @@
+namespace svg_icons
+
+/// Draws `body` inside a 10 by 10 `<svg>` at 10 pixels a side.
+priv fn drawn(body: str) -> Vec<u32> {
+    let file = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\">$body</svg>"
+    let .Some(d) = Doc.parse(std.bytes.of_str(file)) else { return [] }
+    d.render(10, 10)
+}
+
+priv fn at(px: Vec<u32>, x: u64, y: u64) -> u32 { px[y * 10 + x] }
+
+priv const RED: u32 = 0xffff_0000
+priv const BLUE: u32 = 0xff00_00ff
+
+test "shapes, groups and transforms land where they should" {
+    let px = drawn("<g transform='translate(2 3)'><rect width='4' height='2' fill='red'/></g>")
+    assert at(px, 2, 3) == RED && at(px, 5, 4) == RED && at(px, 1, 3) == 0 && at(px, 6, 4) == 0 && at(px, 2, 5) == 0
+}
+
+priv fn size(s: str) -> (f32, f32) { if Doc.parse(std.bytes.of_str(s)) is .Some(d) { d.size() } else { (0.0, 0.0) } }
+
+test "the size comes from width and height, then from the viewBox" {
+    assert size("<svg width='24px' height='12' viewBox='0 0 2 1'/>") == (24.0, 12.0)
+    assert size("<svg width='24' viewBox='0 0 2 1'/>") == (24.0, 12.0)
+    assert size("<svg width='100%' viewBox='0 0 48 32'/>") == (48.0, 32.0)
+    assert size("not an svg") == (0.0, 0.0)
+}
+
+test "a class rule beats an attribute and an inline style beats both" {
+    let css = "<style>/* a { */ .a, .b { fill: #00f } rect.a { fill: red !important; } @media (x) { .a { fill: lime } }</style>"
+    assert at(drawn("$css<rect class='b' width='9' height='9' fill='lime'/>"), 1, 1) == BLUE
+    assert at(drawn("$css<rect class='x a' width='9' height='9'/>"), 1, 1) == RED
+    assert at(drawn("$css<rect class='a' style='fill:blue' width='9' height='9'/>"), 1, 1) == BLUE
+}
+
+test "a radial gradient goes from its centre outwards" {
+    let grad = "<radialGradient id='g' cx='5' cy='5' r='5' gradientUnits='userSpaceOnUse'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></radialGradient>"
+    let px = drawn("$grad<rect width='10' height='10' fill='url(#g)'/>")
+    assert at(px, 0, 0) == BLUE
+    assert (at(px, 5, 5) >> 16) & 255 > 200 && at(px, 5, 5) & 255 < 55
+    // the same distance from the middle has the same color
+    assert at(px, 2, 5) == at(px, 5, 2) && at(px, 2, 5) == at(px, 7, 4)
+}
+
+test "a gradient takes what it lacks from the one it refers to" {
+    let defs = "<linearGradient id='a'><stop stop-color='red'/><stop offset='1' stop-color='red'/></linearGradient><linearGradient id='b' href='#a' x2='0' y2='1'/>"
+    assert at(drawn("$defs<rect width='10' height='10' fill='url(#b)'/>"), 5, 5) == RED
+    // one that refers to itself paints nothing, and one that's missing uses what follows it
+    assert at(drawn("<linearGradient id='a' href='#a'/><rect width='10' height='10' fill='url(#a)'/>"), 5, 5) == 0
+    assert at(drawn("<rect width='10' height='10' fill='url(#none) blue'/>"), 5, 5) == BLUE
+}
+
+test "a clip path cuts and a mask fades by brightness" {
+    let clip = "<clipPath id='c'><rect width='5' height='10'/></clipPath>"
+    let px = drawn("$clip<rect width='10' height='10' fill='red' clip-path='url(#c)'/>")
+    assert at(px, 4, 5) == RED && at(px, 5, 5) == 0
+    let mask = "<mask id='m'><rect width='5' height='10' fill='white'/><rect x='5' width='5' height='10' fill='#808080'/></mask>"
+    let faded = drawn("$mask<g mask='url(#m)'><rect width='10' height='10' fill='red'/></g>")
+    assert at(faded, 4, 5) == RED
+    let half = at(faded, 5, 5) >> 24
+    assert half >= 127 && half <= 129
+}
+
+test "opacity applies to a group as a whole" {
+    let px = drawn("<g opacity='.5'><rect width='6' height='10' fill='red'/><rect x='4' width='6' height='10' fill='red'/></g>")
+    assert at(px, 1, 1) == at(px, 5, 1) && at(px, 5, 1) >> 24 == 128
+}
+
+test "dashes leave gaps, starting where the offset says" {
+    let line = "<path d='M0 5H10' stroke='red' stroke-width='2' stroke-dasharray='2 3'"
+    let px = drawn("$line/>")
+    assert at(px, 1, 5) == RED && at(px, 3, 5) == 0 && at(px, 6, 5) == RED && at(px, 8, 5) == 0
+    let moved = drawn("$line stroke-dashoffset='2'/>")
+    assert at(moved, 1, 5) == 0 && at(moved, 3, 5) == RED
+}
+
+test "a used symbol is fitted into the box it's given" {
+    let px = drawn("<symbol id='s' viewBox='0 0 2 2'><rect width='1' height='2' fill='red'/></symbol><use href='#s' x='2' y='2' width='6' height='6'/>")
+    assert at(px, 2, 2) == RED && at(px, 4, 7) == RED && at(px, 5, 4) == 0 && at(px, 1, 4) == 0
+}
+
+test "a shadow filter keeps the picture over its blurred copy" {
+    let f = "<filter id='f'><feOffset in='SourceAlpha' dx='3'/><feGaussianBlur stdDeviation='0.6' result='s'/><feMerge><feMergeNode in='s'/><feMergeNode in='SourceGraphic'/></feMerge></filter>"
+    let px = drawn("$f<rect x='1' y='2' width='4' height='6' fill='red' filter='url(#f)'/>")
+    assert at(px, 2, 4) == RED && at(px, 6, 4) & 0xff_ffff == 0 && at(px, 6, 4) >> 24 > 200 && at(px, 0, 4) == 0
+}
+
+test "multiplying darkens what is below" {
+    let px = drawn("<rect width='10' height='10' fill='#ff8000'/><rect width='10' height='10' fill='#808080' style='mix-blend-mode:multiply'/>")
+    assert at(px, 3, 3) == 0xff80_4000
+}
+
+test "an embedded picture is drawn in its box" {
+    let file = image.png_encode(image.Image { w: 1, h: 1, pixels: [255, 0, 0, 255] })?
+    let px = drawn("<image x='2' y='2' width='3' height='3' href='data:image/png;base64,${std.enc.base64_str(file, .Standard)}'/>")
+    assert at(px, 2, 2) == RED && at(px, 4, 4) == RED && at(px, 5, 4) == 0
+}
+
+test "references that explode or loop end in time" {
+    let body: str = "<g id='g0'><rect width='1' height='1'/></g>"
+    for i in 1..40 { let below = i - 1; body.push("<g id='g$i'><use href='#g$below'/><use href='#g$below'/></g>") }
+    assert drawn("$body<use href='#g39'/>").len() == 100
+    assert drawn("<g id='a'><use href='#a'/></g><clipPath id='c' clip-path='url(#c)'><rect clip-path='url(#c)' width='9' height='9'/></clipPath><rect clip-path='url(#c)' width='9' height='9'/>").len() == 100
+    assert drawn("<mask id='m'><rect mask='url(#m)' width='9' height='9' fill='white'/></mask><rect mask='url(#m)' width='9' height='9'/>").len() == 100
+}
+
+test "a file cut short shows what came before" {
+    let .Some(d) = Doc.parse(b"<svg viewBox='0 0 10 10'><rect width='9' height='9' fill='red'/><path d='M0") else { assert false; return }
+    assert at(d.render(10, 10), 3, 3) == RED
+}
+
+test "damaged files never trap" (seed: u64, mut t: std.Tape) {
+    let parts = [
+        "<svg viewBox='0 0 10 10' width='", "<g ", "</g>", "transform='", "matrix(", "rotate(1e9)", "'", ">", "/>", "<path d='", "M0 0L", "A5 5 0 0 1 ",
+        "NaN", "1e308", "-1e308", "-3", " ", ",", "stroke='red' ", "stroke-width='", "stroke-dasharray='", "<use href='#a' ", "id='a' ", "fill='url(#a)' "
+        "<radialGradient ", "<stop offset='", "<filter ", "<feGaussianBlur stdDeviation='", "<feOffset dx='", "filter='url(#a)' ", "mask='url(#a)' ", "<mask "
+        "<clipPath ", "clip-path='url(#a)' ", "gradientUnits='userSpaceOnUse' ", "r='", "<rect width='9' height='9' ", "<circle r='4' ", "<style>", ".a{fill:", "}", "é"
+        "<feComposite operator='arithmetic' k1='", "<feColorMatrix values='", "<image width='9' height='9' href='data:image/png;base64,", "opacity='", "1", "0.5"
+    ]
+    let file: str = "<svg viewBox='0 0 10 10'>"
+    for _ in 0..t.pick(60) { file.push(parts[t.pick(parts.len())]) }
+    let .Some(d) = Doc.parse(std.bytes.of_str(file)) else { assert false; return }
+    assert d.render(12, 9).len() == 108
+    if Doc.parse(t.bytes(200)) is .Some(d) { let _ = d.render(3, 3) }
+}

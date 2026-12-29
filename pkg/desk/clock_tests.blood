@@ -1,0 +1,62 @@
+namespace desk
+
+/// A TZif file with one offset and the rules of `footer` for everything.
+priv fn zone(offset: i32, name: str, footer: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        out.push_str("TZif2")
+        out.push_bytes(Vec.filled<u8>(15, 0))
+        for count in [0u32, 0, 0, 0, 1, name.len().to_u32() + 1] { out.push_u32_be(count) }
+        out.push_u32_be(offset.to_u32())
+        out.push_byte(0)
+        out.push_byte(0)
+        out.push_str(name)
+        out.push_byte(0)
+    }
+    out.push_str("\n$footer\n")
+    out.into_vec()
+}
+
+priv fn madrid() -> Vec<u8> { zone(3600, "CET", "CET-1CEST,M3.5.0,M10.5.0/3") }
+
+priv fn at(c: Clock, utc: str) -> Now fails { std.Malformed } { c.at(std.time.parse_rfc3339(utc)?) }
+
+test "the clock shows local time, also when summer time starts and ends" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write("/etc/localtime", madrid())?
+        let c = Clock.load()
+        assert at(c, "2026-12-28T18:05:00Z")? == Now { hours: "19", minutes: "05", date: "28/12", day_month: "28 Dec" }
+        assert at(c, "2026-03-29T00:59:59Z")?.hours == "01" && at(c, "2026-03-29T01:00:00Z")?.hours == "03"
+        assert at(c, "2026-10-25T00:59:59Z")?.hours == "02" && at(c, "2026-10-25T01:00:00Z")?.hours == "02"
+        assert at(c, "2026-10-25T02:00:00Z")?.hours == "03"
+        assert at(c, "2026-12-31T23:30:00Z")?.day_month == "1 Jan"
+    }
+}
+
+test "TZ wins over the system's zone, and without either it's UTC" {
+    let noon = "2026-01-05T12:00:00Z"
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("TZ", ":Test/Zone"), ("TZDIR", "/zones")])?) } {
+        std.sys.Fs.make_dir_all("/etc")?
+        assert at(Clock.load(), noon)?.hours == "12"
+        std.sys.Fs.write("/etc/localtime", madrid())?
+        assert at(Clock.load(), noon)?.hours == "13"
+        std.sys.Fs.make_dir_all("/zones/Test")?
+        std.sys.Fs.write("/zones/Test/Zone", zone(19800, "IST", "IST-5:30"))?
+        assert at(Clock.load(), noon)? == Now { hours: "17", minutes: "30", date: "05/01", day_month: "5 Jan" }
+        std.sys.Fs.write("/zones/Test/Zone", [1, 2, 3])?
+        assert at(Clock.load(), noon)?.hours == "13"
+    }
+}
+
+test "waiting for the next change lands on the next minute" {
+    let c = Clock { zone: time.TimeZone.utc() }
+    let t = std.time.parse_rfc3339("2026-01-05T12:00:59.250Z")?
+    assert c.next_change(t) == 750
+    assert c.next_change(std.time.parse_rfc3339("2026-01-05T12:01:00Z")?) == 60000
+    for ns in [std.i64.MIN, std.i64.MAX, -1] {
+        let t = std.time.Timestamp { ns }
+        let _ = c.at(t)
+        assert c.next_change(t) >= 1 && c.next_change(t) <= 60000
+    }
+}

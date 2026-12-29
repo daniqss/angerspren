@@ -1,0 +1,194 @@
+namespace shell
+
+/// An app with two monitors, the first focused, that knows no programs nor icons.
+priv fn bar_app() -> App needs { std.sys.Fs } {
+    let dirs = desk.Dirs { home: "/h", config: "/h/.config", data: "/h/.local/share", cache: "/h/.cache", runtime: "/run", data_dirs: [] }
+    let now = desk.Now { hours: "12", minutes: "34", date: "28/12", day_month: "28 Dec" }
+    let icons = desk.Icons.load(dirs, "none")
+    let a = App.new(dirs, now, icons, 1000)
+    a.os.id = "nixos"
+    a.bar.reveal.set(true, 0)
+    a.hypr.focused = "one"
+    a.hypr.monitors = [hyprland.Monitor { id: 0, name: "one", active: "1" }, hyprland.Monitor { id: 1, name: "two", active: "5" }]
+    a.hypr.workspaces = [
+        hyprland.Workspace { address: "1", name: "1", monitor: "one", toplevels: [bar_window(1), bar_window(2)] }
+        hyprland.Workspace { address: "3", name: "3", monitor: "one", toplevels: [bar_window(3)] }
+        hyprland.Workspace { address: "5", name: "5", monitor: "two" }
+    ]
+    a
+}
+
+priv fn bar_window(id: u64) -> hyprland.Toplevel { hyprland.Toplevel { window: id, class: "app", title: "App" } }
+
+/// The bar of one monitor and what it takes to draw it.
+priv struct BarStage { scene: ui.Scene<Msg>, canvas: paint.Canvas, engine: paint.TextEngine, images: ui.Images, art: Art, monitor: str }
+
+priv fn bar_stage(monitor: str) -> BarStage needs { paint.Fonts } {
+    let scene = ui.Scene.new<Msg>()
+    scene.boxes = true
+    let engine = paint.TextEngine.new(["monospace", "sans", "icons", "emoji"])
+    BarStage { scene, canvas: paint.Canvas.new(0, 0), engine, images: ui.Images.new(), art: Art.new(), monitor: monitor.clone() }
+}
+
+/// Draws the bar, and hands over what the pointer did since. True while something moves.
+priv fn bar_turn(mut s: BarStage, mut a: App, now: u64) -> bool needs { paint.Fonts } {
+    let out = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 56.0, 1000.0, now) { mut v => draw_bar(mut v, a, mut s.art, s.monitor, 1.0) }
+    while s.scene.next_event() is .Some(e) { a.update(e.msg.clone(), e.info, now) }
+    out.animating
+}
+
+priv fn bar_click(mut s: BarStage, button: ui.Button, x: f32, y: f32, now: u64) {
+    s.scene.pointer_move(x, y)
+    s.scene.pointer_button(button, true, now)
+    s.scene.pointer_button(button, false, now)
+}
+
+priv fn bar_middle(s: BarStage, path: str) -> (f32, f32) needs { std.test.Asserts } {
+    let .Some(r) = s.scene.rect("slide/bar/$path") else { std.test.fail_msg("no $path"); return (0.0, 0.0) }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+priv fn status_height(s: BarStage) -> f32 { if s.scene.rect("slide/bar/status") is .Some(r) { r.h } else { 0.0 } }
+
+priv fn bar_effects(mut a: App) -> Vec<Effect> { std.mem.take(mut a.effects) }
+
+test "the bar has mandra's geometry" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, s) = (bar_app(), bar_stage("one"))
+        let _ = bar_turn(mut s, mut a, 1000)
+        let at = [s.scene.rect("slide/bar/$path") ?? paint.Rect {} for path in ["os", "workspaces/1", "workspaces/2", "workspaces/9"]]
+        assert at[0] == paint.Rect { x: 9.0, y: 12.0, w: 22.0, h: 22.0 }
+        // the number's line is 16 pixels in boxes, then two icons
+        assert at[1] == paint.Rect { x: 6.0, y: 48.0, w: 28.0, h: 72.0 }
+        assert at[2] == paint.Rect { x: 6.0, y: 126.0, w: 28.0, h: 28.0 }
+        assert at[3].y + at[3].h == 48.0 + 72.0 + 46.0 + 7.0 * 28.0 + 8.0 * 6.0
+        let .Some(status) = s.scene.rect("slide/bar/status") else { assert false; return }
+        assert status.y + status.h == 1000.0 - 12.0
+    }
+}
+
+test "a press on a workspace shows it on that monitor, and the other button opens its app" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, s) = (bar_app(), bar_stage("two"))
+        let _ = bar_turn(mut s, mut a, 1000)
+        let (x, y) = bar_middle(s, "workspaces/3")
+        s.scene.pointer_move(x, y)
+        s.scene.pointer_button(.Left, true, 1000)
+        let _ = bar_turn(mut s, mut a, 1000)
+        assert bar_effects(mut a) == [.Hypr(hyprland.focus_workspace(3, "two", "one"))]
+        s.scene.pointer_button(.Left, false, 1000)
+        bar_click(mut s, .Right, x, y, 1010)
+        let _ = bar_turn(mut s, mut a, 1010)
+        assert bar_effects(mut a) == [.Hypr(hyprland.default_app(3))]
+    }
+}
+
+test "the wheel over the workspaces goes through them, a notch at a time" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, s) = (bar_app(), bar_stage("two"))
+        let _ = bar_turn(mut s, mut a, 1000)
+        let (x, y) = bar_middle(s, "workspaces")
+        s.scene.pointer_move(x, y)
+        for delta in [-60.0f32, -60.0, 120.0] { s.scene.pointer_wheel(delta, 1000) }
+        let _ = bar_turn(mut s, mut a, 1000)
+        assert bar_effects(mut a) == [.Hypr(hyprland.focus_workspace(6, "two", "one")), .Hypr(hyprland.focus_workspace(4, "two", "one"))]
+    }
+}
+
+test "a drag that rests on a workspace switches to it, once" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, s) = (bar_app(), bar_stage("one"))
+        let _ = bar_turn(mut s, mut a, 1000)
+        let (x, y) = bar_middle(s, "workspaces/4")
+        a.drag_bar(s.scene, "one", .Some((x, y - 34.0)), 1000)
+        a.drag_bar(s.scene, "one", .Some((x, y)), 1100)
+        a.drag_bar(s.scene, "one", .Some((x + 1.0, y)), 1300)
+        assert a.next_deadline() == .Some(1600)
+        a.tick(1599)
+        assert bar_effects(mut a).is_empty()
+        a.tick(1600)
+        assert bar_effects(mut a) == [.Hypr(hyprland.focus_workspace(4, "one", "one"))]
+        a.drag_bar(s.scene, "one", .Some((x, y)), 1700)
+        assert a.next_deadline().is_none()
+        // one that leaves in time does nothing, nor one over the workspace on screen
+        a.drag_bar(s.scene, "one", .None, 1800)
+        a.drag_bar(s.scene, "one", .Some((x, y)), 1900)
+        a.drag_bar(s.scene, "one", .None, 2000)
+        a.tick(9000)
+        a.drag_bar(s.scene, "one", .Some(bar_middle(s, "workspaces/1")), 9000)
+        a.tick(9500)
+        assert bar_effects(mut a).is_empty()
+    }
+}
+
+test "a section folds out with its gap when it has something to show, and in again" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, s) = (bar_app(), bar_stage("one"))
+        assert !bar_turn(mut s, mut a, 1000)
+        let before = status_height(s)
+        a.dictation = .Idle
+        assert bar_turn(mut s, mut a, 2000) && bar_turn(mut s, mut a, 2050)
+        let halfway = status_height(s)
+        assert halfway > before && halfway < before + 30.0
+        assert !bar_turn(mut s, mut a, 2200) && status_height(s) == before + 30.0
+        a.dictation = .Off
+        assert bar_turn(mut s, mut a, 3000)
+        assert !bar_turn(mut s, mut a, 3200) && status_height(s) == before
+    }
+}
+
+test "dictation pulses while it records, and both buttons do their own thing" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, s) = (bar_app(), bar_stage("one"))
+        a.dictation = .Recording
+        let _ = bar_turn(mut s, mut a, 1000)
+        assert bar_turn(mut s, mut a, 5000)
+        let (x, y) = bar_middle(s, "status/dictation/icon")
+        bar_click(mut s, .Left, x, y, 5000)
+        bar_click(mut s, .Right, x, y, 5000)
+        let _ = bar_turn(mut s, mut a, 5000)
+        assert bar_effects(mut a) == [
+            Effect.Launch { argv: ["voxtype", "record", "toggle"], cwd: "" }, .Launch { argv: ["voxtype", "record", "cancel"], cwd: "" }
+        ]
+        // it finishes the round it's in
+        a.dictation = .Idle
+        s.scene.pointer_leave()
+        let _ = bar_turn(mut s, mut a, 5100)
+        let _ = bar_turn(mut s, mut a, 9000)
+        assert !bar_turn(mut s, mut a, 9001)
+    }
+}
+
+test "the network opens in a terminal, the icons of pages toggle them" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, s) = (bar_app(), bar_stage("one"))
+        a.system.network.ethernet = true
+        let _ = bar_turn(mut s, mut a, 1000)
+        let (x, y) = bar_middle(s, "status/network/icon")
+        bar_click(mut s, .Right, x, y, 1000)
+        let _ = bar_turn(mut s, mut a, 1000)
+        let argv = a.settings.terminal.clone()
+        argv.push("nmtui")
+        assert bar_effects(mut a) == [Effect.Launch { argv, cwd: "" }]
+        for (path, page, button) in [("os", desk.Page.Launcher, ui.Button.Left), ("status/sound", .Sound, .Right), ("status/power", .Power, .Left)] {
+            let (x, y) = bar_middle(s, path)
+            bar_click(mut s, button, x, y, 1000)
+            let _ = bar_turn(mut s, mut a, 1000)
+            assert a.menu.at.opened && a.menu.at.page == page
+        }
+        let (x, y) = bar_middle(s, "status/power")
+        bar_click(mut s, .Left, x, y, 1000)
+        let _ = bar_turn(mut s, mut a, 1000)
+        assert !a.menu.at.opened
+    }
+}
+
+test "the logos are pictures, and other systems show their own" {
+    provide { paint.Fonts } {
+        for id in ["nixos", "ubuntu"] {
+            let drawn = paint.decode_image(std.bytes.of_str(logo_of(id)), 32, 32, .Contain)
+            assert drawn is .Ok(image) && image.px.count({ p => p != 0 }) > 300
+        }
+    }
+    assert logo_of("arch") == ""
+}

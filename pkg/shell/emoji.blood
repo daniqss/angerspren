@@ -1,0 +1,162 @@
+/// The emoji page: the recent ones, then every group in unicode's order, a bar to jump between them and
+/// a search over the names. Picking one copies it.
+namespace shell
+
+@derive(Eq, Show)
+pub enum EmojiMsg {
+    /// the pointer picked a place in the search box
+    Typed
+    /// the pointer came over a place of the grid
+    Point { cell: u64 }
+    Pick { cell: u64 }
+    /// a section in the category bar
+    Jump { section: u64 }
+}
+
+pub struct EmojiPage {
+    pub search: ui.TextField
+    pub grid: desk.EmojiGrid = desk.EmojiGrid.new()
+    /// counts searches, each of which starts at the top
+    pub searches: u64 = 0
+    /// the row to keep in sight: the selected one, when keys chose it
+    focus: Option<u64> = .None
+    /// the section asked for last, brought to the top
+    jump: Option<ui.Jump> = .None
+    /// where the pointer was when it last chose
+    pointer: (f32, f32)
+}
+
+pub fn EmojiPage.new() -> EmojiPage { EmojiPage { search: ui.TextField.new(), pointer: (-1.0, -1.0) } }
+
+/// As many cells as fit beside the scrollbar.
+priv const EMOJI_COLUMNS: u64 = 15
+/// A header is a line of small text, 14 in the default font, with 8 pixels above and 4 below.
+priv const EMOJI_ROWS: desk.RowHeights = desk.RowHeights { header: 26.0, cells: ui.kit.sizes.MENU_EMOJI_CELL }
+
+pub fn App.enter_emoji(mut a: App, now: u64) {
+    a.menu.emoji.search.clear()
+    a.search_emojis()
+}
+
+/// Finds what the search box asks for, and selects the first.
+pub fn App.search_emojis(mut a: App) {
+    let _ = a.menu.emoji.grid.update(a.emojis, a.recents, a.menu.emoji.search.text(), EMOJI_COLUMNS)
+    a.menu.emoji.grid.selected = 0
+    a.menu.emoji.focus = .None
+    a.menu.emoji.jump = .None
+    a.menu.emoji.searches += 1
+}
+
+pub fn App.update_emoji(mut a: App, move msg: EmojiMsg, info: ui.Info, now: u64) {
+    match msg {
+        .Typed => a.menu.emoji.search.point(info)
+        .Point(cell) => a.point_emoji(cell, (info.surface_x, info.surface_y))
+        .Pick(cell) => a.pick_emoji(cell)
+        .Jump(section) => if a.menu.emoji.grid.rows.find_index({ r => r.header && r.section == section }) is .Some(row) {
+            a.menu.emoji.jump = .Some(ui.Jump { row, turn: now })
+        }
+    }
+}
+
+/// The pointer selects. When it's keys that scroll the grid under a pointer at rest, they keep the choice.
+priv fn App.point_emoji(mut a: App, cell: u64, at: (f32, f32)) {
+    if a.menu.emoji.focus.is_some() && at == a.menu.emoji.pointer { return }
+    a.menu.emoji.pointer = at
+    a.menu.emoji.focus = .None
+    a.menu.emoji.grid.selected = cell
+}
+
+/// Copies an emoji, remembers it as the most recent and closes the menu.
+priv fn App.pick_emoji(mut a: App, cell: u64) {
+    let .Some(i) = a.menu.emoji.grid.cells.get_cloned(cell) else { return }
+    let text = a.emojis.all[i].text.clone()
+    a.recents.add(text)
+    a.effects.push(copy_text(text))
+    a.effects.push(.Save { name: "emoji.json", text: a.recents.to_json() })
+    a.close_menu()
+}
+
+pub fn App.emoji_key(mut a: App, key: desk.Key, text: str, now: u64) -> bool {
+    match search_key(mut a.menu.emoji.search, mut a.effects, key, text, true) {
+        .Edited => a.search_emojis()
+        .Move { sideways, down } => {
+            a.menu.emoji.grid.move_by(sideways, down)
+            a.menu.emoji.focus = a.menu.emoji.grid.selected_row()
+        }
+        .Accept => a.pick_emoji(a.menu.emoji.grid.selected)
+        .Taken | .Remove => {}
+        .Ignored => return false
+    }
+    true
+}
+
+pub fn draw_emoji(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    let page = a.menu.emoji
+    v.col("", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        ui.kit.search_field(mut v, t, "search", page.search, "Search emojis", "mood", true, .Menu(.Emoji(.Typed)))
+        // while searching there's only one section
+        if page.search.text().trim_view().is_empty() { draw_sections(mut v, a) }
+        v.stack("", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_grid(mut v, a)
+            if a.emojis.all.is_empty() { empty_note(mut v, t, "No emoji data, set emojiData in settings.json") }
+            else if page.grid.cells.is_empty() { empty_note(mut v, t, "No emojis match") }
+        }
+        if page.grid.current() is .Some(i) {
+            v.row("", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                v.text(a.emojis.all[i].text, ui.Text { family: ui.EMOJI, size: ui.kit.sizes.ICON_LARGE })
+                v.text(a.emojis.all[i].name, ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface_variant), w: .Fill })
+            }
+        }
+    }
+}
+
+/// The bar of sections, with the one at the top of the grid underlined.
+priv fn draw_sections(mut v: ui.View<Msg>, a: App) {
+    let t = a.theme
+    let grid = a.menu.emoji.grid
+    let top = v.top_row("grid")
+    let at = if top < grid.rows.len() { grid.rows[top].section } else { 0 }
+    v.row("sections", ui.Box { w: .Fill, h: .Px(34.0) }) { mut v =>
+        for i in 0..grid.sections.len() {
+            v.stack("$i", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let color = if i == at { t.primary } else { t.on_surface_variant }
+                ui.kit.icon_button(mut v, t, "jump", desk.emoji_section_icon(grid.sections[i]), ui.kit.IconButton { size: 30.0, color: .Some(color) })
+                v.on_click(.Menu(.Emoji(.Jump { section: i })))
+                if i == at {
+                    let line = ui.Float { ax: .Center, ay: .End }
+                    v.rect("", ui.Box { w: .Px(18.0), h: .Px(2.0), radius: paint.Radii.all(1.0), bg: .Color(t.primary), float: .Some(line) })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_grid(mut v: ui.View<Msg>, a: App) {
+    let t = a.theme
+    let page = a.menu.emoji
+    let grid = page.grid
+    let list = ui.List {
+        count: grid.rows.len(), focus: page.focus, jump: page.jump
+        scroll: ui.Scroll { bar: .Some(t.scroll_bar()), rewind: page.searches }
+    }
+    v.list_by("grid", ui.Box { w: .Fill, h: .Fill }, list, { i => if grid.rows[i].header { EMOJI_ROWS.header } else { EMOJI_ROWS.cells } }) { mut v, i =>
+        let row = grid.rows[i]
+        if row.header { ui.kit.section_header(mut v, t, grid.sections[row.section], ui.Insets { t: 8.0, b: 4.0 }); return }
+        v.row("", ui.Box {}) { mut v => for cell in row.start..row.start + row.len { draw_emoji_cell(mut v, a, cell) } }
+    }
+}
+
+priv fn draw_emoji_cell(mut v: ui.View<Msg>, a: App, cell: u64) {
+    let side = ui.kit.sizes.MENU_EMOJI_CELL
+    let box = ui.Box { w: .Px(side), h: .Px(side), pad: ui.Insets.all(2.0), align: .Center, justify: .Center, cursor: .Hand }
+    v.stack("$cell", box) { mut v =>
+        if cell == a.menu.emoji.grid.selected {
+            let radius = paint.Radii.all(ui.kit.sizes.RADIUS_SMALL)
+            v.rect("", ui.Box { w: .Fill, h: .Fill, bg: .Color(a.theme.surface_container_highest), radius })
+        }
+        v.text(a.emojis.all[a.menu.emoji.grid.cells[cell]].text, ui.Text { family: ui.EMOJI, size: ui.kit.sizes.ICON_HUGE })
+    }
+    v.on_enter(.Menu(.Emoji(.Point { cell })))
+    v.on_click(.Menu(.Emoji(.Pick { cell })))
+}

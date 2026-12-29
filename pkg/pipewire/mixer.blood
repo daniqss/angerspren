@@ -1,0 +1,158 @@
+/// The sound menu without its looks: what the keyboard can land on, how the focus moves, and what a
+/// key asks for. It holds ids only, so nodes may come and go under it.
+namespace pipewire.mixer
+
+/// What the menu lists, in order.
+@derive(Eq, Show)
+pub struct Items {
+    /// The default devices, whose volumes head the two device lists.
+    pub sink: Option<u32> = .None
+    pub source: Option<u32> = .None
+    pub sinks: Vec<u32> = []
+    pub sources: Vec<u32> = []
+    /// Applications playing sound.
+    pub streams: Vec<u32> = []
+}
+
+pub fn Items.of(c: pipewire.Client) -> Items {
+    Items {
+        sink: c.sink()
+        source: c.source()
+        sinks: [n.id for n in c.nodes if n.kind == .Sink]
+        sources: [n.id for n in c.nodes if n.kind == .Source]
+        streams: [n.id for n in c.nodes if n.kind == .OutputStream]
+    }
+}
+
+/// One thing the keyboard can land on. It names the thing and not its place, so the focus survives
+/// devices and streams coming and going.
+@derive(Copy, Eq, Hash, Show)
+pub enum Key {
+    SinkVolume
+    Sink { id: u32 }
+    SourceVolume
+    Source { id: u32 }
+    App { id: u32 }
+    /// A sink offered to a stream whose list is open.
+    Route { stream: u32, sink: u32 }
+}
+
+/// What the client should do about a key press.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Nudge { node: u32, step: f32 }
+    ToggleMute { node: u32 }
+    DefaultSink { node: u32 }
+    DefaultSource { node: u32 }
+    Route { stream: u32, sink: u32 }
+}
+
+pub fn Command.run(cmd: Command, mut c: pipewire.Client) {
+    match cmd {
+        .Nudge { node, step } => c.nudge_volume(node, step)
+        .ToggleMute(node) => c.set_muted(node, !c.muted(node))
+        .DefaultSink(node) => c.set_default_sink(node)
+        .DefaultSource(node) => c.set_default_source(node)
+        .Route { stream, sink } => c.route(stream, sink)
+    }
+}
+
+/// How much h and l, and the wheel over the bar, change a volume.
+pub const KEY_STEP: f32 = 0.05
+pub const WHEEL_STEP: f32 = 0.06
+
+/// A new one for every time the menu opens.
+@derive(Copy, Eq, Hash, Show)
+pub struct Mixer {
+    pub focus: Key = .SinkVolume
+    /// The stream whose list of sinks is open.
+    pub picking: Option<u32> = .None
+}
+
+/// Top to bottom, everything the focus can be on.
+pub fn Mixer.entries(m: Mixer, items: Items) -> Vec<Key> {
+    let keys: Vec<Key> = [.SinkVolume]
+    for id in items.sinks { keys.push(.Sink(id)) }
+    keys.push(.SourceVolume)
+    for id in items.sources { keys.push(.Source(id)) }
+    for stream in items.streams {
+        keys.push(.App(stream))
+        if m.picking == .Some(stream) { for sink in items.sinks { keys.push(.Route { stream, sink }) } }
+    }
+    keys
+}
+
+/// Moves the focus `step` entries down, or up if negative, and stops at the ends. If what it was on
+/// is gone, it counts from the top.
+pub fn Mixer.move_focus(mut m: Mixer, items: Items, step: i64) {
+    let keys = m.entries(items)
+    let i = (keys.find_index { k => k == m.focus } ?? 0).to_i64()
+    m.focus = keys[std.num.clamp(i + step, 0, keys.len().to_i64() - 1).to_u64()]
+}
+
+/// The node behind the focus, `.None` if it is gone.
+priv fn Mixer.node(m: Mixer, items: Items) -> Option<u32> {
+    if !m.entries(items).contains(m.focus) { return .None }
+    match m.focus {
+        .SinkVolume => items.sink
+        .SourceVolume => items.source
+        .Sink(id) | .Source(id) | .App(id) => .Some(id)
+        .Route { .. } => .None
+    }
+}
+
+/// Left and right: only volumes and applications have a slider.
+pub fn Mixer.nudge(m: Mixer, items: Items, step: f32) -> Option<Command> {
+    if m.focus is .Sink { .. } | .Source { .. } { return .None }
+    .Some(.Nudge { node: m.node(items)?, step })
+}
+
+pub fn Mixer.toggle_mute(m: Mixer, items: Items) -> Option<Command> { .Some(.ToggleMute(m.node(items)?)) }
+
+/// Enter: mutes a volume, picks a device, opens or closes an application's list, sends it to a sink.
+pub fn Mixer.accept(mut m: Mixer, items: Items) -> Option<Command> {
+    if !m.entries(items).contains(m.focus) { return .None }
+    match m.focus {
+        .SinkVolume | .SourceVolume => m.toggle_mute(items)
+        .Sink(id) => .Some(.DefaultSink(id))
+        .Source(id) => .Some(.DefaultSource(id))
+        .App(id) => {
+            m.picking = if m.picking == .Some(id) { .None } else { .Some(id) }
+            .None
+        }
+        .Route { stream, sink } => {
+            m.picking = .None
+            m.focus = .App(stream)
+            .Some(.Route { stream, sink })
+        }
+    }
+}
+
+/// A click on an entry.
+pub fn Mixer.choose(mut m: Mixer, items: Items, key: Key) -> Option<Command> {
+    m.focus = key
+    m.accept(items)
+}
+
+/// A volume as the whole number shown next to it.
+pub fn percent(volume: f32) -> u32 { (volume * 100.0).round().to_u32() }
+
+pub fn sink_icon(volume: f32, muted: bool) -> str {
+    let level = percent(volume)
+    if muted { "volume_off" } else if level < 30 { "volume_mute" } else if level < 70 { "volume_down" } else { "volume_up" }
+}
+
+pub fn source_icon(muted: bool) -> str { if muted { "mic_off" } else { "mic" } }
+
+pub fn stream_icon(muted: bool) -> str { if muted { "music_off" } else { "music_note" } }
+
+/// "Player · Song", or just the application.
+pub fn stream_title(n: pipewire.Node) -> str {
+    let app = if n.app_name.is_empty() { n.title() } else { n.app_name.clone() }
+    if n.media_name.is_empty() { app } else { "$app · ${n.media_name}" }
+}
+
+/// The name to look a stream's icon up by, "" if it gives none.
+pub fn stream_icon_name(n: pipewire.Node) -> str {
+    if n.icon_name.is_empty() { n.binary.clone() } else { n.icon_name.clone() }
+}

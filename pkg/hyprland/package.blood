@@ -1,0 +1,8 @@
+/// `hyprland`: Hyprland 0.57's two sockets without the sockets: requests, events, and the bar's state.
+Package {
+    name: "hyprland"
+    // the files and output are for `hyprland.probe`
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

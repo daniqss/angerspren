@@ -1,0 +1,259 @@
+/// The central menu: a card with six pages over the dimmed desktop, and the tabs to switch them.
+/// It shows and hides at once; only going to another page is animated.
+namespace shell
+
+@derive(Eq, Show)
+pub enum MenuMsg {
+    /// a click outside the card
+    Backdrop
+    /// a tab
+    Open { page: desk.Page }
+    Launcher { msg: LauncherMsg }
+    Clipboard { msg: ClipboardMsg }
+    Emoji { msg: EmojiMsg }
+    Sound { msg: SoundMsg }
+    Bluetooth { msg: BluetoothMsg }
+    Power { msg: PowerMsg }
+}
+
+pub struct MenuState {
+    pub at: desk.Menu = desk.Menu {}
+    /// the monitor it opened on
+    pub monitor: str = ""
+    pub morph: ui.Morph = ui.Morph.new(0)
+    pub launcher: Launcher = Launcher.new()
+    pub clipboard: ClipboardPage = ClipboardPage.new()
+    pub emoji: EmojiPage = EmojiPage.new()
+    pub sound: SoundPage = SoundPage.new()
+    pub bluetooth: BluetoothPage = BluetoothPage.new()
+    pub power: PowerPage = PowerPage.new()
+}
+
+pub fn App.update_menu(mut a: App, move msg: MenuMsg, info: ui.Info, now: u64) {
+    match move msg {
+        .Backdrop => a.close_menu()
+        .Open(page) => a.open_menu(.Some(page), now)
+        .Launcher(m) => a.update_launcher(move m, info, now)
+        .Clipboard(m) => a.update_clipboard(move m, info, now)
+        .Emoji(m) => a.update_emoji(move m, info, now)
+        .Sound(m) => a.update_sound(move m, info, now)
+        .Bluetooth(m) => a.update_bluetooth(move m, info, now)
+        .Power(m) => a.update_power(move m, info, now)
+    }
+}
+
+pub fn App.toggle_menu(mut a: App, page: Option<desk.Page>, now: u64) {
+    if a.menu.at.opened && (page ?? a.menu.at.page) == a.menu.at.page { a.close_menu() } else { a.open_menu(page, now) }
+}
+
+/// Opens the menu on the focused monitor, or switches page.
+pub fn App.open_menu(mut a: App, page: Option<desk.Page>, now: u64) {
+    let before = a.menu.at
+    if !before.opened { a.menu.monitor = a.focused_monitor() }
+    a.menu.at.open(page)
+    a.follow_page(before, now)
+}
+
+pub fn App.close_menu(mut a: App) { a.menu.at.close() }
+
+/// The focused monitor, or the first while Hyprland hasn't said.
+pub fn App.focused_monitor(a: App) -> str {
+    if a.monitors.any({ m => m.name == a.hypr.focused }) || a.monitors.is_empty() { a.hypr.focused.clone() } else { a.monitors[0].name.clone() }
+}
+
+/// Shows the page the menu is on now, when that changed.
+priv fn App.follow_page(mut a: App, before: desk.Menu, now: u64) {
+    let at = a.menu.at
+    if !at.opened || at == before { return }
+    let page = (desk.PAGES.find_index({ p => p == at.page }) ?? 0).to_u32()
+    if before.opened { a.menu.morph.go(page, now) } else { a.menu.morph = ui.Morph.new(page) }
+    match at.page {
+        .Launcher => a.enter_launcher(now)
+        .Clipboard => a.enter_clipboard(now)
+        .Emoji => a.enter_emoji(now)
+        .Sound => a.enter_sound(now)
+        .Bluetooth => a.enter_bluetooth(now)
+        .Power => a.enter_power(now)
+    }
+}
+
+/// A key while the menu has the keyboard. `text` is what it types. The page goes first, because it
+/// may have a search box.
+pub fn App.menu_key(mut a: App, key: desk.Key, text: str, now: u64) {
+    let before = a.menu.at
+    if !before.opened { return }
+    let taken = match before.page {
+        .Launcher => a.launcher_key(key, text, now)
+        .Clipboard => a.clipboard_key(key, text, now)
+        .Emoji => a.emoji_key(key, text, now)
+        .Sound => a.sound_key(key, text, now)
+        .Bluetooth => a.bluetooth_key(key, text, now)
+        .Power => a.power_key(key, text, now)
+    }
+    if !taken { let _ = a.menu.at.key(key) }
+    a.follow_page(before, now)
+}
+
+pub fn App.menu_job(mut a: App, job: Job, code: Option<i32>, output: [u8], now: u64) {
+    match job {
+        .ClipList => a.clips_listed(output)
+        .ClipDecode(id) => a.clip_decoded(id, code == .Some(0))
+        .Paste => if a.menu.at.opened && code == .Some(0) {
+            let text = pasted(output)
+            match a.menu.at.page {
+                .Launcher => { a.menu.launcher.search.insert(text); a.search_apps() }
+                .Clipboard => { a.menu.clipboard.search.insert(text); a.search_clips() }
+                .Emoji => { a.menu.emoji.search.insert(text); a.search_emojis() }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The start of what is on the clipboard: nobody searches for a whole file.
+priv fn pasted(output: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(output)
+    text[0..text.floor_char_boundary(std.num.min(text.len(), 1000))].clone()
+}
+
+pub fn MenuState.deadline(m: MenuState) -> Option<u64> { m.launcher.rescan_at }
+
+pub fn App.tick_menu(mut a: App, now: u64) { a.tick_launcher(now) }
+
+// ---- search boxes
+
+/// What a key in a search box means for the page.
+@derive(Copy, Eq, Show)
+pub enum Searched {
+    /// the text changed
+    Edited
+    /// the box used it, or nobody may
+    Taken
+    /// moves the selection
+    Move { sideways: i32, down: i32 }
+    Accept
+    Remove
+    /// not for this page
+    Ignored
+}
+
+/// menu/SearchField.qml: arrows, alt+hjkl and ctrl+jk move through the results, enter accepts and
+/// shift+delete removes; everything else edits the text. In a `grid` left and right move too.
+pub fn search_key(mut field: ui.TextField, mut effects: Vec<Effect>, key: desk.Key, text: str, grid: bool) -> Searched {
+    let k = ui_key(key)
+    match k {
+        .Up => return .Move { sideways: 0, down: -1 }
+        .Down => return .Move { sideways: 0, down: 1 }
+        .Enter => return .Accept
+        .Left if grid => return .Move { sideways: -1, down: 0 }
+        .Right if grid => return .Move { sideways: 1, down: 0 }
+        .Delete if key.shift => return .Remove
+        .Char(c) if key.alt && !key.ctrl && !key.shift && !key.logo => match c {
+            'h' => return .Move { sideways: -1, down: 0 }
+            'l' => return .Move { sideways: 1, down: 0 }
+            'j' => return .Move { sideways: 0, down: 1 }
+            'k' => return .Move { sideways: 0, down: -1 }
+            _ => {}
+        }
+        .Char('j') if key.ctrl => return .Move { sideways: 0, down: 1 }
+        .Char('k') if key.ctrl => return .Move { sideways: 0, down: -1 }
+        _ => {}
+    }
+    if !text.is_empty() && !key.ctrl && !key.alt && !key.logo {
+        field.insert(text)
+        return .Edited
+    }
+    match field.key(k, ui.Mods { shift: key.shift, ctrl: key.ctrl, alt: key.alt, logo: key.logo }) {
+        .Ignored => .Ignored
+        .Moved => .Taken
+        .Edited => .Edited
+        .Copy(copied) => { effects.push(copy_text(copied)); .Taken }
+        .Cut(copied) => { effects.push(copy_text(copied)); .Edited }
+        .Paste => { effects.push(.Run { job: .Paste, argv: ["wl-paste", "-n", "-t", "text"] }); .Taken }
+    }
+}
+
+/// Puts `text` on the clipboard, which wl-copy keeps serving.
+pub fn copy_text(text: str) -> Effect { .Launch { argv: ["wl-copy", "--", text.clone()], cwd: "" } }
+
+/// Which editing key it is; `Char` has the lowercase letter, for shortcuts.
+pub fn ui_key(key: desk.Key) -> ui.Key {
+    match key.sym {
+        0xff51 | 0xff96 => .Left
+        0xff52 | 0xff97 => .Up
+        0xff53 | 0xff98 => .Right
+        0xff54 | 0xff99 => .Down
+        0xff50 | 0xff95 => .Home
+        0xff57 | 0xff9c => .End
+        0xff55 | 0xff9a => .PageUp
+        0xff56 | 0xff9b => .PageDown
+        0xff08 => .Backspace
+        0xffff | 0xff9f => .Delete
+        0xff0d | 0xff8d => .Enter
+        0xff1b => .Escape
+        0xff09 | 0xfe20 => .Tab
+        // Latin-1 keysyms are the characters they type
+        sym if sym >= 0x20 && sym < 0x100 => .Char(if sym >= 'A' && sym <= 'Z' { sym + 32 } else { sym })
+        _ => .Other
+    }
+}
+
+/// `at` moved by `step` within a list of `count`, stopping at both ends.
+pub fn stepped(at: u64, step: i32, count: u64) -> u64 {
+    std.num.clamp(at.to_i64() + step.to_i64(), 0, count.saturating_sub(1).to_i64()).to_u64()
+}
+
+/// What a list says when it has nothing to show.
+pub fn empty_note(mut v: ui.View<Msg>, t: ui.kit.Theme, text: str) {
+    v.text(text, ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, color: .Color(t.outline), float: .Some(ui.Float.center()) })
+}
+
+// ---- drawing
+
+/// Room between the panel and its page.
+priv const PAGE_PADDING: f32 = 16.0
+priv const DIM_ALPHA: u8 = 89
+
+/// Draws the whole monitor: the dim, and the card.
+pub fn draw_menu(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    v.rect("dim", ui.Box { w: .Fill, h: .Fill, bg: .Color(paint.Color { a: DIM_ALPHA, ..t.scrim }) })
+    v.on_click(.Menu(.Backdrop))
+    let radius = a.window.rounding
+    let card = ui.Box {
+        w: .Px(ui.kit.sizes.MENU_WIDTH), float: .Some(ui.Float.center()), block: true, bg: .Color(t.surface_container_lowest)
+        radius: paint.Radii.all(radius), border: ui.kit.sizes.BORDER, border_color: t.surface_bright
+    }
+    v.col("card", card) { mut v =>
+        // shares the card's border along the top and sides, and only curves away from it below
+        let low = ui.kit.sizes.MENU_PANEL_ROUNDING
+        let panel = ui.Box {
+            w: .Fill, pad: ui.Insets.all(PAGE_PADDING), bg: .Color(t.surface_container_low), border: ui.kit.sizes.BORDER
+            border_color: t.surface_bright, radius: paint.Radii { tl: radius, tr: radius, br: low, bl: low }
+        }
+        v.morph("page", a.menu.morph, panel) { mut v, n =>
+            let page = desk.PAGES[n.to_u64()]
+            let tall = if page == .Power { ui.Size.Hug } else { ui.Size.Px(ui.kit.sizes.MENU_PAGE_HEIGHT - 2.0 * PAGE_PADDING) }
+            v.stack("", ui.Box { w: .Px(ui.kit.sizes.MENU_WIDTH - 2.0 * PAGE_PADDING), h: tall }) { mut v =>
+                match page {
+                    .Launcher => draw_launcher(mut v, a, mut art, scale)
+                    .Clipboard => draw_clipboard(mut v, a, mut art, scale)
+                    .Emoji => draw_emoji(mut v, a, mut art, scale)
+                    .Sound => draw_sound(mut v, a, mut art, scale)
+                    .Bluetooth => draw_bluetooth(mut v, a, mut art, scale)
+                    .Power => draw_power(mut v, a, mut art, scale)
+                }
+            }
+        }
+        v.row("tabs", ui.Box { w: .Fill, h: .Px(ui.kit.sizes.MENU_TAB_BAR), pad: ui.Insets.xy(ui.kit.sizes.POPUP_PADDING, 0.0) }) { mut v =>
+            for page in desk.PAGES {
+                v.stack("", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    let look = ui.kit.IconButton { size: 40.0, active: page == a.menu.at.page, color: .Some(t.on_surface_variant) }
+                    ui.kit.icon_button(mut v, t, page.name(), page.icon(), look)
+                    v.on_click(.Menu(.Open { page }))
+                }
+            }
+        }
+    }
+}

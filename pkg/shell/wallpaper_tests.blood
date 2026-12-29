@@ -1,0 +1,37 @@
+namespace shell
+
+test "a fade starts as the old picture, ends as the new one and mixes every channel in between" {
+    let (old, new): (Vec<u32>, Vec<u32>) = ([0xff000000, 0xffff8000, 0xffffffff], [0xffffffff, 0xff0080ff, 0xffffffff])
+    assert mixed(old, new, 0) == old && mixed(old, new, 256) == new
+    assert mixed(old, new, 128) == [0xff7f7f7f, 0xff7f807f, 0xffffffff]
+    // a plain color is one pixel
+    assert mixed([0xff102030], new, 0) == [0xff102030, 0xff102030, 0xff102030]
+}
+
+test "what is transparent shows the background" {
+    let background: u32 = 0xff204060
+    assert flat(0, background) == background && flat(0xffabcdef, background) == 0xffabcdef
+    // half of white over it
+    let p = flat(0x80808080, background)
+    assert p >> 24 == 255 && ((p >> 16) & 255) >= 0x8f && ((p >> 16) & 255) <= 0x91
+}
+
+test "no pair of premultiplied pixels overflows a channel" (seed: u64, mut t: std.Tape) {
+    let a = t.pick(256).to_u32()
+    let p = a
+    // no color is more than its alpha
+    for _ in 0..3u64 { p = p << 8 | t.pick(a.to_u64() + 1).to_u32() }
+    let out = flat(p, 0xffffffff)
+    for shift in [0u32, 8, 16] { assert (out >> shift) & 255 >= (p >> shift) & 255 }
+}
+
+test "a picture fades in once, and what follows it doesn't" {
+    let first = coming(.None, [1u32], [2u32], 1000)
+    let second = coming(.Some(move first), [], [3u32], 1100)
+    assert second.old == [1u32] && second.new == [3u32] && second.start == 1000
+    let later = coming(.None, [], [4u32], 9000)
+    assert later.new == [4u32] && ui.progress(later.start, FADE_MS, 9000, .InOutQuad) == 1.0
+    // another wallpaper before the fade is over starts from what is on screen
+    let other = coming(.Some(move second), [5u32], [6u32], 1200)
+    assert other.old == [5u32] && other.new == [6u32] && other.start == 1200
+}

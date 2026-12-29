@@ -1,0 +1,156 @@
+namespace shell
+
+priv const SOUND_REGISTRY: u32 = 2
+
+/// A message of the daemon, in bytes.
+priv fn say(mut c: pipewire.Client, id: u32, opcode: u32, move args: Vec<pipewire.Pod>) {
+    let body = std.bytes.Bytes.new()
+    pipewire.Pod.Struct(args).encode(mut body)
+    let out = std.bytes.Bytes.new()
+    for word in [id, opcode << 24 | body.len().to_u32(), 0, 0] { out.push_u32_le(word) }
+    out.push_bytes(body)
+    c.receive(out)
+}
+
+priv fn pw_dict(pairs: [(str, str)]) -> pipewire.Pod {
+    let items: Vec<pipewire.Pod> = [.Int(pairs.len().to_i32())]
+    for (k, v) in pairs { items.push(.Str(k.clone())); items.push(.Str(v.clone())) }
+    .Struct(items)
+}
+
+priv fn appear(mut c: pipewire.Client, id: i32, interface: str, props: [(str, str)]) {
+    say(mut c, SOUND_REGISTRY, 0, [.Int(id), .Int(456), .Str("PipeWire:Interface:$interface"), .Int(3), pw_dict(props)])
+}
+
+/// An audio node at 50%. Proxies are numbered from 3 in the order things appear.
+priv fn pw_node(mut c: pipewire.Client, id: i32, proxy: u32, move class: str, move title: str) {
+    appear(mut c, id, "Node", [("media.class", class), ("node.name", "n$id"), ("node.description", title), ("object.serial", "10$id")])
+    say(mut c, proxy, 0, [.Int(0), .Int(0), .Int(0), .Long(31), .Int(0), .Int(0), .Id(1), .None, pw_dict([]), .Struct([.Int(1), .Id(2), .Int(6)])])
+    say(mut c, proxy, 1, [.Int(0), .Id(2), .Int(0), .Int(1), .Object { kind: 0x40002, id: 2, props: [
+        pipewire.Prop { key: 0x10004, value: .Bool(false) }, pipewire.Prop { key: 0x10008, value: .Array([.Float(0.125), .Float(0.125)]) }
+    ] }])
+}
+
+/// Two outputs, one input, and `streams` applications that play to the first output, all at 50%.
+priv fn sound_app(streams: i32) -> App {
+    let a = page_app()
+    pw_node(mut a.audio, 40, 3, "Audio/Sink", "Speakers")
+    pw_node(mut a.audio, 41, 4, "Audio/Sink", "Headset")
+    pw_node(mut a.audio, 42, 5, "Audio/Source", "Microphone")
+    appear(mut a.audio, 60, "Metadata", [("metadata.name", "default")])
+    for (key, name) in [("default.audio.sink", "n40"), ("default.audio.source", "n42")] {
+        say(mut a.audio, 6, 0, [.Int(0), .Str(key.clone()), .Str("Spa:String:JSON"), .Str("{ \"name\": \"$name\" }")])
+    }
+    for i in 0..streams {
+        pw_node(mut a.audio, 50 + i, 7 + 2 * i.to_u32(), "Stream/Output/Audio", "App $i")
+        appear(mut a.audio, 70 + i, "Link", [("link.output.node", "${50 + i}"), ("link.input.node", "40")])
+    }
+    a.audio.tx.clear()
+    a
+}
+
+priv fn near(x: f32, y: f32) -> bool { (x - y).abs() < 0.01 }
+
+/// Whether the daemon was asked for something with these words, which are forgotten.
+priv fn wrote(mut a: App, words: [str]) -> bool {
+    let raw = std.text.from_utf8_lossy(a.audio.tx.view_of())
+    a.audio.tx.clear()
+    words.all { w => raw.contains(w) }
+}
+
+priv fn sound_press(mut a: App, sym: u32) -> bool { a.sound_key(plain_key(sym), "", 0) }
+
+test "keys change volumes, mute, and leave what the menu uses alone" {
+    let a = sound_app(1)
+    assert sound_press(mut a, 'l') && near(a.audio.volume(40), 0.55)
+    assert sound_press(mut a, 0xff51) && sound_press(mut a, 'H') && near(a.audio.volume(40), 0.45)
+    assert sound_press(mut a, 'm') && a.audio.muted(40)
+    assert sound_press(mut a, 0xff0d) && !a.audio.muted(40)
+    assert sound_press(mut a, ' ') && a.audio.muted(40)
+    for sym in [0xff1bu32, 0xff09, 'e', 'b'] { assert !sound_press(mut a, sym) }
+    assert !a.sound_key(desk.Key { sym: 'm', ctrl: true }, "", 0)
+}
+
+/// Whether the frame at `path` is the highlighted one.
+priv fn lit(p: Page, path: str) -> bool {
+    p.canvas.px[(p.at(path).y + 3.0).to_u64() * 688 + 100] == p.app.theme.surface_container_highest.pixel()
+}
+
+test "the page lists what there is, and the focus frame follows the keyboard" {
+    provide { paint.Fonts } {
+        let p = Page.open(sound_app(1), .Sound)
+        // 22 pixel icons are 27 high here, with 6 around them; devices are 40
+        assert p.at("page/list/output").h == 39.0 && p.at("page/list/output").w == 674.0
+        assert p.at("page/list/sink-40").y == p.at("page/list/output").y + 43.0 && p.at("page/list/sink-41").y == p.at("page/list/sink-40").y + 44.0
+        assert p.at("page/list/input").h == 39.0 && p.at("page/list/source-42").h == 40.0 && p.at("page/list/app-50").h > 60.0
+        assert lit(p, "page/list/output") && !lit(p, "page/list/sink-40")
+        let _ = p.press('j')
+        assert !lit(p, "page/list/output") && lit(p, "page/list/sink-40")
+    }
+}
+
+test "a click picks a device, the slider sets a volume and the icon mutes" {
+    provide { paint.Fonts } {
+        let p = Page.open(sound_app(1), .Sound)
+        p.click("page/list/sink-41")
+        assert p.app.menu.sound.mixer.focus == .Sink(41) && wrote(mut p.app, ["default.configured.audio.sink", "n41"])
+        p.click("page/list/source-42")
+        assert wrote(mut p.app, ["default.configured.audio.source", "n42"])
+        p.click("page/list/output/volume/slider", 0.25)
+        assert near(p.app.audio.volume(40), 0.25)
+        p.click("page/list/input/volume/mute")
+        assert p.app.audio.muted(42) && !p.app.audio.muted(40)
+        // neither moves the focus
+        assert p.app.menu.sound.mixer.focus == .Source(42)
+        let r = p.at("page/list/app-50/volume/slider")
+        p.scene.pointer_move(r.x + 5.0, r.y + 5.0)
+        p.scene.pointer_wheel(120.0, p.now)
+        let _ = p.frame()
+        assert near(p.app.audio.volume(50), 0.55)
+    }
+}
+
+test "the chip unfolds the outputs, and picking one sends the application there" {
+    provide { paint.Fonts } {
+        let p = Page.open(sound_app(2), .Sound)
+        assert p.scene.rect("page/list/route-50-41").is_none()
+        p.click("page/list/app-50/title/chip")
+        assert p.app.menu.sound.mixer.focus == .App(50)
+        assert p.at("page/list/route-50-41").x == 32.0 && p.at("page/list/app-51").y > p.at("page/list/route-50-41").y
+        p.click("page/list/route-50-41")
+        assert wrote(mut p.app, ["target.object", "1041"])
+        assert p.scene.rect("page/list/route-50-41").is_none() && p.app.menu.sound.mixer.focus == .App(50)
+        p.click("page/list/app-50/title/chip")
+        p.click("page/list/app-50/title/chip")
+        assert p.scene.rect("page/list/route-50-41").is_none()
+    }
+}
+
+test "what the keyboard is on glides into view, and the page opens at the top again" {
+    provide { paint.Fonts } {
+        let p = Page.open(sound_app(6), .Sound)
+        let before = p.at("page/list/output").y
+        for _ in 0..11u64 { let _ = p.app.sound_key(plain_key('j'), "", p.now) }
+        assert p.app.menu.sound.mixer.focus == .App(55)
+        assert p.frame()
+        let last = p.at("page/list/app-55")
+        assert last.y + last.h == 472.0 && p.at("page/list/output").y < 0.0
+        for _ in 0..11u64 { let _ = p.press('k') }
+        assert p.at("page/list/output").y == 0.0
+        let _ = p.press('j')
+        for _ in 0..10u64 { let _ = p.press('j') }
+        p.app.enter_sound(p.now)
+        let _ = p.frame()
+        assert p.at("page/list/output").y == before && p.app.menu.sound.mixer.focus == .SinkVolume
+    }
+}
+
+test "without devices or applications there is nothing to break" {
+    provide { paint.Fonts } {
+        let p = Page.open(page_app(), .Sound)
+        for sym in [0xff53u32, 'm', ' ', 'j', 'l', ' ', 'j', 'k'] { assert p.press(sym) }
+        p.click("page/list/output/volume/slider")
+        p.click("page/list/input/volume/mute")
+        assert p.app.audio.nodes.is_empty()
+    }
+}

@@ -1,0 +1,154 @@
+/// Gradients: a table of colors and the way from a pixel to a place in it.
+namespace svg_icons
+
+priv struct Shader {
+    table: Vec<u32> = []
+    /// From the pixel grid to the gradient's own space.
+    inverse: svg.Transform
+    radial: bool = false
+    /// linear: start and direction over its squared length; radial: focus, and the way to the centre
+    x: f64 = 0.0, y: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0
+    fr: f64 = 0.0, dr: f64 = 0.0
+    repeat: bool = false, reflect: bool = false
+    /// A picture over the unit square instead of a gradient.
+    picture: Option<Picture> = .None
+}
+
+/// Premultiplied pixels of an embedded `<image>`.
+priv struct Picture { w: u64, h: u64, px: Vec<u32> }
+
+/// The node in a gradient's `href` chain that `find` accepts, itself first.
+priv fn chain(d: Doc, node: u64, find: (u64) -> bool) -> Option<u64> {
+    let at = node
+    for _ in 0..16 {
+        if find(at) { return .Some(at) }
+        let .Some(next) = link(d, prop(d, at, "href")) else { return .None }
+        at = next
+    }
+    .None
+}
+
+priv fn grad_prop(d: Doc, node: u64, name: str) -> view str from { d } {
+    if chain(d, node, { n => has(d, n, name) }) is .Some(n) { prop(d, n, name) } else { "" }
+}
+
+priv fn is_stop(d: Doc, node: u64) -> bool { d.nodes[node].tag == "stop" }
+
+@derive(Copy)
+priv struct Stop { at: f64, color: svg.Rgba8, opacity: f64 }
+
+priv fn stops(d: Doc, node: u64, style: Style) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    let owner = chain(d, node, { n => d.nodes[n].children.view_of().any({ c => is_stop(d, c) }) }) ?? node
+    for c in d.nodes[owner].children {
+        if !is_stop(d, c) || out.len() >= 256 { continue }
+        let floor = if out.len() > 0 { out[out.len() - 1].at } else { 0.0f64 }
+        let text = prop(d, c, "stop-color")
+        let color = if text == "currentColor" { inherit(d, c, style).color } else { color_of(text) ?? svg.rgba_black() }
+        out.push(Stop { at: fraction(prop(d, c, "offset"), 0.0).max(floor), color, opacity: fraction(prop(d, c, "stop-opacity"), 1.0) })
+    }
+    out
+}
+
+priv fn color_at(stops: [Stop], t: f64, opacity: f64) -> u32 {
+    let i: u64 = 0
+    while i < stops.len() && stops[i].at <= t { i += 1 }
+    let a = stops[if i > 0 { i - 1 } else { 0 }]
+    let b = stops[std.num.min(i, stops.len() - 1)]
+    let k = if b.at > a.at { ((t - a.at) / (b.at - a.at)).clamp(0.0, 1.0) } else { 0.0 }
+    let mix = [a.color.r, b.color.r, a.color.g, b.color.g, a.color.b, b.color.b]
+    let c = [0.0f64; 3]
+    for j in 0..3 {
+        let (from, to) = (mix[j * 2].to_f64(), mix[j * 2 + 1].to_f64())
+        c[j] = (from + (to - from) * k) / 255.0
+    }
+    let alpha = a.color.a.to_f64() / 255.0 * a.opacity * (1.0 - k) + b.color.a.to_f64() / 255.0 * b.opacity * k
+    pack(c[0], c[1], c[2], alpha * opacity)
+}
+
+/// The shader for painting something whose untransformed bounds are `box`. `None` paints nothing.
+priv fn shader(d: Doc, node: u64, tf: svg.Transform, box: svg.BBox, view: View, opacity: f64, style: Style) -> Option<Shader> {
+    let tag = d.nodes[node].tag
+    let radial = tag == "radialGradient"
+    if !radial && tag != "linearGradient" { return .None }
+    let list = stops(d, node, style)
+    if list.is_empty() { return .None }
+    let table: Vec<u32> = []
+    for i in 0..256 { table.push(color_at(list, i.to_f64() / 255.0, opacity)) }
+
+    let user = grad_prop(d, node, "gradientUnits") == "userSpaceOnUse"
+    let space = transform_of(grad_prop(d, node, "gradientTransform"))
+    if !user {
+        let (w, h) = (box.max_x - box.min_x, box.max_y - box.min_y)
+        if !(w > 0.0 && h > 0.0) { return .None }
+        space = svg.tf_mul(svg.Transform { a: w, b: 0.0, c: 0.0, d: h, e: box.min_x, f: box.min_y }, space)
+    }
+    let .Some(inverse) = svg.tf_mul(tf, space).invert() else { return .None }
+    let (w, h, diagonal) = if user { (view.w, view.h, diagonal(view)) } else { (1.0f64, 1.0f64, 1.0f64) }
+    let spread = grad_prop(d, node, "spreadMethod")
+    let s = Shader { table, inverse, radial, repeat: spread == "repeat", reflect: spread == "reflect" }
+    if radial {
+        let cx = length(grad_prop(d, node, "cx"), w, w / 2.0)
+        let cy = length(grad_prop(d, node, "cy"), h, h / 2.0)
+        let r = length(grad_prop(d, node, "r"), diagonal, diagonal / 2.0)
+        let fx = length(grad_prop(d, node, "fx"), w, cx)
+        let fy = length(grad_prop(d, node, "fy"), h, cy)
+        if !(r > 0.0) { return .None }
+        // a focus outside the circle moves to its edge
+        let off = ((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)).sqrt()
+        if off > r * 0.999 { fx = cx + (fx - cx) * r * 0.999 / off; fy = cy + (fy - cy) * r * 0.999 / off }
+        s.x = fx; s.y = fy; s.dx = cx - fx; s.dy = cy - fy
+        s.fr = length(grad_prop(d, node, "fr"), diagonal, 0.0)
+        s.dr = r - s.fr
+    } else {
+        let x = length(grad_prop(d, node, "x1"), w, 0.0)
+        let y = length(grad_prop(d, node, "y1"), h, 0.0)
+        let dx = length(grad_prop(d, node, "x2"), w, w) - x
+        let dy = length(grad_prop(d, node, "y2"), h, 0.0) - y
+        let len = dx * dx + dy * dy
+        if len > 0.0 {
+            s.x = x; s.y = y; s.dx = dx / len; s.dy = dy / len
+        } else {
+            // no direction: the last color everywhere
+            for i in 0..256 { s.table[i] = s.table[255] }
+        }
+    }
+    .Some(s)
+}
+
+/// The color of the pixel whose centre is (x, y).
+priv fn shade(s: Shader, x: f64, y: f64) -> u32 {
+    let p = s.inverse.apply(x, y)
+    if s.picture is .Some(img) {
+        return texel(img, p.x * img.w.to_f64() - 0.5, p.y * img.h.to_f64() - 0.5)
+    }
+    let (px, py) = (p.x - s.x, p.y - s.y)
+    let t = px * s.dx + py * s.dy
+    if s.radial {
+        // the circle around the moving centre whose edge passes through the point
+        let a = s.dx * s.dx + s.dy * s.dy - s.dr * s.dr
+        let b = t + s.fr * s.dr
+        let c = px * px + py * py - s.fr * s.fr
+        if a.abs() < 1.0e-12 { t = c / (2.0 * b) } else {
+            let root = b * b - a * c
+            if root < 0.0 { return 0 }
+            t = (b - root.sqrt()) / a
+        }
+    }
+    if s.repeat { t -= t.floor() }
+    if s.reflect { t = (t - 2.0 * (t / 2.0).floor()); if t > 1.0 { t = 2.0 - t } }
+    // NaN from a degenerate gradient lands on the first color
+    let i = (t.clamp(0.0, 1.0) * 255.0 + 0.5).to_u64()
+    s.table[i]
+}
+
+/// The picture between the pixels around (x, y), repeating its edges outwards.
+priv fn texel(img: Picture, x: f64, y: f64) -> u32 {
+    let (u, v) = (x.clamp(0.0, img.w.to_f64() - 1.0), y.clamp(0.0, img.h.to_f64() - 1.0))
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let (right, below) = (std.num.min(i + 1, img.w - 1), std.num.min(j + 1, img.h - 1))
+    let (fx, fy) = (part(u - u.floor()), part(v - v.floor()))
+    let top = scale(img.px[j * img.w + i], 255 - fx) + scale(img.px[j * img.w + right], fx)
+    let bottom = scale(img.px[below * img.w + i], 255 - fx) + scale(img.px[below * img.w + right], fx)
+    scale(top, 255 - fy) + scale(bottom, fy)
+}

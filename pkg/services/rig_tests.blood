@@ -1,0 +1,98 @@
+/// The other end of the bus: reads what a hub sent and answers in the peers' place.
+namespace services
+
+priv const US: str = ":1.7"
+
+/// Everything queued since the last look, as the bus would read it.
+priv fn sent(mut bus: Bus) -> Vec<dbus.Message> needs { std.test.Asserts } {
+    let out: Vec<dbus.Message> = []
+    // a connection that is already open reads our bytes like any others
+    let reader = dbus.Conn.new(0)
+    reader.receive(b"OK 00\r\n")
+    let raw = bus.conn.tx.view_of().to_vec()
+    bus.conn.tx.clear()
+    let begin: u64 = if std.bytes.starts_with(raw, b"BEGIN\r\n") { 7 } else { 0 }
+    reader.receive(raw[begin..])
+    assert reader.failed.is_none()
+    while reader.next_message() is .Some(m) { out.push(m) }
+    out
+}
+
+/// The bytes of a bus that accepted us as `US`; hello is always our first call.
+priv fn greeting() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("OK 00\r\n")
+    out.push_bytes(from_bus(.{ kind: .Reply, reply_to: 1, body: [dbus.Value.str(US)] }))
+    out
+}
+
+priv fn from_bus(move m: dbus.Message) -> std.bytes.Bytes {
+    if m.serial == 0 { m.serial = 99 }
+    if m.sender == "" { m.sender = dbus.BUS }
+    m.to_bytes()
+}
+
+/// The first of `calls` to `member` on `path`, or any path when it is `""`.
+priv fn call_to(calls: Vec<dbus.Message>, member: str, path: str) -> dbus.Message needs { std.test.Asserts } {
+    for m in calls { if m.member == member && (path == "" || m.path == path) { return m.clone() } }
+    dbg(members(calls))
+    std.test.fail_msg("no call to $member")
+    dbus.Message { kind: .Call }
+}
+
+priv fn members(calls: Vec<dbus.Message>) -> Vec<str> { [m.member.clone() for m in calls] }
+
+priv fn reply(call: dbus.Message, sender: str, move body: Vec<dbus.Value>) -> std.bytes.Bytes {
+    from_bus(.{ kind: .Reply, reply_to: call.serial, sender: sender.clone(), body })
+}
+
+priv fn failure(call: dbus.Message) -> std.bytes.Bytes {
+    from_bus(.{ kind: .Error, reply_to: call.serial, error: "org.freedesktop.DBus.Error.ServiceUnknown", body: [dbus.Value.str("gone")] })
+}
+
+priv fn signal(sender: str, path: str, iface: str, member: str, move body: Vec<dbus.Value>) -> std.bytes.Bytes {
+    from_bus(.{ kind: .Signal, sender: sender.clone(), path: path.clone(), iface: iface.clone(), member: member.clone(), body })
+}
+
+priv fn method(sender: str, path: str, iface: str, member: str, move body: Vec<dbus.Value>) -> std.bytes.Bytes {
+    from_bus(.{ kind: .Call, sender: sender.clone(), path: path.clone(), iface: iface.clone(), member: member.clone(), body })
+}
+
+priv fn owner_changed(name: str, old: str, new: str) -> std.bytes.Bytes {
+    signal(dbus.BUS, dbus.BUS_PATH, dbus.BUS, "NameOwnerChanged", [dbus.Value.str(name), dbus.Value.str(old), dbus.Value.str(new)])
+}
+
+priv fn changed(sender: str, path: str, iface: str, move props: Vec<(str, dbus.Value)>) -> std.bytes.Bytes {
+    signal(sender, path, dbus.PROPERTIES, "PropertiesChanged", [dbus.Value.str(iface), dbus.Value.props(props), dbus.Value.strs([])])
+}
+
+priv fn paths(items: [str]) -> dbus.Value { .Array { of: "o", items: [dbus.Value.path(s) for s in items] } }
+
+priv fn session_events(mut s: Session) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while s.next_event() is .Some(e) { out.push(e) }
+    out
+}
+
+priv fn system_events(mut s: System) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while s.next_event() is .Some(e) { out.push(e) }
+    out
+}
+
+/// A session that greeted the bus, with the calls it began with.
+priv fn session() -> (Session, Vec<dbus.Message>) needs { std.test.Asserts } {
+    let s = Session.new(1000, "Spotify")
+    s.bus.conn.tx.clear()
+    s.receive(greeting())
+    let calls = sent(mut s.bus)
+    (s, calls)
+}
+
+priv fn system() -> (System, Vec<dbus.Message>) needs { std.test.Asserts } {
+    let s = System.new(1000)
+    s.bus.conn.tx.clear()
+    s.receive(greeting())
+    let calls = sent(mut s.bus)
+    (s, calls)
+}

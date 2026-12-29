@@ -1,0 +1,276 @@
+/// Outlines: filled by accumulating signed area, stroked by distance.
+namespace paint
+
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) { p.segments.push(.Move { x, y }) }
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) { p.segments.push(.Line { x, y }) }
+pub fn Path.arc_to(mut p: Path, x: f32, y: f32, r: f32, cw: bool) { p.segments.push(.Arc { x, y, r, cw }) }
+pub fn Path.close(mut p: Path) { p.segments.push(.Close) }
+
+@derive(Copy)
+priv struct Point { x: f32, y: f32 }
+
+/// What a segment turns into once the point before it is known.
+@derive(Copy)
+priv enum Piece {
+    Line { a: Point, b: Point }
+    Arc { a: Point, b: Point, center: Point, r: f32, cw: bool }
+}
+
+/// Walks a path piece by piece.
+@derive(Copy)
+priv struct Pen { start: Point = Point { x: 0.0, y: 0.0 }, at: Point = Point { x: 0.0, y: 0.0 } }
+
+/// The piece `s` draws, if any. Everything it returns is finite.
+priv fn advance(mut pen: Pen, s: Segment) -> Option<Piece> {
+    let a = pen.at
+    match s {
+        .Move { x, y } => {
+            pen.start = Point { x: tame(x), y: tame(y) }
+            pen.at = pen.start
+            .None
+        }
+        .Line { x, y } => {
+            pen.at = Point { x: tame(x), y: tame(y) }
+            .Some(.Line { a, b: pen.at })
+        }
+        .Arc { x, y, r, cw } => {
+            pen.at = Point { x: tame(x), y: tame(y) }
+            .Some(arc(a, pen.at, tame(r), cw))
+        }
+        .Close => {
+            pen.at = pen.start
+            .Some(.Line { a, b: pen.start })
+        }
+    }
+}
+
+/// The shorter arc from `a` to `b`. One whose radius is too small to span them becomes a half circle.
+priv fn arc(a: Point, b: Point, r: f32, cw: bool) -> Piece {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let chord = (dx * dx + dy * dy).sqrt()
+    if chord < 0.001 || !(r > 0.0) { return .Line { a, b } }
+    let radius = r.max(chord / 2.0)
+    // y grows downwards, so turning clockwise keeps the centre on the right hand: (-dy, dx)
+    let apart = (radius * radius - chord * chord / 4.0).max(0.0).sqrt() / chord
+    let side = if cw { apart } else { -apart }
+    let center = Point { x: (a.x + b.x) / 2.0 - dy * side, y: (a.y + b.y) / 2.0 + dx * side }
+    .Arc { a, b, center, r: radius, cw }
+}
+
+/// Chords that stay within 1/20 pixel of the circle.
+priv fn chords(sweep: f32, r: f32) -> u64 { (sweep * (r * 2.5).sqrt()).ceil().clamp(1.0, 512.0).to_u64() }
+
+/// How far apart `a` and `b` are seen from `center`, 0..=pi.
+priv fn angle(a: Point, b: Point, center: Point) -> f32 {
+    let (ax, ay, bx, by) = (a.x - center.x, a.y - center.y, b.x - center.x, b.y - center.y)
+    (ax * by - ay * bx).abs().atan2(ax * bx + ay * by)
+}
+
+@derive(Copy)
+priv struct Extent { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+priv fn extent(piece: Piece) -> Extent {
+    let (a, b, bulge) = match piece {
+        .Line { a, b } => (a, b, 0.0f32)
+        .Arc { a, b, r, .. } => {
+            // how far the shorter arc leaves its chord
+            let half = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)) / 4.0
+            (a, b, r - (r * r - half).max(0.0).sqrt())
+        }
+    }
+    Extent { x0: a.x.min(b.x) - bulge, y0: a.y.min(b.y) - bulge, x1: a.x.max(b.x) + bulge, y1: a.y.max(b.y) + bulge }
+}
+
+/// What the whole path spans.
+priv fn path_extent(p: Path) -> Extent {
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (FAR, FAR, -FAR, -FAR)
+    let pen = Pen {}
+    for s in p.segments {
+        let .Some(piece) = advance(mut pen, s) else { continue }
+        let e = extent(piece)
+        x0 = x0.min(e.x0)
+        y0 = y0.min(e.y0)
+        x1 = x1.max(e.x1)
+        y1 = y1.max(e.y1)
+    }
+    Extent { x0, y0, x1, y1 }
+}
+
+/// Fills the inside. Subpaths are closed; overlapping parts wound the same way stay filled.
+pub fn Canvas.fill_path(mut c: Canvas, p: Path, color: Color) {
+    let e = path_extent(p)
+    let b = bounds(c, e.x0, e.y0, e.x1, e.y1)
+    if b.x0 == b.x1 || b.y0 == b.y1 { return }
+    // rows are summed over the path's whole width whatever the clip, so that repainting a part
+    // rounds to the very same pixels
+    let left = e.x0.floor().clamp(0.0, c.w.to_f32()).to_u64()
+    let right = e.x1.ceil().clamp(0.0, c.w.to_f32()).to_u64()
+    // two spare columns take the area to the right of the last pixel
+    let stride = right - left + 2
+    c.area.clear()
+    fit(mut c.area, stride * (b.y1 - b.y0), 0.0)
+    let field = Field { x: left.to_f32(), w: (right - left).to_f32(), y0: b.y0.to_f32(), y1: b.y1.to_f32(), stride }
+    let pen = Pen {}
+    for s in p.segments {
+        // filling needs every subpath closed
+        if s is .Move { .. } { line(mut c.area, field, pen.at, pen.start) }
+        let .Some(piece) = advance(mut pen, s) else { continue }
+        match piece {
+            .Line { a, b } => line(mut c.area, field, a, b)
+            .Arc { a, b, center, r, cw } => {
+                let sweep = if cw { angle(a, b, center) } else { -angle(a, b, center) }
+                let n = chords(sweep.abs(), r)
+                let from = a
+                for i in 1..n {
+                    let (sin, cos) = (sweep * i.to_f32() / n.to_f32()).sin_cos()
+                    let (dx, dy) = (a.x - center.x, a.y - center.y)
+                    let to = Point { x: center.x + dx * cos - dy * sin, y: center.y + dx * sin + dy * cos }
+                    line(mut c.area, field, from, to)
+                    from = to
+                }
+                line(mut c.area, field, from, b)
+            }
+        }
+    }
+    line(mut c.area, field, pen.at, pen.start)
+    let ink = Ink.Flat(color.pixel())
+    for y in b.y0..b.y1 {
+        let at = (y - b.y0) * stride
+        integrate(c.area.view_of()[at..at + stride], mut c.mask.slice_mut(left, right))
+        masked_span(mut c, y, b.x0, b.x1, ink)
+    }
+}
+
+/// Sums area deltas into coverage.
+priv fn integrate(area: [f32], mut mask: [u8]) {
+    let sum: f32 = 0.0
+    let deltas = area[0..mask.len()]
+    for i in 0..mask.len() {
+        sum += deltas[i]
+        mask[i] = byte(sum.abs().min(1.0))
+    }
+}
+
+/// The columns from `x` on and the rows `y0..y1` being filled, `stride` deltas a row.
+@derive(Copy)
+priv struct Field { x: f32, w: f32, y0: f32, y1: f32, stride: u64 }
+
+/// Adds the edge from `p` to `q`: how much area each pixel gains to the right of it.
+priv fn line(mut area: Vec<f32>, f: Field, p: Point, q: Point) {
+    // also keeps the slope finite
+    if (p.y - q.y).abs() < 0.000001 { return }
+    let down = p.y < q.y
+    let (a, b) = if down { (p, q) } else { (q, p) }
+    let (ax, ay, bx, by) = (a.x - f.x, a.y, b.x - f.x, b.y)
+    let slope = (bx - ax) / (by - ay)
+    let y = ay.max(f.y0)
+    let end = by.min(f.y1)
+    let sign: f32 = if down { 1.0 } else { -1.0 }
+    while y < end {
+        let row = y.floor()
+        // stop at the next row and wherever the edge crosses a side of the field, so that what is
+        // outside can be moved onto the side without changing what is inside
+        let next = end.min(row + 1.0)
+        let x = ax + (y - ay) * slope
+        for side in [0.0f32, f.w] {
+            let cross = ay + (side - ax) / slope
+            if cross > y + 0.0001 && cross < next { next = cross }
+        }
+        let x_end = (ax + (next - ay) * slope).clamp(0.0, f.w)
+        add(mut area, (row - f.y0).to_u64() * f.stride, x.clamp(0.0, f.w), x_end, (next - y) * sign)
+        y = next
+    }
+}
+
+/// Spreads an edge of height `dy` going from x0 to x1 within one row starting at `at`.
+priv fn add(mut area: Vec<f32>, at: u64, x0: f32, x1: f32, dy: f32) {
+    let (lo, hi) = if x0 < x1 { (x0, x1) } else { (x1, x0) }
+    let first = lo.floor()
+    let i = at + first.to_u64()
+    if hi <= first + 1.0 {
+        // within one pixel: the trapezoid to the right of the edge's middle
+        let part = dy * (first + 1.0 - (lo + hi) / 2.0)
+        area[i] += part
+        area[i + 1] += dy - part
+        return
+    }
+    let per_x = dy / (hi - lo)
+    let covered: f32 = 0.0
+    let last: f32 = 0.0
+    let column = first
+    let j = i
+    while column < hi {
+        // height gained inside this column, and the area it leaves to its right in the column
+        let from = lo.max(column)
+        let to = hi.min(column + 1.0)
+        let gained = per_x * (to - from)
+        let value = covered + gained * (column + 1.0 - (from + to) / 2.0)
+        area[j] += value - last
+        last = value
+        covered += gained
+        column += 1.0
+        j += 1
+    }
+    area[j] += dy - last
+}
+
+/// Draws a line of `width` centred on the outline, with round ends and corners. Lines thinner than a
+/// pixel fade instead.
+pub fn Canvas.stroke_path(mut c: Canvas, p: Path, width: f32, color: Color) {
+    if !(width > 0.0) { return }
+    let wide = width.clamp(1.0, FAR)
+    let reach = wide / 2.0 + 0.5
+    let whole = path_extent(p)
+    let b = bounds(c, whole.x0 - reach, whole.y0 - reach, whole.x1 + reach, whole.y1 + reach)
+    if b.x0 == b.x1 || b.y0 == b.y1 { return }
+    let stride = b.x1 - b.x0
+    c.area.clear()
+    fit(mut c.area, stride * (b.y1 - b.y0), 0.0)
+    let pen = Pen {}
+    for s in p.segments {
+        let .Some(piece) = advance(mut pen, s) else { continue }
+        let e = extent(piece)
+        let near = bounds(c, e.x0 - reach, e.y0 - reach, e.x1 + reach, e.y1 + reach)
+        for y in near.y0..near.y1 {
+            let at = (y - b.y0) * stride
+            for x in near.x0..near.x1 {
+                let d = distance(piece, Point { x: x.to_f32() + 0.5, y: y.to_f32() + 0.5 })
+                let i = at + x - b.x0
+                c.area[i] = c.area[i].max(reach - d)
+            }
+        }
+    }
+    let ink = Ink.Flat(color.pixel())
+    let thin = width.min(1.0)
+    for y in b.y0..b.y1 {
+        let at = (y - b.y0) * stride
+        for x in b.x0..b.x1 { c.mask[x] = byte(unit(c.area[at + x - b.x0]) * thin) }
+        masked_span(mut c, y, b.x0, b.x1, ink)
+    }
+}
+
+/// From `p` to the nearest point of the piece.
+priv fn distance(piece: Piece, p: Point) -> f32 {
+    match piece {
+        .Line { a, b } => {
+            let (dx, dy) = (b.x - a.x, b.y - a.y)
+            let len = dx * dx + dy * dy
+            let t = if len > 0.0 { unit(((p.x - a.x) * dx + (p.y - a.y) * dy) / len) } else { 0.0 }
+            apart(p, Point { x: a.x + dx * t, y: a.y + dy * t })
+        }
+        .Arc { a, b, center, r, cw } => {
+            let after_a = turn(center, a, p)
+            let before_b = turn(center, p, b)
+            let within = if cw { after_a >= 0.0 && before_b >= 0.0 } else { after_a <= 0.0 && before_b <= 0.0 }
+            if within { (apart(p, center) - r).abs() } else { apart(p, a).min(apart(p, b)) }
+        }
+    }
+}
+
+priv fn apart(a: Point, b: Point) -> f32 { ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt() }
+
+/// Positive when going from `a` to `b` around `center` turns clockwise on screen.
+priv fn turn(center: Point, a: Point, b: Point) -> f32 {
+    (a.x - center.x) * (b.y - center.y) - (a.y - center.y) * (b.x - center.x)
+}

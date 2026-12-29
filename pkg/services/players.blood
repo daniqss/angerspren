@@ -1,0 +1,159 @@
+/// Media players over MPRIS, and the one the shell follows.
+namespace services
+
+priv const MPRIS: str = "org.mpris.MediaPlayer2"
+priv const MPRIS_PATH: str = "/org/mpris/MediaPlayer2"
+priv const MPRIS_PLAYER: str = "org.mpris.MediaPlayer2.Player"
+
+@derive(Copy, Eq, Show)
+pub enum Playback { Stopped, Paused, Playing }
+
+@derive(Eq, Show)
+pub struct Player {
+    /// Its bus name, `org.mpris.MediaPlayer2.something`.
+    pub name: str
+    /// What it calls itself.
+    pub identity: str = ""
+    pub title: str = ""
+    pub album: str = ""
+    /// The track's artists, or the album's when the track names none.
+    pub artist: str = ""
+    pub art_url: str = ""
+    pub playback: Playback = .Stopped
+    pub can_next: bool = false
+    pub can_previous: bool = false
+    pub can_play: bool = false
+    pub can_pause: bool = false
+    /// Without it none of the above can be used.
+    pub can_control: bool = false
+    /// The unique name behind `name`, known from its first answer.
+    priv owner: str = ""
+    /// It was there before us, so what it plays is no news.
+    priv initial: bool
+    /// The answers we wait for, 0 once here.
+    priv naming: u32
+    priv loading: u32
+}
+
+pub fn Player.playing(p: Player) -> bool { p.playback is .Playing }
+pub fn Player.can_go_next(p: Player) -> bool { p.can_control && p.can_next }
+pub fn Player.can_go_previous(p: Player) -> bool { p.can_control && p.can_previous }
+pub fn Player.can_toggle(p: Player) -> bool { p.can_control && if p.playing() { p.can_pause } else { p.can_play } }
+
+pub struct Players {
+    pub list: Vec<Player>
+    /// The followed player is the first whose bus name or identity contains this, in any case.
+    pub filter: str
+    priv listing: u32
+    /// The followed player's song, to tell a new one from other changes.
+    priv song: (str, str)
+}
+
+pub fn Players.new(filter: str) -> Players { Players { list: [], filter: filter.lower(), listing: 0, song: ("", "") } }
+
+pub fn Players.start(mut p: Players, mut bus: Bus) {
+    bus.conn.add_match("type='signal',interface='${dbus.PROPERTIES}',member='PropertiesChanged',path='$MPRIS_PATH'")
+    p.listing = bus.conn.call(dbus.BUS, dbus.BUS_PATH, dbus.BUS, "ListNames", [])
+}
+
+/// The followed player.
+pub fn Players.current(p: Players) -> Option<view Player> {
+    for i in 0..p.list.len() {
+        let one = p.list[i]
+        if one.naming == 0 && one.owner != "" && "${one.identity}${one.name}".lower().contains(p.filter) { return .Some(p.list[i]) }
+    }
+    .None
+}
+
+/// A copy to compare, without the bookkeeping nobody sees.
+priv fn Players.followed(p: Players) -> Option<Player> {
+    if p.current() is .Some(one) { .Some(Player { loading: 0, ..one.to_owned() }) } else { .None }
+}
+
+pub fn Players.next(p: Players, mut bus: Bus) { if p.current() is .Some(one) && one.can_go_next() { one.tell(mut bus, "Next") } }
+pub fn Players.previous(p: Players, mut bus: Bus) { if p.current() is .Some(one) && one.can_go_previous() { one.tell(mut bus, "Previous") } }
+
+/// Plays or pauses.
+pub fn Players.toggle(p: Players, mut bus: Bus) {
+    if p.current() is .Some(one) && one.can_toggle() { one.tell(mut bus, if one.playing() { "Pause" } else { "Play" }) }
+}
+
+priv fn Player.tell(p: Player, mut bus: Bus, member: str) { bus.conn.tell(p.name, MPRIS_PATH, MPRIS_PLAYER, member, []) }
+
+priv fn Players.add(mut p: Players, mut bus: Bus, name: str, initial: bool) {
+    if !name.starts_with("$MPRIS.") || p.list.any({ x => x.name == name }) { return }
+    p.list.push(Player {
+        name: name.clone(), initial, naming: bus.conn.get_all(name, MPRIS_PATH, MPRIS), loading: bus.conn.get_all(name, MPRIS_PATH, MPRIS_PLAYER)
+    })
+}
+
+pub fn Players.handle(mut p: Players, mut bus: Bus, m: dbus.Message) {
+    let before = p.followed()
+    let quiet = false
+    if owner_change(m) is .Some((name, owner)) {
+        p.list.retain { x => x.name != name }
+        if owner != "" { p.add(mut bus, name, false) }
+    } else if m.reply_to != 0 && m.reply_to == p.listing {
+        for name in answer(m).to_strs() { p.add(mut bus, name, true) }
+    } else if property_change(m) is .Some((iface, props)) {
+        for one in mut p.list {
+            if one.owner != m.sender { continue }
+            if iface == MPRIS_PLAYER { describe_player(mut one, props) }
+            if iface == MPRIS { set_text(mut one.identity, props, "Identity") }
+            // properties can be announced as changed without the new value
+            if iface == MPRIS_PLAYER && m.arg(2) is .Some(names) && names.len() > 0 {
+                one.loading = bus.conn.get_all(one.name, MPRIS_PATH, MPRIS_PLAYER)
+            }
+        }
+    } else if m.reply_to != 0 {
+        for one in mut p.list {
+            if m.reply_to == one.naming {
+                one.naming = 0
+                one.identity = answer(m).get_str("Identity")
+            } else if m.reply_to == one.loading {
+                one.loading = 0
+                if m.kind is .Reply { one.owner = m.sender.clone() }
+                describe_player(mut one, answer(m))
+            } else {
+                continue
+            }
+            quiet = one.initial
+            one.initial = one.initial && (one.naming != 0 || one.loading != 0)
+        }
+    }
+    p.compare(mut bus, before, quiet)
+}
+
+/// Raises what changed about the followed player. `quiet` hides the song it was already playing.
+priv fn Players.compare(mut p: Players, mut bus: Bus, before: Option<Player>, quiet: bool) {
+    let now = p.followed()
+    if now != before { bus.raise(.PlayerChanged) }
+    let song = if now is .Some(one) { (one.title.clone(), one.art_url.clone()) } else { ("", "") }
+    if song == p.song { return }
+    if song.0 != "" && !quiet { bus.raise(.TrackChanged) }
+    p.song = song
+}
+
+priv fn describe_player(mut p: Player, props: dbus.Value) {
+    if props.get("PlaybackStatus") is .Some(v) {
+        p.playback = match v.text() { "Playing" => .Playing, "Paused" => .Paused, _ => .Stopped }
+    }
+    set_flag(mut p.can_next, props, "CanGoNext")
+    set_flag(mut p.can_previous, props, "CanGoPrevious")
+    set_flag(mut p.can_play, props, "CanPlay")
+    set_flag(mut p.can_pause, props, "CanPause")
+    set_flag(mut p.can_control, props, "CanControl")
+    // the metadata comes whole or not at all
+    let .Some(track) = props.get("Metadata") else { return }
+    p.title = track.get_str("xesam:title")
+    p.album = track.get_str("xesam:album")
+    p.art_url = track.get_str("mpris:artUrl")
+    p.artist = names_in(track, "xesam:artist")
+    if p.artist == "" { p.artist = names_in(track, "xesam:albumArtist") }
+}
+
+/// A list of names, which some players send as one string.
+priv fn names_in(track: dbus.Value, key: str) -> str {
+    let .Some(v) = track.get(key) else { return "" }
+    if v.as_str() is .Some(s) { s.to_owned() } else { std.text.join(v.to_strs(), ", ") }
+}

@@ -1,0 +1,94 @@
+/// The power page: what ends or pauses the session on top, and every battery UPower knows below: the
+/// laptop's own, and those of headphones, mice and controllers.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum PowerMsg {
+    /// the pointer came over an action
+    Point { action: u64 }
+    Run { action: u64 }
+}
+
+@derive(Copy)
+pub struct PowerPage { pub action: u64 = 0 }
+
+pub fn PowerPage.new() -> PowerPage { PowerPage {} }
+
+pub fn App.enter_power(mut a: App, now: u64) { a.menu.power = PowerPage.new() }
+
+pub fn App.update_power(mut a: App, move msg: PowerMsg, info: ui.Info, now: u64) {
+    match msg {
+        .Point(action) => a.menu.power.action = action
+        .Run(action) => {
+            a.close_menu()
+            a.launch(desk.power_actions()[action].argv.clone())
+        }
+    }
+}
+
+pub fn App.power_key(mut a: App, key: desk.Key, text: str, now: u64) -> bool {
+    let (at, count) = (a.menu.power.action, desk.power_actions().len())
+    match ui_key(key) {
+        .Left | .Char('h') => a.menu.power.action = (at + count - 1) % count
+        .Right | .Char('l') => a.menu.power.action = (at + 1) % count
+        .Enter => a.update_power(.Run(at), ui.Info {}, now)
+        _ => return false
+    }
+    true
+}
+
+/// As tall as a page may get inside its padding.
+priv const POWER_MOST: f32 = ui.kit.sizes.MENU_PAGE_HEIGHT - 2.0 * (ui.kit.sizes.POPUP_PADDING + 4.0)
+
+/// Only as tall as its content: the menu shrinks to it.
+pub fn draw_power(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let t = a.theme
+    let batteries = a.system.power.batteries()
+    v.col("", ui.Box { w: .Fill, max_h: POWER_MOST, gap: 14.0 }) { mut v =>
+        v.row("actions", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            let actions = desk.power_actions()
+            for i in 0..actions.len() { draw_action(mut v, t, actions[i], i, a.menu.power.action == i) }
+        }
+        ui.kit.section_header(mut v, t, "Batteries", ui.Insets { t: 8.0 })
+        if batteries.is_empty() {
+            v.text("No batteries reported by upower", ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, color: .Color(t.outline) })
+        }
+        v.scroll("batteries", ui.Box { w: .Fill, h: .Fill, gap: 10.0, clip: true }, ui.Scroll { bar: .Some(t.scroll_bar()) }) { mut v =>
+            for d in batteries { draw_battery(mut v, t, d) }
+        }
+    }
+}
+
+/// The first one, which can lose work, is red.
+priv fn draw_action(mut v: ui.View<Msg>, t: ui.kit.Theme, action: desk.PowerAction, i: u64, selected: bool) {
+    let (fill, on) = if i == 0 { (t.error, t.on_error) } else { (t.primary, t.on_primary) }
+    let bg = v.animate_color("color-$i", if selected { fill } else { t.surface_container }, ui.kit.sizes.ANIM_MS, .Linear)
+    let box = ui.Box {
+        w: .Fill, h: .Px(104.0), gap: 8.0, align: .Center, justify: .Center, bg: .Color(bg), radius: paint.Radii.all(ui.kit.sizes.RADIUS)
+        border: if selected { 0.0 } else { ui.kit.sizes.BORDER }, border_color: t.outline_variant, cursor: .Hand
+    }
+    v.col("action-$i", box) { mut v =>
+        v.icon(action.icon, ui.Icon { size: 32.0, weight: 600, fill: selected, color: .Color(if selected { on } else { t.on_surface }) })
+        let color = if selected { on } else { t.on_surface_variant }
+        v.text(action.name, ui.Text { size: ui.kit.sizes.TEXT_SMALL, weight: 600, color: .Color(color) })
+    }
+    v.on_enter(.Menu(.Power(.Point(i))))
+    v.on_click(.Menu(.Power(.Run(i))))
+}
+
+priv fn draw_battery(mut v: ui.View<Msg>, t: ui.kit.Theme, d: services.PowerDevice) {
+    let low = d.percentage < 20.0
+    v.row("", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+        let color = if low { t.error } else { t.on_surface }
+        v.icon(d.symbol(), ui.Icon { size: ui.kit.sizes.ICON_LARGE, w: .Px(28.0), align: .Center, color: .Color(color) })
+        v.col("", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.row("", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                v.text(d.name(), ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, color: .Color(t.on_surface), w: .Fill })
+                v.text(d.state_text(), ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface_variant) })
+            }
+            let color = if low { t.error } else { t.primary }
+            ui.kit.meter(mut v, t, d.path, ui.kit.Slider { value: d.percentage.to_f32() / 100.0, thickness: 8.0, color: .Some(color) })
+        }
+        v.text("${d.level()}%", ui.Text { size: ui.kit.sizes.TEXT_MEDIUM, color: .Color(t.on_surface_variant), w: .Px(40.0), align: .End })
+    }
+}

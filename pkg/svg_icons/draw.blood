@@ -1,0 +1,445 @@
+/// Walking the tree and painting it.
+namespace svg_icons
+
+/// `<use>` can repeat a subtree exponentially; past these a drawing stays unfinished.
+priv const MAX_VISITS: u64 = 100_000
+priv const MAX_DEPTH: u64 = 64
+/// Pixels of offscreen layers one file may ask for.
+priv const MAX_LAYER_WORK: u64 = 400_000_000
+priv const MAX_SIDE: u32 = 4096
+
+/// The size percentages refer to.
+@derive(Copy)
+priv struct View { w: f64, h: f64 }
+
+priv fn diagonal(v: View) -> f64 { ((v.w * v.w + v.h * v.h) / 2.0).sqrt() }
+
+priv struct Render {
+    w: u64
+    h: u64
+    layer: Vec<u32>
+    /// Where outlines are rasterised before they get their colors.
+    cover: svg.Canvas
+    raster: svg.RasterScratch
+    stroke: svg.StrokeScratch
+    /// Drawing a clip path: only silhouettes count.
+    clipping: bool = false
+    visits: u64 = 0
+    work: u64 = 0
+}
+
+/// Width and height the file asks for, from its `viewBox` when it doesn't.
+pub fn Doc.size(d: Doc) -> (f32, f32) {
+    let box = view_box(d, d.root)
+    let (bw, bh) = if box is .Some(b) { (b[2], b[3]) } else { (100.0f64, 100.0f64) }
+    let w = absolute(prop(d, d.root, "width"))
+    let h = absolute(prop(d, d.root, "height"))
+    match (w, h) {
+        (.Some(x), .Some(y)) => (x.to_f32(), y.to_f32())
+        // one side follows from the other
+        (.Some(x), .None) => (x.to_f32(), (x * bh / bw).to_f32())
+        (.None, .Some(y)) => ((y * bw / bh).to_f32(), y.to_f32())
+        _ => (bw.to_f32(), bh.to_f32())
+    }
+}
+
+priv fn absolute(v: str) -> Option<f64> {
+    let n = length(v, 0.0, 0.0)
+    if n > 0.0 { .Some(n) } else { .None }
+}
+
+/// The drawing at `w` by `h` pixels, premultiplied `0xAARRGGBB`. Empty when that's no size.
+pub fn Doc.render(d: Doc, w: u32, h: u32) -> Vec<u32> {
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { return [] }
+    let (pw, ph) = (w.to_u64(), h.to_u64())
+    let .Some(cover) = (try svg.canvas_try_new(pw, ph)).ok() else { return [] }
+    let r = Render {
+        w: pw, h: ph, layer: Vec.filled<u32>(pw * ph, 0), cover
+        raster: svg.raster_scratch_new(pw, ph), stroke: svg.stroke_scratch_new()
+    }
+    let (nw, nh) = d.size()
+    let fit = svg.tf_scale(w.to_f64() / nw.to_f64(), h.to_f64() / nh.to_f64())
+    let size = View { w: nw.to_f64(), h: nh.to_f64() }
+    viewport(mut r, d, d.root, fit, inherit(d, d.root, Style {}), size, 0)
+    r.layer
+}
+
+priv fn view_box(d: Doc, node: u64) -> Option<[f64; 4]> {
+    let v = numbers(prop(d, node, "viewBox"))
+    if v.len() == 4 && v[2] > 0.0 && v[3] > 0.0 { .Some([v[0], v[1], v[2], v[3]]) } else { .None }
+}
+
+/// Draws the children of an `<svg>` or `<symbol>` into a `size` box at the origin of `tf`.
+priv fn viewport(mut r: Render, d: Doc, node: u64, tf: svg.Transform, style: Style, size: View, depth: u64) {
+    let inner = tf
+    let view = size
+    if view_box(d, node) is .Some(b) {
+        let (kx, ky) = (size.w / b[2], size.h / b[3])
+        let how = prop(d, node, "preserveAspectRatio")
+        if !how.starts_with("none") {
+            let k = if how.contains("slice") { kx.max(ky) } else { kx.min(ky) }
+            kx = k
+            ky = k
+        }
+        let x = (size.w - b[2] * kx) / 2.0 - b[0] * kx
+        let y = (size.h - b[3] * ky) / 2.0 - b[1] * ky
+        inner = svg.tf_mul(tf, svg.Transform { a: kx, b: 0.0, c: 0.0, d: ky, e: x, f: y })
+        view = View { w: b[2], h: b[3] }
+    }
+    children(mut r, d, node, inner, style, view, depth)
+}
+
+priv fn children(mut r: Render, d: Doc, node: u64, tf: svg.Transform, style: Style, view: View, depth: u64) {
+    for i in 0..d.nodes[node].children.len() { draw(mut r, d, d.nodes[node].children[i], tf, style, view, depth + 1) }
+}
+
+priv fn draw(mut r: Render, d: Doc, node: u64, outer: svg.Transform, from: Style, view: View, depth: u64) {
+    if depth > MAX_DEPTH || r.visits >= MAX_VISITS || prop(d, node, "display") == "none" { return }
+    r.visits += 1
+    let style = inherit(d, node, from)
+    let tf = svg.tf_mul(outer, transform_of(prop(d, node, "transform")))
+    if !tf.is_finite() { return }
+    let opacity = fraction(prop(d, node, "opacity"), 1.0)
+    let clip = link(d, prop(d, node, "clip-path"))
+    let mask = link(d, prop(d, node, "mask"))
+    let filter = link(d, prop(d, node, "filter"))
+    let mode = prop(d, node, "mix-blend-mode")
+    let plain = opacity >= 1.0 && clip.is_none() && mask.is_none() && filter.is_none() && (mode.is_empty() || mode == "normal")
+    if plain { content(mut r, d, node, tf, style, view, depth); return }
+
+    // effects apply to the node as a whole, so it's drawn on a layer of its own
+    if !charge(mut r) { return }
+    let below = fresh(mut r)
+    content(mut r, d, node, tf, style, view, depth)
+    let box = extent(d, node, svg.tf_identity(), view, 0)
+    if filter is .Some(f) { run_filter(mut r, d, f, tf) }
+    if clip is .Some(c) { let m = clip_mask(mut r, d, c, tf, box, view, depth); keep(mut r.layer, m) }
+    if mask is .Some(m) { let m = mask_of(mut r, d, m, tf, box, view, depth); keep(mut r.layer, m) }
+    let k = part(opacity)
+    for i in 0..below.len() { below[i] = blend(below[i], scale(r.layer[i], k), mode) }
+    r.layer = move below
+}
+
+/// Accounts for one more layer; false when the file has had enough.
+priv fn charge(mut r: Render) -> bool {
+    r.work += r.w * r.h
+    r.work <= MAX_LAYER_WORK
+}
+
+/// Replaces the layer with an empty one and returns what it was.
+priv fn fresh(mut r: Render) -> Vec<u32> { std.mem.replace(mut r.layer, Vec.filled<u32>(r.w * r.h, 0)) }
+
+priv fn keep(mut layer: Vec<u32>, mask: Vec<u8>) {
+    for i in 0..layer.len() { layer[i] = scale(layer[i], mask[i].to_u32()) }
+}
+
+/// Maps the unit square to `box` for things measured in `objectBoundingBox`.
+priv fn units(d: Doc, node: u64, name: str, tf: svg.Transform, box: svg.BBox) -> svg.Transform {
+    if prop(d, node, name) != "objectBoundingBox" { return tf }
+    svg.tf_mul(tf, svg.Transform { a: box.max_x - box.min_x, b: 0.0, c: 0.0, d: box.max_y - box.min_y, e: box.min_x, f: box.min_y })
+}
+
+/// Coverage of a `<clipPath>`'s silhouettes.
+priv fn clip_mask(mut r: Render, d: Doc, node: u64, tf: svg.Transform, box: svg.BBox, view: View, depth: u64) -> Vec<u8> {
+    let own = svg.tf_mul(units(d, node, "clipPathUnits", tf, box), transform_of(prop(d, node, "transform")))
+    let below = fresh(mut r)
+    let was = r.clipping
+    r.clipping = true
+    if charge(mut r) { children(mut r, d, node, own, inherit(d, node, Style {}), view, depth) }
+    if link(d, prop(d, node, "clip-path")) is .Some(next) {
+        if depth < MAX_DEPTH { let m = clip_mask(mut r, d, next, tf, box, view, depth + 1); keep(mut r.layer, m) }
+    }
+    r.clipping = was
+    let out: Vec<u8> = Vec.with_capacity(r.layer.len())
+    for p in r.layer { out.push((p >> 24).to_u8()) }
+    r.layer = move below
+    out
+}
+
+/// A `<mask>` as coverage: how bright, or for `mask-type: alpha` how opaque, it is.
+priv fn mask_of(mut r: Render, d: Doc, node: u64, tf: svg.Transform, box: svg.BBox, view: View, depth: u64) -> Vec<u8> {
+    let below = fresh(mut r)
+    let was = r.clipping
+    r.clipping = false
+    if charge(mut r) { children(mut r, d, node, units(d, node, "maskContentUnits", tf, box), inherit(d, node, Style {}), view, depth) }
+    r.clipping = was
+    let alpha = prop(d, node, "mask-type") == "alpha"
+    let out: Vec<u8> = Vec.with_capacity(r.layer.len())
+    for p in r.layer { out.push(if alpha { (p >> 24).to_u8() } else { luminance(p).to_u8() }) }
+    r.layer = move below
+    out
+}
+
+/// Of a premultiplied pixel, so already times its alpha.
+priv fn luminance(p: u32) -> u32 { (((p >> 16) & 255) * 54 + ((p >> 8) & 255) * 183 + (p & 255) * 19) >> 8 }
+
+priv fn content(mut r: Render, d: Doc, node: u64, tf: svg.Transform, style: Style, view: View, depth: u64) {
+    match d.nodes[node].tag {
+        "g" | "a" | "switch" => children(mut r, d, node, tf, style, view, depth)
+        "svg" => {
+            let (at, size) = placed(d, node, node, tf, view)
+            viewport(mut r, d, node, at, style, size, depth)
+        }
+        "use" => {
+            let .Some(target) = link(d, prop(d, node, "href")) else { return }
+            let (at, size) = placed(d, node, target, tf, view)
+            match d.nodes[target].tag {
+                "symbol" | "svg" => {
+                    if depth < MAX_DEPTH { viewport(mut r, d, target, at, inherit(d, target, style), size, depth + 1) }
+                }
+                _ => draw(mut r, d, target, at, style, view, depth + 1)
+            }
+        }
+        "image" => picture(mut r, d, node, tf, style, view)
+        _ => shape(mut r, d, node, tf, style, view)
+    }
+}
+
+/// The corner a nested viewport or `<use>` puts its content at, and the box it gives it.
+priv fn placed(d: Doc, node: u64, target: u64, tf: svg.Transform, view: View) -> (svg.Transform, View) {
+    let x = length(prop(d, node, "x"), view.w, 0.0)
+    let y = length(prop(d, node, "y"), view.h, 0.0)
+    let w = length(prop(d, node, "width"), view.w, length(prop(d, target, "width"), view.w, view.w))
+    let h = length(prop(d, node, "height"), view.h, length(prop(d, target, "height"), view.h, view.h))
+    (svg.tf_mul(tf, svg.tf_translate(x, y)), View { w, h })
+}
+
+/// The outline of a basic shape; empty for anything else.
+priv fn outline(d: Doc, node: u64, view: View) -> svg.PathBuf {
+    let p = svg.path_buf_new(0)
+    match d.nodes[node].tag {
+        "path" => {
+            let v = prop(d, node, "d")
+            svg.parse_path_d(std.bytes.of_str(v), svg.Span { start: 0, end: v.len() }, mut p)
+        }
+        "rect" => {
+            let rx = get(d, node, "rx", view.w, -1.0)
+            let ry = get(d, node, "ry", view.h, -1.0)
+            if rx < 0.0 { rx = ry.max(0.0) }
+            if ry < 0.0 { ry = rx }
+            svg.build_rect_path(mut p, get(d, node, "x", view.w, 0.0), get(d, node, "y", view.h, 0.0),
+                get(d, node, "width", view.w, 0.0), get(d, node, "height", view.h, 0.0), rx, ry)
+        }
+        "circle" => {
+            let radius = get(d, node, "r", diagonal(view), 0.0)
+            svg.build_ellipse_path(mut p, get(d, node, "cx", view.w, 0.0), get(d, node, "cy", view.h, 0.0), radius, radius)
+        }
+        "ellipse" => svg.build_ellipse_path(mut p, get(d, node, "cx", view.w, 0.0), get(d, node, "cy", view.h, 0.0),
+            get(d, node, "rx", view.w, 0.0), get(d, node, "ry", view.h, 0.0))
+        "line" => {
+            p.move_to(get(d, node, "x1", view.w, 0.0), get(d, node, "y1", view.h, 0.0))
+            p.line_to(get(d, node, "x2", view.w, 0.0), get(d, node, "y2", view.h, 0.0))
+        }
+        "polygon" | "polyline" => {
+            let v = prop(d, node, "points")
+            svg.build_points_path(std.bytes.of_str(v), svg.Span { start: 0, end: v.len() }, d.nodes[node].tag == "polygon", mut p)
+        }
+        _ => {}
+    }
+    p
+}
+
+priv fn get(d: Doc, node: u64, name: str, whole: f64, otherwise: f64) -> f64 { length(prop(d, node, name), whole, otherwise) }
+
+priv fn corners(b: svg.BBox, tf: svg.Transform) -> svg.BBox {
+    let out = svg.bbox_empty()
+    if !b.valid { return out }
+    for (x, y) in [(b.min_x, b.min_y), (b.max_x, b.min_y), (b.min_x, b.max_y), (b.max_x, b.max_y)] {
+        let p = tf.apply(x, y)
+        svg.bbox_include(mut out, p.x, p.y)
+    }
+    out
+}
+
+/// Bounds of a node's outlines in its own coordinates.
+priv fn extent(d: Doc, node: u64, tf: svg.Transform, view: View, depth: u64) -> svg.BBox {
+    let out = corners(svg.path_bbox(outline(d, node, view)), tf)
+    if depth > 16 { return out }
+    for c in d.nodes[node].children {
+        let b = extent(d, c, svg.tf_mul(tf, transform_of(prop(d, c, "transform"))), view, depth + 1)
+        if !b.valid { continue }
+        svg.bbox_include(mut out, b.min_x, b.min_y)
+        svg.bbox_include(mut out, b.max_x, b.max_y)
+    }
+    out
+}
+
+priv fn shape(mut r: Render, d: Doc, node: u64, tf: svg.Transform, style: Style, view: View) {
+    if !style.visible { return }
+    let path = outline(d, node, view)
+    if path.is_empty() { return }
+    if r.clipping { cover(mut r, path, tf, style.clip_rule, 0xff00_0000, .None); return }
+    let box = svg.path_bbox(path)
+    let under = prop(d, node, "paint-order").starts_with("stroke")
+    if under { stroke_with(mut r, d, path, tf, style, box, view) }
+    paint_with(mut r, d, path, tf, style.rule, style.fill, style.fill_opacity, style, box, view)
+    if !under { stroke_with(mut r, d, path, tf, style, box, view) }
+}
+
+priv fn stroke_with(mut r: Render, d: Doc, path: svg.PathBuf, tf: svg.Transform, style: Style, box: svg.BBox, view: View) {
+    if style.stroke is .None || !(style.width > 0.0) { return }
+    let scale = tf.max_scale()
+    if !(scale > 0.0) { return }
+    let line = svg.StrokeStyle { width: style.width, cap: style.cap, join: style.join, miter_limit: style.miter }
+    let around = svg.path_buf_new(0)
+    let dashes = if style.dash is .Some(n) { numbers(prop(d, n, "stroke-dasharray")) } else { [] }
+    let source = if dashes.is_empty() { path.clone() } else { dashed(path, dashes, style.dash_offset) }
+    svg.expand_stroke(source, line, 0.1 / scale, mut r.stroke, mut around)
+    paint_with(mut r, d, around, tf, .NonZero, style.stroke, style.stroke_opacity, style, box, view)
+}
+
+/// Fills `path` from a paint source; `box` is what gradients measure themselves against.
+priv fn paint_with(
+    mut r: Render, d: Doc, path: svg.PathBuf, tf: svg.Transform, rule: svg.FillRule
+    from: Source, opacity: f64, style: Style, box: svg.BBox, view: View
+) {
+    match from {
+        .None => {}
+        .Color(color) => cover(mut r, path, tf, rule, solid(color, opacity), .None)
+        .Current => cover(mut r, path, tf, rule, solid(style.color, opacity), .None)
+        .Server(node) => {
+            if shader(d, node, tf, box, view, opacity, style) is .Some(s) { cover(mut r, path, tf, rule, 0, .Some(s)) }
+        }
+    }
+}
+
+/// Rasterises `path` and puts `flat`, or the shader's colors, over the layer through it.
+priv fn cover(mut r: Render, path: svg.PathBuf, tf: svg.Transform, rule: svg.FillRule, flat: u32, s: Option<Shader>) {
+    let b = corners(svg.path_bbox(path), tf)
+    if !b.valid { return }
+    svg.raster_fill_solid(mut r.cover, path, tf, rule, 0xffff_ffff, mut r.raster)
+    let (x0, x1) = (within(b.min_x - 1.0, r.w), within(b.max_x + 2.0, r.w))
+    let (y0, y1) = (within(b.min_y - 1.0, r.h), within(b.max_y + 2.0, r.h))
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * r.w + x
+            let a = r.cover.pixels[i * 4 + 3]
+            if a == 0 { continue }
+            let color = match s { .Some(sh) => shade(sh, x.to_f64() + 0.5, y.to_f64() + 0.5), .None => flat }
+            r.layer[i] = over(r.layer[i], scale(color, a.to_u32()))
+            for j in 0..4 { r.cover.pixels[i * 4 + j] = 0 }
+        }
+    }
+}
+
+priv fn within(v: f64, limit: u64) -> u64 { v.clamp(0.0, limit.to_f64()).to_u64() }
+
+/// Cuts a path into dashes. Curves become short lines.
+priv fn dashed(path: svg.PathBuf, pattern: Vec<f64>, offset: f64) -> svg.PathBuf {
+    let total: f64 = 0.0
+    for v in pattern { total += v.max(0.0) }
+    let out = svg.path_buf_new(0)
+    if !(total > 0.0) { return path.clone() }
+    let pen = Dasher { pattern: pattern.clone(), offset: offset - (offset / (total * 2.0)).floor() * total * 2.0 }
+    let (x, y, sx, sy): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for c in path.cmds {
+        match c {
+            .Move { x: mx, y: my } => { restart(mut pen); x = mx; y = my; sx = mx; sy = my }
+            .Line { x: tx, y: ty } => { dash_line(mut pen, mut out, x, y, tx, ty); x = tx; y = ty }
+            .Quad { cx, cy, x: tx, y: ty } => {
+                let (ax, ay) = (x, y)
+                for i in 1..=16 {
+                    let t = i.to_f64() / 16.0
+                    let u = 1.0 - t
+                    let (nx, ny) = (u * u * ax + 2.0 * u * t * cx + t * t * tx, u * u * ay + 2.0 * u * t * cy + t * t * ty)
+                    dash_line(mut pen, mut out, x, y, nx, ny)
+                    x = nx; y = ny
+                }
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x: tx, y: ty } => {
+                let (ax, ay) = (x, y)
+                for i in 1..=24 {
+                    let t = i.to_f64() / 24.0
+                    let u = 1.0 - t
+                    let (p, q, v, w) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                    let (nx, ny) = (p * ax + q * c1x + v * c2x + w * tx, p * ay + q * c1y + v * c2y + w * ty)
+                    dash_line(mut pen, mut out, x, y, nx, ny)
+                    x = nx; y = ny
+                }
+            }
+            .Close => { dash_line(mut pen, mut out, x, y, sx, sy); x = sx; y = sy }
+        }
+    }
+    out
+}
+
+/// Where along the dash pattern a line is.
+priv struct Dasher { pattern: Vec<f64>, offset: f64, i: u64 = 0, left: f64 = 0.0, down: bool = false, started: bool = false, dashes: u64 = 0 }
+
+priv const MAX_DASHES: u64 = 20_000
+
+priv fn restart(mut p: Dasher) {
+    p.i = 0
+    p.left = p.pattern[0].max(0.0)
+    p.started = true
+    p.down = false
+    let skip = p.offset
+    // twice round an odd pattern before dashes and gaps repeat
+    for _ in 0..p.pattern.len() * 2 {
+        if skip < p.left { break }
+        skip -= p.left
+        step(mut p)
+    }
+    p.left = (p.left - skip).max(0.0)
+}
+
+priv fn step(mut p: Dasher) {
+    p.i += 1
+    p.left = p.pattern[p.i % p.pattern.len()].max(0.0)
+    p.down = false
+}
+
+priv fn dash_line(mut p: Dasher, mut out: svg.PathBuf, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if !p.started { restart(mut p) }
+    let len = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt()
+    if !(len > 0.0) || !len.is_finite() { return }
+    let at: f64 = 0.0
+    while at < len && p.dashes < MAX_DASHES {
+        let to = (at + p.left).min(len)
+        if p.i % 2 == 0 {
+            if !p.down { out.move_to(x0 + (x1 - x0) * at / len, y0 + (y1 - y0) * at / len); p.down = true }
+            out.line_to(x0 + (x1 - x0) * to / len, y0 + (y1 - y0) * to / len)
+        }
+        p.left -= to - at
+        at = to
+        if p.left <= 1.0e-9 { step(mut p); p.dashes += 1 }
+    }
+}
+
+/// Draws an `<image>` whose file is in its `href` as base64. Files elsewhere are never opened.
+priv fn picture(mut r: Render, d: Doc, node: u64, tf: svg.Transform, style: Style, view: View) {
+    if !style.visible { return }
+    let href = prop(d, node, "href")
+    let comma = href.find(";base64,") catch { NotFound => { return } }
+    if !href.starts_with("data:") || !charge(mut r) { return }
+    // attributes may wrap long values
+    let text = href[comma + 8..href.len()].clone().replace(" ", "").replace("\n", "").replace("\t", "")
+    let .Some(file) = (try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)).ok() else { return }
+    let .Some(img) = (try image.decode(file, image.Caps { max_pixels: 16_000_000 })).ok() else { return }
+    let (iw, ih) = (img.w.to_f64(), img.h.to_f64())
+    let (w, h) = (get(d, node, "width", view.w, iw), get(d, node, "height", view.h, ih))
+    let (x, y) = (get(d, node, "x", view.w, 0.0), get(d, node, "y", view.h, 0.0))
+    if !(w > 0.0 && h > 0.0) { return }
+    if !prop(d, node, "preserveAspectRatio").starts_with("none") {
+        let k = (w / iw).min(h / ih)
+        x += (w - iw * k) / 2.0
+        y += (h - ih * k) / 2.0
+        w = iw * k
+        h = ih * k
+    }
+    let place = svg.tf_mul(tf, svg.Transform { a: w, b: 0.0, c: 0.0, d: h, e: x, f: y })
+    let .Some(inverse) = place.invert() else { return }
+    // brought down to the size it shows at first, which interpolating four pixels can't do well
+    let (dw, dh) = (std.num.min(across(place.a, place.b), img.w), std.num.min(across(place.c, place.d), img.h))
+    let .Some(fit) = (try image.resample(img, dw, dh, .Bilinear)).ok() else { return }
+    let px: Vec<u32> = []
+    for i in 0..fit.pixels.len() / 4 {
+        let c = fit.pixels.view_of()[i * 4..i * 4 + 4]
+        px.push(solid(svg.Rgba8 { r: c[0], g: c[1], b: c[2], a: c[3] }, 1.0))
+    }
+    let outline = svg.path_buf_new(0)
+    svg.build_rect_path(mut outline, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+    cover(mut r, outline, place, .NonZero, 0, .Some(Shader { inverse, picture: .Some(Picture { w: dw.to_u64(), h: dh.to_u64(), px }) }))
+}
+
+priv fn across(x: f64, y: f64) -> u32 { (x * x + y * y).sqrt().round().clamp(1.0, MAX_SIDE.to_f64()).to_u32() }

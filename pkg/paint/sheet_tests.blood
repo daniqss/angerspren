@@ -1,0 +1,138 @@
+/// A sheet with everything the canvas can do, to look at. `ANG_SHEET=out.png` saves it, and
+/// `ANG_ICONS=a.svg:b.png` adds those images.
+namespace paint
+
+priv const MONO: u32 = 0
+priv const CJK: u32 = 1
+priv const ICONS: u32 = 2
+
+priv const PAPER: Color = Color { r: 24, g: 24, b: 37, a: 255 }
+priv const EDGE: Color = Color { r: 88, g: 91, b: 112, a: 255 }
+priv const TEXT: Color = Color { r: 205, g: 214, b: 244, a: 255 }
+priv const PINK: Color = Color { r: 245, g: 194, b: 231, a: 255 }
+priv const BLUE: Color = Color { r: 137, g: 180, b: 250, a: 255 }
+priv const GREEN: Color = Color { r: 166, g: 227, b: 161, a: 255 }
+
+priv fn accent(area: Rect) -> Paint { .Accent { from: PINK, via: BLUE, to: GREEN, area } }
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+
+/// mandra's EdgeTab, on the bottom edge of `r`.
+priv fn tab(r: Rect, flare: f32, round: f32) -> Path {
+    let p = Path {}
+    let (l, t, rr, b) = (r.x, r.y + 0.5, r.x + r.w, r.y + r.h)
+    p.move_to(l, b + 1.0)
+    p.line_to(l, b)
+    p.arc_to(l + flare + 0.5, b - flare, flare, false)
+    p.line_to(l + flare + 0.5, t + round)
+    p.arc_to(l + flare + round + 0.5, t, round, true)
+    p.line_to(rr - flare - round - 0.5, t)
+    p.arc_to(rr - flare - 0.5, t + round, round, true)
+    p.line_to(rr - flare - 0.5, b - flare)
+    p.arc_to(rr, b, flare, false)
+    p.line_to(rr, b + 1.0)
+    p.close()
+    p
+}
+
+priv fn text(mut t: TextEngine, mut c: Canvas, s: str, x: f32, y: f32, font: Font) needs { Fonts } {
+    t.draw(mut c, s, x, y, font, TextOptions {}, .Solid(TEXT), 1.0)
+}
+
+test "the sample sheet draws" {
+  provide { std.sys.Host } {
+    let c = Canvas.new(900, 760)
+    c.fill_rect(rect(0.0, 0.0, 900.0, 760.0), Radii {}, .Solid(Color { r: 49, g: 50, b: 68, a: 255 }))
+    let card = rect(20.0, 20.0, 420.0, 330.0)
+    c.fill_rect(card, Radii.all(16.0), .Solid(PAPER))
+    c.stroke_rect(card, Radii.all(16.0), 1.0, EDGE)
+    provide { Fonts } {
+        let t = TextEngine.new(["CaskaydiaCove Nerd Font", "Noto Sans CJK JP", "Material Symbols Rounded", "Noto Color Emoji"])
+        let y: f32 = 32.0
+        for size in [9.0f32, 11.0, 14.0, 20.0] {
+            text(mut t, mut c, "Hamburgefonstiv 0123 -> != ${size}", 36.0, y, Font { size })
+            y += size * 1.4 + 4.0
+        }
+        text(mut t, mut c, "Bold weight, ", 36.0, y, Font { size: 15.0, weight: 700 })
+        text(mut t, mut c, "italic, light", 160.0, y, Font { size: 15.0, weight: 300, italic: true })
+        y += 26.0
+        text(mut t, mut c, "一 二 三 四 五", 36.0, y, Font { family: CJK, size: 18.0 })
+        text(mut t, mut c, "一 二 三 四 五", 200.0, y, Font { family: CJK, size: 18.0, weight: 700 })
+        y += 32.0
+        text(mut t, mut c, "mixed 日本語 😀 👩‍👩‍👧 🇪🇸 1️⃣ \u{f313} ♥ é", 36.0, y, Font { size: 15.0 })
+        y += 28.0
+        text(mut t, mut c, "العربية עברית Ελληνικά \u{1F468}\u{1F3FD}\u{200D}\u{1F680}", 36.0, y, Font { size: 15.0 })
+        y += 30.0
+        let list_name = ["volume_up", "bluetooth", "wifi", "settings", "favorite", "power_settings_new"]
+        for i in 0..list_name.len() {
+            let name = list_name[i]
+            let x = 36.0 + i.to_f32() * 34.0
+            text(mut t, mut c, name, x, y, Font { family: ICONS, size: 24.0 })
+            text(mut t, mut c, name, x + 204.0, y, Font { family: ICONS, size: 24.0, fill: true })
+        }
+        y += 34.0
+        let title = Font { size: 22.0, weight: 600 }
+        let size = t.measure("Gradient text 12:34", title, TextOptions {})
+        t.draw(mut c, "Gradient text 12:34", 36.0, y, title, TextOptions {}, accent(rect(36.0, y, size.w, size.h)), 1.0)
+
+        // wrapped, elided and aligned text with the boxes measure() gives
+        let body = "The quick brown fox jumps over the lazy dog, then reads https://example.org/a/very/long/path?with=query and 日本語の文章は、どこでも改行できます。"
+        let font = Font { size: 13.0 }
+        let list_o = [
+            TextOptions { width: .Some(200.0), max_lines: 3 }
+            TextOptions { width: .Some(200.0), max_lines: 9, wrap_anywhere: true }
+            TextOptions { width: .Some(200.0), max_lines: 4, align: .Center }
+            TextOptions { width: .Some(200.0), align: .End }
+        ]
+        for i in 0..list_o.len() {
+            let o = list_o[i]
+            let (x, top) = (460.0 + (i % 2).to_f32() * 215.0, 20.0 + (i / 2).to_f32() * 175.0)
+            let m = t.measure(body, font, o)
+            c.fill_rect(rect(x, top, m.w, m.h), Radii {}, .Solid(PAPER))
+            t.draw(mut c, body, x, top, font, o, .Solid(TEXT), 1.0)
+        }
+
+        t.draw_rotated(mut c, "vertical label 87% 🎧 日本", 24.0, 380.0, Font { size: 15.0 }, TextOptions {}, .Solid(TEXT), 1.0)
+        t.draw_rotated(mut c, "volume_up", 52.0, 380.0, Font { family: ICONS, size: 22.0 }, TextOptions {}, .Solid(BLUE), 1.0)
+        for i in 0..6 {
+            t.draw_spun(mut c, "radar", 474.0 + i.to_f32() * 34.0, 330.0, i.to_f32() * 0.5, Font { family: ICONS, size: 28.0 }, .Solid(GREEN), 1.0)
+        }
+
+        let list_r = [0.0f32, 4.0, 10.0, 18.0]
+        for i in 0..list_r.len() {
+            let r = list_r[i]
+            let area = rect(100.0 + i.to_f32() * 90.0, 380.0, 78.0, 36.0)
+            c.fill_rect(area, Radii.all(r), accent(area))
+            c.stroke_rect(rect(area.x, 426.0, 78.0, 36.0), Radii.all(r), i.to_f32() + 1.0, PINK)
+        }
+        c.fill_rect(rect(100.5, 475.25, 60.0, 20.0), Radii { tl: 12.0, br: 12.0 }, .Solid(BLUE))
+        for i in 0..8 {
+            let h = 4.0 + i.to_f32() * 3.0
+            c.fill_rect(rect(200.0 + i.to_f32() * 8.0, 500.0 - h, 4.0, h), Radii.all(2.0), .Solid(GREEN))
+        }
+        let p = tab(rect(100.0, 540.0, 340.0, 60.0), 16.0, 16.0)
+        c.fill_path(p, PAPER)
+        c.stroke_path(p, 1.0, EDGE)
+        text(mut t, mut c, "EdgeTab", 230.0, 560.0, Font {})
+
+        let list_path = (std.sys.Env.var("ANG_ICONS") ?? "").split(":")
+        for i in 0..list_path.len() {
+            let path = list_path[i]
+            if path.is_empty() { continue }
+            let (x, top) = (460.0 + (i % 8).to_f32() * 54.0, 380.0 + (i / 8).to_f32() * 54.0)
+            let bytes = std.sys.Fs.read(path)?
+            match decode_image(bytes, 48, 48, .Contain) {
+                .Ok(img) => {
+                    let at = rect(x, top, 48.0, 48.0)
+                    c.shadow_image(img, at, 1.0, 1.0)
+                    c.draw_image(img, at, Radii.all(4.0), .Contain, 1.0)
+                }
+                .Err(why) => std.sys.Stdio.eprintln("$path: $why")
+            }
+        }
+    }
+    let sheet = Image { w: c.w, h: c.h, px: c.px.clone() }
+    assert c.px[0] == 0xff31_3244
+    if std.sys.Env.var("ANG_SHEET") is .Some(out) { std.sys.Fs.write(out, encode_png(sheet))? }
+  }
+}

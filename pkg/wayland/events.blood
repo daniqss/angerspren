@@ -1,0 +1,183 @@
+/// What the client tells the shell, and the values the shell describes surfaces with.
+namespace wayland
+
+/// A surface of ours. Never reused, so an event for a destroyed surface can't be mistaken for
+/// another one's: ids that are no longer known are safe to pass anywhere and do nothing.
+@derive(Copy, Eq, Hash, Show)
+pub struct SurfaceId { priv n: u64 }
+
+/// A monitor. Never reused, even when the same monitor comes back.
+@derive(Copy, Eq, Hash, Show)
+pub struct OutputId { priv n: u64 }
+
+@derive(Eq, Show)
+pub struct Output {
+    pub id: OutputId
+    /// The connector, such as `DP-1`.
+    pub name: str = ""
+    pub description: str = ""
+    /// Position in the compositor's layout, in logical pixels.
+    pub x: i32 = 0
+    pub y: i32 = 0
+    /// The current mode in physical pixels, before the transform.
+    pub width: i32 = 0
+    pub height: i32 = 0
+    /// Millihertz.
+    pub refresh: i32 = 0
+    pub transform: i32 = 0
+    /// Rounded up; a surface's own fractional scale comes with its `Configure`.
+    pub scale: i32 = 1
+    priv object: u32
+    priv global: u32
+    /// False until its `OutputAdded`, while its description is still arriving.
+    pub known: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mods {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub logo: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The first roundtrips are done: globals are bound and `outputs` is filled.
+    Ready
+    OutputAdded { output: OutputId }
+    OutputChanged { output: OutputId }
+    OutputRemoved { output: OutputId }
+    /// Draw this many logical pixels at `scale`/120. Already acknowledged.
+    Configure { surface: SurfaceId, width: u32, height: u32, scale: u32 }
+    /// The compositor gave up on a layer surface, usually because its output left. Destroy it.
+    Closed { surface: SurfaceId }
+    /// The frame asked for with `request_frame`: time to draw the next one. Milliseconds.
+    Frame { surface: SurfaceId, time: u32 }
+    /// A `present` that returned false can be repeated now.
+    BufferReady { surface: SurfaceId }
+    /// Pointer positions are logical pixels from the surface's corner.
+    PointerEnter { surface: SurfaceId, x: f32, y: f32 }
+    PointerMove { surface: SurfaceId, x: f32, y: f32 }
+    PointerLeave { surface: SurfaceId }
+    /// `button` is one of `BUTTON_LEFT`, `BUTTON_RIGHT`, `BUTTON_MIDDLE` or another evdev code.
+    Button { surface: SurfaceId, x: f32, y: f32, button: u32, pressed: bool, mods: Mods }
+    /// Scrolling in 120ths of a wheel notch, positive down and right. `precise` when it comes from
+    /// a touchpad, whose motion has no notches.
+    Wheel { surface: SurfaceId, dx: i32, dy: i32, precise: bool }
+    KeyboardEnter { surface: SurfaceId }
+    KeyboardLeave { surface: SurfaceId }
+    /// `keysym` is one of the `KEY_*` constants or another X11 keysym. `text` is what the key types,
+    /// after dead keys; empty for control characters and releases.
+    Key { surface: SurfaceId, code: u32, keysym: u32, text: str, mods: Mods, pressed: bool, repeat: bool }
+    /// `index` is what `register_shortcut` returned.
+    Shortcut { index: u32, pressed: bool }
+    /// Something is dragged over a surface of ours, by us or by another client.
+    DragEnter { surface: SurfaceId, x: f32, y: f32 }
+    /// The position can be outside the surface: Hyprland keeps reporting to the last one the drag was
+    /// over while nothing else is below the pointer.
+    DragMove { surface: SurfaceId, x: f32, y: f32 }
+    /// It left, or was dropped: we never accept a drop.
+    DragLeave { surface: SurfaceId }
+    /// The target of our drag wants the data as `mime`: write it to `fd` and close it. The receiver
+    /// may not, so `fd` must not be written to blocking.
+    DragSend { mime: str, fd: i32 }
+    /// Our drag was dropped on something that accepts it; `DragFinished` follows once it has read it.
+    DragDropped
+    /// Our drag ended without a drop.
+    DragCancelled
+    DragFinished
+    /// The compositor dismissed a popup. Destroy it.
+    PopupDone { surface: SurfaceId }
+}
+
+pub const BUTTON_LEFT: u32 = 0x110
+pub const BUTTON_RIGHT: u32 = 0x111
+pub const BUTTON_MIDDLE: u32 = 0x112
+
+pub const KEY_BACKSPACE: u32 = 0xff08
+pub const KEY_TAB: u32 = 0xff09
+/// What Shift+Tab gives.
+pub const KEY_BACKTAB: u32 = 0xfe20
+pub const KEY_RETURN: u32 = 0xff0d
+pub const KEY_KEYPAD_ENTER: u32 = 0xff8d
+pub const KEY_ESCAPE: u32 = 0xff1b
+pub const KEY_DELETE: u32 = 0xffff
+pub const KEY_HOME: u32 = 0xff50
+pub const KEY_LEFT: u32 = 0xff51
+pub const KEY_UP: u32 = 0xff52
+pub const KEY_RIGHT: u32 = 0xff53
+pub const KEY_DOWN: u32 = 0xff54
+pub const KEY_PAGE_UP: u32 = 0xff55
+pub const KEY_PAGE_DOWN: u32 = 0xff56
+pub const KEY_END: u32 = 0xff57
+
+/// Stacking against windows, from below them to above everything.
+@derive(Copy, Eq, Show)
+pub enum Layer { Background, Bottom, Top, Overlay }
+
+@derive(Copy, Eq, Show)
+pub enum KeyboardMode {
+    Never
+    /// Takes the keyboard for as long as the surface is on the top or overlay layer.
+    Exclusive
+    /// Takes it when clicked, like a window.
+    OnDemand
+}
+
+/// The edges of the output a surface sticks to. Opposite edges stretch it.
+@derive(Copy, Eq, Show)
+pub struct Anchors {
+    pub top: bool = false
+    pub bottom: bool = false
+    pub left: bool = false
+    pub right: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Margins {
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+    pub left: i32 = 0
+}
+
+/// Everything about a layer surface that can change while it is mapped.
+@derive(Copy, Eq, Show)
+pub struct LayerStyle {
+    pub layer: Layer = .Top
+    pub anchors: Anchors = Anchors {}
+    /// Logical pixels; 0 takes the room between two anchored edges.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub margins: Margins = Margins {}
+    /// Pixels reserved at the anchored edge; -1 ignores what other surfaces reserved.
+    pub exclusive_zone: i32 = 0
+    pub keyboard: KeyboardMode = .Never
+}
+
+/// Where a surface takes the pointer; elsewhere it falls through to what is below.
+@derive(Eq, Show)
+pub enum InputRegion { Everything, Nothing, Rects { rects: Vec<Rect> } }
+
+/// A side or corner, for popups.
+@derive(Copy, Eq, Show)
+pub enum Side { Center, Top, Bottom, Left, Right, TopLeft, BottomLeft, TopRight, BottomRight }
+
+/// A popup hangs from the `anchor` side of `at`, a rectangle in the parent's logical pixels, and
+/// grows towards `gravity`. The compositor flips or slides it to stay on screen.
+@derive(Copy, Eq, Show)
+pub struct PopupOptions {
+    pub at: Rect
+    pub anchor: Side = .Bottom
+    pub gravity: Side = .Bottom
+    pub width: u32
+    pub height: u32
+    pub offset_x: i32 = 0
+    pub offset_y: i32 = 0
+    /// Close it when the user clicks elsewhere. Only honoured right after a click on the parent.
+    pub grab: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cursor { Default, Pointer, Text, Grab, Grabbing, NotAllowed, Copy, ColumnResize, RowResize }

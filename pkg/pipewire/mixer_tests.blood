@@ -1,0 +1,107 @@
+namespace pipewire.mixer
+
+priv fn items() -> Items { Items { sink: .Some(1), source: .Some(3), sinks: [1, 2], sources: [3], streams: [7, 8] } }
+
+test "entries run from the output to the applications, with the sinks under the open one" {
+    let m = Mixer { picking: .Some(7) }
+    assert m.entries(items()) == [
+        .SinkVolume, .Sink(1), .Sink(2), .SourceVolume, .Source(3)
+        .App(7), .Route { stream: 7, sink: 1 }, .Route { stream: 7, sink: 2 }, .App(8)
+    ]
+    assert m.entries(Items {}) == [.SinkVolume, .SourceVolume]
+}
+
+test "the focus stops at both ends, and counts from the top when its entry is gone" {
+    let m = Mixer {}
+    m.move_focus(items(), -1)
+    assert m.focus == .SinkVolume
+    for _ in 0..20 { m.move_focus(items(), 1) }
+    assert m.focus == .App(8)
+    m.focus = .Sink(99)
+    m.move_focus(items(), 1)
+    assert m.focus == .Sink(1)
+}
+
+test "only volumes and applications take a nudge, and devices still mute" {
+    let m = Mixer {}
+    assert m.nudge(items(), KEY_STEP) == .Some(.Nudge { node: 1, step: KEY_STEP })
+    m.focus = .SourceVolume
+    assert m.nudge(items(), -KEY_STEP) == .Some(.Nudge { node: 3, step: -KEY_STEP })
+    m.focus = .App(7)
+    assert m.nudge(items(), KEY_STEP) == .Some(.Nudge { node: 7, step: KEY_STEP })
+    m.focus = .Sink(2)
+    assert m.nudge(items(), KEY_STEP).is_none() && m.toggle_mute(items()) == .Some(.ToggleMute(2))
+    m.focus = .Sink(99)
+    assert m.toggle_mute(items()).is_none()
+}
+
+test "enter mutes a volume, prefers a device, and routes an application through its list" {
+    let m = Mixer {}
+    assert m.accept(items()) == .Some(.ToggleMute(1))
+    assert m.choose(items(), .Sink(2)) == .Some(.DefaultSink(2))
+    assert m.choose(items(), .Source(3)) == .Some(.DefaultSource(3))
+    assert m.choose(items(), .App(7)).is_none() && m.picking == .Some(7)
+    m.move_focus(items(), 1)
+    m.move_focus(items(), 1)
+    assert m.accept(items()) == .Some(.Route { stream: 7, sink: 2 })
+    assert m == Mixer { focus: .App(7) }
+    let _ = m.accept(items())
+    let _ = m.accept(items())
+    assert m.picking.is_none()
+}
+
+test "icons follow the volume as it is written next to them" {
+    assert [sink_icon(v, false) for v in [0.0f32, 0.29, 0.3, 0.69, 0.7, 1.0]] == ["volume_mute", "volume_mute", "volume_down", "volume_down", "volume_up", "volume_up"]
+    assert sink_icon(1.0, true) == "volume_off" && source_icon(true) == "mic_off" && stream_icon(false) == "music_note"
+}
+
+/// The menu while two sinks and a stream come and go under it.
+@derive(Copy, Eq, Hash, Show)
+priv struct Menu { m: Mixer, sink1: bool = true, sink2: bool = true, stream: bool = true, moved: bool = false }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { Down, Up, Enter, Sink1, Sink2, Stream }
+
+@derive(Copy)
+priv struct MenuModel {}
+
+priv fn Menu.items(s: Menu) -> Items {
+    let sinks: Vec<u32> = []
+    if s.sink1 { sinks.push(1) }
+    if s.sink2 { sinks.push(2) }
+    Items { sink: if s.sink1 { .Some(1) } else { .None }, sinks, streams: if s.stream { [7] } else { [] } }
+}
+
+impl verify.Model<Menu, Act> for MenuModel {
+    fn init(_m: Self, mut out: Vec<Menu>) { out.push(Menu { m: Mixer {} }) }
+    fn actions(_m: Self, _s: Menu, mut out: Vec<Act>) { for a in [Act.Down, .Up, .Enter, .Sink1, .Sink2, .Stream] { out.push(a) } }
+    fn step(_m: Self, s: Menu, a: Act) -> Option<Menu> {
+        let n = Menu { moved: a == .Down || a == .Up, ..s }
+        match a {
+            .Down => n.m.move_focus(s.items(), 1)
+            .Up => n.m.move_focus(s.items(), -1)
+            .Enter => {
+                // a command only ever names what is there
+                if n.m.accept(s.items()) is .Some(.Route { stream, sink }) {
+                    if !s.items().streams.contains(stream) || !s.items().sinks.contains(sink) { return .None }
+                }
+            }
+            .Sink1 => n.sink1 = !s.sink1
+            .Sink2 => n.sink2 = !s.sink2
+            .Stream => n.stream = !s.stream
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Menu, mut broken: Vec<verify.FailureId>) {
+        if s.moved && !s.m.entries(s.items()).contains(s.m.focus) { broken.push(verify.FailureId.invariant("focus", .Custom("lost"))) }
+    }
+}
+
+impl verify.Named<Act> for MenuModel {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+test "moving always lands on an entry and enter only names what is there, whatever comes and goes" {
+    let sp = verify.spec<MenuModel, Menu, Act>(MenuModel {})
+    let _ = sp.explore(.{ name: "menu", deadlock: true })
+}

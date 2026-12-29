@@ -1,0 +1,7 @@
+/// `svg_icons`: SVG as icon themes use it. Outlines, strokes and rasterising come from Blood's `svg`.
+Package {
+    name: "svg_icons"
+    caps: []
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "svg", source: .Blood }, Dep { name: "xml", source: .Blood }]
+}

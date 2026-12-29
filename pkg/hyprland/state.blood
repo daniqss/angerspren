@@ -1,0 +1,351 @@
+/// What the bar knows about monitors, workspaces and windows.
+///
+/// Events keep it current. Some changes in Hyprland come without the event that tells all of it (a
+/// workspace is created without its monitor, a hidden monitor changes workspace in silence); then
+/// `needs_refresh` turns true and the shell asks for a snapshot. Events that arrive while the
+/// snapshot is on its way are applied now, and again on top of it, because nobody knows which of
+/// them it already has.
+namespace hyprland
+
+@derive(Eq, Show)
+pub struct Toplevel {
+    pub window: u64
+    /// the app id, or the class of an X11 window
+    pub class: str
+    pub title: str
+}
+
+@derive(Eq, Show)
+pub struct Workspace {
+    /// `3`, `name:web` or `special:magic`
+    pub address: str
+    pub name: str
+    /// empty until known
+    pub monitor: str = ""
+    /// in the order they came, like quickshell lists them
+    pub toplevels: Vec<Toplevel> = []
+}
+
+@derive(Eq, Show)
+pub struct Monitor {
+    pub id: i64
+    pub name: str
+    /// address of the workspace it shows
+    pub active: str = ""
+    /// address of the special workspace over it, or empty
+    pub special: str = ""
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub monitors: Vec<Monitor> = []
+    /// in no particular order: look them up by number
+    pub workspaces: Vec<Workspace> = []
+    /// name of the focused monitor, or empty
+    pub focused: str = ""
+    /// something changed that no event described
+    priv stale: bool = true
+    /// a snapshot is on its way
+    priv requested: bool = false
+    /// what happened since it was requested
+    priv since: Vec<Event> = []
+    /// from an `ActiveClass`, for the `WindowActive` that follows
+    priv class: str = ""
+}
+
+/// More events than this during one request means we aren't keeping up; ask again instead.
+priv const MAX_SINCE: u64 = 1024
+
+/// Knows nothing yet, so it needs a refresh.
+pub fn State.new() -> State { State {} }
+
+/// Whether to send `request()` now.
+pub fn State.needs_refresh(s: State) -> bool {
+    !s.requested && (s.stale || s.workspaces.find_index { w => w.monitor.is_empty() }.is_some())
+}
+
+/// The request for a snapshot. Give its whole reply to `load`, or call `request_failed`.
+pub fn State.request(mut s: State) -> str {
+    s.requested = true
+    s.since.clear()
+    s.stale = false
+    batch(["j/monitors", "j/workspaces", "j/clients"])
+}
+
+/// The connection failed. `needs_refresh` is true again, so wait a little before retrying.
+pub fn State.request_failed(mut s: State) {
+    s.requested = false
+    s.stale = true
+}
+
+/// Takes the reply to `request`. False, and the state as it was, when it isn't a snapshot; wait a
+/// little before retrying.
+pub fn State.load(mut s: State, reply: [u8]) -> bool {
+    s.requested = false
+    let since = std.mem.take(mut s.since)
+    let .Some(fresh) = snapshot(reply) else {
+        s.stale = true
+        return false
+    }
+    for w in mut fresh.workspaces {
+        let .Some(at) = workspace_at(s, w.address) else { continue }
+        keep_order(mut w.toplevels, s.workspaces[at].toplevels)
+    }
+    fresh.stale = s.stale
+    s = move fresh
+    for e in move since { s.change(move e, true) }
+    true
+}
+
+/// Applies one event. Look at `needs_refresh` after the last one at hand.
+pub fn State.apply(mut s: State, move event: Event) {
+    if s.requested {
+        if s.since.len() == MAX_SINCE { s.stale = true } else { s.since.push(event.clone()) }
+    }
+    s.change(move event, false)
+}
+
+/// Whether numbered workspace `number` is the one its monitor shows.
+pub fn State.is_active(s: State, number: u32) -> bool {
+    let address = "$number"
+    s.monitors.find_index { m => m.active == address }.is_some()
+}
+
+/// Numbered workspace `number`, when it exists.
+pub fn State.workspace(s: State, number: u32) -> Option<view Workspace> {
+    let at = workspace_at(s, "$number")?
+    s.workspaces.get_view(at)
+}
+
+pub fn State.monitor(s: State, name: str) -> Option<view Monitor> {
+    let at = s.monitors.find_index { m => m.name == name }?
+    s.monitors.get_view(at)
+}
+
+/// The number of the workspace `monitor` shows; 1 when unknown or not numbered.
+pub fn State.active_number(s: State, monitor: str) -> u32 {
+    let .Some(m) = s.monitor(monitor) else { return 1 }
+    let n = std.num.parse_u64(m.active) ?? 1
+    if n > std.u32.MAX.to_u64() { 1 } else { n.to_u32() }
+}
+
+/// Whether both show the same, whatever order they learned it in.
+pub fn State.same_as(s: State, other: State) -> bool { s.facts() == other.facts() }
+
+priv fn State.facts(s: State) -> Vec<str> {
+    let facts: Vec<str> = ["focused ${s.focused}"]
+    for m in s.monitors { facts.push("monitor ${m.id} ${m.name} ${m.active} ${m.special}") }
+    for w in s.workspaces {
+        facts.push("workspace ${w.address} ${w.name} ${w.monitor}")
+        for t in w.toplevels { facts.push("window ${t.window} on ${w.address}: ${t.class} ${t.title}") }
+    }
+    facts.sort()
+    facts
+}
+
+priv fn workspace_at(s: State, address: str) -> Option<u64> { s.workspaces.find_index { w => w.address == address } }
+
+/// Where window `window` is: the index of its workspace, and its index there.
+priv fn window_at(s: State, window: u64) -> Option<(u64, u64)> {
+    for i in 0..s.workspaces.len() {
+        if s.workspaces[i].toplevels.find_index({ t => t.window == window }) is .Some(at) { return .Some((i, at)) }
+    }
+    .None
+}
+
+/// The index of workspace `address`, which is new to us when an event was lost or came early.
+priv fn State.ensure(mut s: State, address: str) -> u64 {
+    if workspace_at(s, address) is .Some(at) { return at }
+    s.workspaces.push(Workspace { address: address.clone(), name: address.clone() })
+    s.workspaces.len() - 1
+}
+
+/// Shows workspace `address` on `monitor`.
+priv fn State.show(mut s: State, monitor: str, address: str) {
+    let .Some(m) = s.monitors.find_index { m => m.name == monitor } else {
+        s.stale = true
+        return
+    }
+    let w = s.ensure(address)
+    // it moved here and the event for that comes later, or this isn't the monitor that changed
+    if !s.workspaces[w].monitor.is_empty() && s.workspaces[w].monitor != monitor { s.stale = true }
+    s.workspaces[w].monitor = monitor.clone()
+    s.monitors[m].active = address.clone()
+}
+
+/// `again` when the event may already be in the state, which then lacks what was gone by the time
+/// of the snapshot: that is no reason to ask for another.
+priv fn State.change(mut s: State, move event: Event, again: bool) {
+    match move event {
+        .WorkspaceActive { address, name } => {
+            if s.focused.is_empty() {
+                s.stale = true
+                return
+            }
+            let focused = s.focused.clone()
+            s.show(focused, address)
+            let at = s.ensure(address)
+            s.workspaces[at].name = move name
+        }
+        .WorkspaceCreated { address, name } => {
+            let at = s.ensure(address)
+            s.workspaces[at].name = move name
+        }
+        .WorkspaceDestroyed { address } => {
+            let .Some(at) = workspace_at(s, address) else { return }
+            if !s.workspaces[at].toplevels.is_empty() {
+                // hyprland only destroys empty ones: this is older than the snapshot, and it's back
+                if !again { s.stale = true }
+                return
+            }
+            let _ = s.workspaces.try_remove(at)
+            if s.monitors.find_index({ m => m.active == address }).is_some() { s.stale = true }
+        }
+        .WorkspaceMoved { address, monitor } => {
+            let at = s.ensure(address)
+            if s.workspaces[at].monitor == monitor { return }
+            s.workspaces[at].monitor = move monitor
+            // the monitors it left and came to may show something else now, and no event says so
+            s.stale = true
+        }
+        .WorkspaceRenamed { address, name } => {
+            let at = s.ensure(address)
+            s.workspaces[at].name = move name
+        }
+        .WorkspaceRenumbered { from, to } => {
+            // old events can't be told from new ones once numbers change hands, and nobody does it often
+            s.stale = true
+            let .Some(at) = workspace_at(s, from) else { return }
+            if workspace_at(s, to).is_some() { return }
+            if s.workspaces[at].name == from { s.workspaces[at].name = to.clone() }
+            s.workspaces[at].address = to.clone()
+            for m in mut s.monitors {
+                if m.active == from { m.active = to.clone() }
+            }
+        }
+        .SpecialActive { address, monitor } => {
+            let .Some(m) = s.monitors.find_index { m => m.name == monitor } else {
+                if !again { s.stale = true }
+                return
+            }
+            if !address.is_empty() {
+                let at = s.ensure(address)
+                s.workspaces[at].monitor = move monitor
+            }
+            s.monitors[m].special = move address
+        }
+        .MonitorFocused { name, workspace } => {
+            // names the workspace the monitor showed before the focus: if that's news, either we
+            // missed a silent change or this is older than the snapshot that has it
+            if !workspace.is_empty() && !(s.monitor(name) is .Some(m) && m.active == workspace) {
+                s.show(name, workspace)
+                s.stale = true
+            }
+            s.focused = move name
+        }
+        .MonitorAdded { id, name } => {
+            if s.monitors.find_index({ m => m.name == name }).is_some() { return }
+            s.monitors.push(Monitor { id, name: move name })
+            s.stale = true
+        }
+        .MonitorRemoved { name } => {
+            let .Some(at) = s.monitors.find_index { m => m.name == name } else { return }
+            let _ = s.monitors.try_remove(at)
+            if s.focused == name { s.focused = "" }
+            // its workspaces went somewhere
+            s.stale = true
+        }
+        .WindowOpened { window, workspace, class, title } => {
+            // the class of an app that sets it late has no event of its own
+            if class.is_empty() { s.stale = true }
+            if window_at(s, window).is_some() {
+                s.move_window(window, workspace, again)
+                return
+            }
+            let at = s.ensure(workspace)
+            s.workspaces[at].toplevels.push(Toplevel { window, class: move class, title: move title })
+        }
+        .WindowClosed { window } => {
+            let .Some((w, t)) = window_at(s, window) else { return }
+            let _ = s.workspaces[w].toplevels.try_remove(t)
+        }
+        .WindowMoved { window, workspace } => s.move_window(window, workspace, again)
+        .WindowTitle { window, title } => {
+            // titles set before the window opens come again with it
+            let .Some((w, t)) = window_at(s, window) else { return }
+            s.workspaces[w].toplevels[t].title = move title
+        }
+        .ActiveClass { class } => { s.class = move class }
+        .WindowActive { window } => {
+            let class = std.mem.take(mut s.class)
+            if window == 0 { return }
+            let .Some((w, t)) = window_at(s, window) else {
+                if !again { s.stale = true }
+                return
+            }
+            if !class.is_empty() { s.workspaces[w].toplevels[t].class = move class }
+        }
+        .ConfigReloaded | .Unreadable => { s.stale = true }
+    }
+}
+
+priv fn State.move_window(mut s: State, window: u64, workspace: str, again: bool) {
+    let .Some((from, t)) = window_at(s, window) else {
+        if !again { s.stale = true }
+        return
+    }
+    if s.workspaces[from].address == workspace { return }
+    let .Some(moved) = s.workspaces[from].toplevels.try_remove(t) else { return }
+    let to = s.ensure(workspace)
+    s.workspaces[to].toplevels.push(move moved)
+}
+
+/// Sorts `now` so that the windows that were in `before` keep that order, with the new ones last.
+priv fn keep_order(mut now: Vec<Toplevel>, before: Vec<Toplevel>) {
+    now.sort_by { (a: Toplevel, b: Toplevel) -> Ordering =>
+        let rank_a = before.find_index { t => t.window == a.window } ?? before.len()
+        let rank_b = before.find_index { t => t.window == b.window } ?? before.len()
+        rank_a.cmp(rank_b)
+    }
+}
+
+/// Reads the reply to `State.request`.
+priv fn snapshot(reply: [u8]) -> Option<State> {
+    let parts = std.text.from_utf8_lossy(reply).split(BATCH_SEPARATOR)
+    if parts.len() != 3 { return .None }
+    let s = State { stale: false }
+    let .Ok(monitors) = try std.json.Doc.parse(parts[0]) else { return .None }
+    let .Ok(workspaces) = try std.json.Doc.parse(parts[1]) else { return .None }
+    let .Ok(clients) = try std.json.Doc.parse(parts[2]) else { return .None }
+    if !monitors.root().is_array() || !workspaces.root().is_array() || !clients.root().is_array() { return .None }
+
+    let each = monitors.root().elems()
+    while each.next(monitors.root()) is .Some(m) {
+        let name = text(m, "name")
+        if m.get("focused") is .Some(f) && f.as_bool() == .Some(true) { s.focused = name.clone() }
+        let id = match m.get("id") { .Some(id) => id.as_i64() ?? -1, .None => -1 }
+        s.monitors.push(Monitor { id, name, active: address(m, "activeWorkspace"), special: address(m, "specialWorkspace") })
+    }
+    let each = workspaces.root().elems()
+    while each.next(workspaces.root()) is .Some(w) {
+        let monitor = text(w, "monitor")
+        // empty would mean that a refresh can tell
+        if monitor.is_empty() { monitor = "?" }
+        s.workspaces.push(Workspace { address: text(w, "address"), name: text(w, "name"), monitor })
+    }
+    let each = clients.root().elems()
+    while each.next(clients.root()) is .Some(c) {
+        let .Some(window) = address_of(text(c, "address")) else { continue }
+        let .Some(at) = workspace_at(s, address(c, "workspace")) else { continue }
+        s.workspaces[at].toplevels.push(Toplevel { window, class: text(c, "class"), title: text(c, "title") })
+    }
+    .Some(move s)
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+priv fn address(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) { .Some(v) => text(v, "address"), .None => "" }
+}

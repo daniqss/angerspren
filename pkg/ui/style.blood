@@ -1,0 +1,249 @@
+/// The plain data views are described with. All lengths are logical pixels.
+namespace ui
+
+/// "No limit". Whole pixels are still exact in `f32` here, and lists of a quarter million rows fit.
+pub const HUGE: f32 = 16_000_000.0
+
+/// NaN is 0 and nothing is further away than `HUGE`, so layout arithmetic stays finite.
+priv fn tame(v: f32) -> f32 { if v.is_nan() { 0.0 } else { v.clamp(-HUGE, HUGE) } }
+
+@derive(Copy, Eq, Show)
+pub enum Size {
+    /// as big as the content
+    Hug
+    /// what the siblings leave free; across the main axis, all of it
+    Fill
+    /// like `Fill`, sharing with the other filling siblings by weight (`Fill` weighs 1)
+    Grow { weight: f32 }
+    /// this part, 0 to 1, of the parent's room
+    Part { f: f32 }
+    Px { px: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align {
+    /// centered in rows, at the start in columns and stacks, as Qt's layouts do
+    Auto
+    Start
+    Center
+    End
+}
+
+@derive(Copy, Eq, Show)
+pub enum Justify { Start, Center, End, Between }
+
+@derive(Copy, Eq, Show)
+pub struct Insets { pub l: f32 = 0.0, pub t: f32 = 0.0, pub r: f32 = 0.0, pub b: f32 = 0.0 }
+
+pub fn Insets.all(v: f32) -> Insets { Insets { l: v, t: v, r: v, b: v } }
+pub fn Insets.xy(x: f32, y: f32) -> Insets { Insets { l: x, t: y, r: x, b: y } }
+
+/// Takes a node out of its parent's flow and hangs it at a side or the center of the parent's whole
+/// box, padding included. `Fill` sizes cover the parent, as `anchors.fill` does.
+@derive(Copy, Eq, Show)
+pub struct Float { pub ax: Align = .Start, pub ay: Align = .Start, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub fn Float.center() -> Float { Float { ax: .Center, ay: .Center } }
+
+@derive(Copy, Eq, Show)
+pub enum Fill {
+    None
+    Color { color: paint.Color }
+    /// mandra's AccentGradient, left to right across the node
+    Accent { from: paint.Color, via: paint.Color, to: paint.Color }
+}
+
+/// A position along one side of a node: `f` of the way, plus `px`.
+@derive(Copy, Eq, Show)
+pub struct At { pub f: f32 = 0.0, pub px: f32 = 0.0 }
+
+pub fn at(f: f32, px: f32 = 0.0) -> At { At { f, px } }
+
+/// Limits where a background is painted without changing its shape: a bar with square ends still
+/// follows the rounded corners of the card it runs along.
+@derive(Copy, Eq, Show)
+pub struct Crop { pub l: At = At {}, pub t: At = At {}, pub r: At = At { f: 1.0 }, pub b: At = At { f: 1.0 } }
+
+/// The pointer over a node. `Inherit` leaves it to whatever is below.
+@derive(Copy, Eq, Show)
+pub enum Cursor { Inherit, Arrow, Hand, Text, Grab }
+
+/// Everything about a container (or a bare rectangle) but its children.
+@derive(Copy, Eq, Show)
+pub struct Box {
+    pub w: Size = .Hug
+    pub h: Size = .Hug
+    pub min_w: f32 = 0.0
+    pub max_w: f32 = HUGE
+    pub min_h: f32 = 0.0
+    pub max_h: f32 = HUGE
+    /// takes only this part of the height it wants: 0 to 1 folds a hugging box out
+    pub unfold: f32 = 1.0
+    pub pad: Insets = Insets {}
+    /// between children
+    pub gap: f32 = 0.0
+    /// children across the main axis; horizontally in stacks
+    pub align: Align = .Auto
+    /// children along the main axis; vertically in stacks
+    pub justify: Justify = .Start
+    /// overrides the parent's `align` for this node
+    pub own: Align = .Auto
+    pub float: Option<Float> = .None
+    /// moves the node and its content after layout
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    /// fades the node and its content as one picture
+    pub opacity: f32 = 1.0
+    /// hides what children paint outside
+    pub clip: bool = false
+    /// nothing underneath, ancestors included, gets the pointer here
+    pub block: bool = false
+    pub bg: Fill = .None
+    pub crop: Crop = Crop {}
+    pub border: f32 = 0.0
+    pub border_color: paint.Color = paint.Color {}
+    pub radius: paint.Radii = paint.Radii {}
+    pub cursor: Cursor = .Inherit
+    /// edges land on whole physical pixels; off for small things that move smoothly
+    pub snap: bool = true
+}
+
+/// The same box displaced and faded by a slide.
+pub fn Box.slid(b: Box, s: Slide) -> Box { Box { dx: b.dx + s.dx, dy: b.dy + s.dy, opacity: b.opacity * s.opacity, ..b } }
+
+priv fn tamed(b: Box) -> Box {
+    Box {
+        min_w: tame(b.min_w), max_w: tame(b.max_w), min_h: tame(b.min_h), max_h: tame(b.max_h)
+        pad: Insets { l: tame(b.pad.l), t: tame(b.pad.t), r: tame(b.pad.r), b: tame(b.pad.b) }
+        unfold: tame(b.unfold).max(0.0), gap: tame(b.gap), dx: tame(b.dx), dy: tame(b.dy), border: tame(b.border)
+        opacity: tame(b.opacity).clamp(0.0, 1.0)
+        float: if b.float is .Some(f) { .Some(Float { x: tame(f.x), y: tame(f.y), ..f }) } else { .None }
+        ..b
+    }
+}
+
+/// Indices into the families the app gave `paint.TextEngine.new`, in this order.
+pub const MONO: u32 = 0
+pub const CJK: u32 = 1
+pub const ICONS: u32 = 2
+pub const EMOJI: u32 = 3
+
+@derive(Copy, Eq, Show)
+pub struct Text {
+    pub family: u32 = MONO
+    pub size: f32 = 14.0
+    pub weight: u32 = 400
+    pub italic: bool = false
+    /// extra pixels after each character
+    pub spacing: f32 = 0.0
+    /// Material Symbols only: the filled variant
+    pub fill: bool = false
+    pub color: Fill = .Color(paint.Color { r: 255, g: 255, b: 255, a: 255 })
+    /// elided past this many
+    pub lines: u32 = 1
+    pub wrap_anywhere: bool = false
+    /// within the node, when it's wider than the text
+    pub align: Align = .Start
+    /// rotated to read bottom to top
+    pub vertical: bool = false
+    /// spun clockwise around its middle by this part of a full turn; the box stays. For single lines
+    pub turn: f32 = 0.0
+    /// text only elides or wraps when it isn't `Hug`, or past `max_w`
+    pub w: Size = .Hug
+    pub max_w: f32 = HUGE
+    pub own: Align = .Auto
+    pub float: Option<Float> = .None
+    pub opacity: f32 = 1.0
+}
+
+/// A Material Symbol. Its box is the line box of the icon font, as in QML.
+@derive(Copy, Eq, Show)
+pub struct Icon {
+    pub size: f32 = 20.0
+    pub color: Fill = .Color(paint.Color { r: 255, g: 255, b: 255, a: 255 })
+    pub weight: u32 = 400
+    pub fill: bool = false
+    /// spun clockwise around its middle by this part of a full turn: give it a `View.cycle`
+    pub turn: f32 = 0.0
+    pub w: Size = .Hug
+    /// within `w`
+    pub align: Align = .Start
+    pub own: Align = .Auto
+    pub float: Option<Float> = .None
+    pub opacity: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    pub w: Size = .Fill
+    pub h: Size = .Fill
+    pub fit: paint.Fit = .Contain
+    pub radius: paint.Radii = paint.Radii {}
+    /// paints this through the image's alpha instead of its colors
+    pub tint: Fill = .None
+    pub own: Align = .Auto
+    pub float: Option<Float> = .None
+    pub opacity: f32 = 1.0
+}
+
+/// One step of an outline whose points follow the node's size.
+@derive(Copy, Eq, Show)
+pub enum Seg {
+    Move { x: At, y: At }
+    Line { x: At, y: At }
+    /// the shorter arc of radius `r` from the current point, clockwise on screen when `cw`
+    Arc { x: At, y: At, r: f32, cw: bool }
+    Close
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub w: Size = .Fill
+    pub h: Size = .Fill
+    pub fill: paint.Color = paint.Color {}
+    pub stroke: paint.Color = paint.Color {}
+    /// of the stroke, centered on the outline
+    pub width: f32 = 1.0
+    pub own: Align = .Auto
+    pub float: Option<Float> = .None
+    pub opacity: f32 = 1.0
+}
+
+/// The slim bar beside a scrolled list.
+@derive(Copy, Eq, Show)
+pub struct ScrollBar {
+    pub width: f32 = 6.0
+    /// kept free at the right of the content, bar included, whether or not there's a bar
+    pub gap: f32 = 14.0
+    pub track: paint.Color = paint.Color {}
+    pub thumb: paint.Color = paint.Color {}
+    pub hover: paint.Color = paint.Color {}
+    pub press: paint.Color = paint.Color {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct Scroll {
+    pub bar: Option<ScrollBar> = .None
+    /// whether showing a node or row moves smoothly instead of jumping
+    pub smooth: bool = false
+    /// jumps to the top whenever this changes, such as a counter of searches
+    pub rewind: u64 = 0
+}
+
+/// A row to jump to. `turn` tells one jump from the next to the same row.
+@derive(Copy, Eq, Show)
+pub struct Jump { pub row: u64, pub turn: u64 = 0 }
+
+/// Rows of a virtual list. Only the visible ones are built.
+@derive(Copy, Eq, Show)
+pub struct List {
+    pub count: u64
+    /// height of a row (ignored by `View.list_by`)
+    pub row: f32 = 0.0
+    pub gap: f32 = 0.0
+    /// scrolled into view whenever it changes: the selected row
+    pub focus: Option<u64> = .None
+    /// brought to the top whenever it changes: the start of a section
+    pub jump: Option<Jump> = .None
+    pub scroll: Scroll = Scroll {}
+}

@@ -1,0 +1,343 @@
+/// Layer surfaces, their popups and drag icons.
+///
+/// Requests only change pending state: they mark the surface `dirty` and `settle` commits it.
+namespace wayland
+
+/// Larger sizes from the compositor are a mistake, and would overflow a pixel count.
+priv const MAX_SIDE: u32 = 16384
+
+@derive(Copy)
+priv enum Role {
+    Layer { object: u32, style: LayerStyle }
+    Popup { xdg: u32, object: u32, parent: u64 }
+    /// Follows the pointer during a drag; never configured.
+    Icon
+}
+
+priv struct Surface {
+    priv n: u64
+    priv role: Role
+    /// The `wl_surface`.
+    priv object: u32
+    priv viewport: u32
+    priv fractional: u32
+    /// The size in logical pixels and 120ths of scale, once `configured`.
+    priv width: u32
+    priv height: u32
+    priv scale: u32
+    /// A size not acknowledged yet: a popup's comes before the event that carries the serial.
+    priv next: (u32, u32)
+    priv configured: bool
+    priv dirty: bool = true
+    /// The pending frame callback, or 0.
+    priv frame: u32 = 0
+    priv cursor: Cursor = .Default
+    priv input: InputRegion = .Everything
+    priv pool: Pool = Pool {}
+    /// The logical size the attached buffer is stretched to.
+    priv stretched: (u32, u32)
+    /// Whether that buffer is the shared transparent one.
+    priv blank: bool = false
+    /// Where a drag icon goes from the pointer, until it was sent.
+    priv offset: Option<(i32, i32)> = .None
+}
+
+priv fn surface_index(c: Client, n: u64) -> Option<u64> { c.surfaces.find_index { s => s.n == n } }
+
+/// Which surface a `wl_surface` argument means, 0 for none or one we already destroyed.
+priv fn surface_named(c: Client, object: u32) -> u64 { owner_of(c, object, .Surface) ?? 0 }
+
+/// The physical size of `logical` pixels at `scale`/120: how large to draw.
+pub fn physical(logical: u32, scale: u32) -> u32 {
+    ((logical.to_u64() * scale.to_u64() + 60) / 120).to_u32()
+}
+
+/// Creates a layer surface on `output`, or on the one the compositor picks. `name` is the
+/// namespace that compositor rules match. Draw when its `Configure` arrives.
+pub fn Client.layer_surface(mut c: Client, output: Option<OutputId>, name: str, style: LayerStyle) -> SurfaceId {
+    let on = if output is .Some(id) && c.output(id) is .Some(o) { (o.object, o.scale.to_u32()) } else { (0u32, 1u32) }
+    let n = next_number(mut c)
+    // the preferred scale usually comes before the first configure; until then a whole one is the best guess
+    let i = add_surface(mut c, n, .Icon, 0, 0, if c.globals.fractional == 0 { on.1 * 120 } else { 120 })
+    let object = new_object(mut c, .LayerSurface, n)
+    let at = begin(mut c.tx, c.globals.shell, SHELL_GET_LAYER_SURFACE)
+    for word in [object, c.surfaces[i].object, on.0, layer_code(style.layer)] { c.tx.push_u32_le(word) }
+    push_text(mut c.tx, name)
+    finish(mut c.tx, at)
+    c.surfaces[i].role = .Layer { object, style }
+    send_style(mut c.tx, object, .None, style)
+    SurfaceId { n }
+}
+
+/// Changes a layer surface; only what differs is sent, so it can be called with the same style.
+pub fn Client.set_style(mut c: Client, surface: SurfaceId, style: LayerStyle) {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    let .Layer { object, style: old } = c.surfaces[i].role else { return }
+    if old == style { return }
+    c.surfaces[i].role = .Layer { object, style }
+    send_style(mut c.tx, object, .Some(old), style)
+    c.surfaces[i].dirty = true
+}
+
+priv fn send_style(mut tx: std.bytes.Bytes, object: u32, old: Option<LayerStyle>, new: LayerStyle) {
+    let fresh = old.is_none()
+    let was = old ?? new
+    if fresh || was.anchors != new.anchors || was.width != new.width || was.height != new.height {
+        let a = new.anchors
+        request(mut tx, object, LAYER_SET_ANCHOR, [bit(a.top, 1) | bit(a.bottom, 2) | bit(a.left, 4) | bit(a.right, 8)])
+        // asking for 0 without both edges anchored would end the connection
+        let width = if a.left && a.right { new.width } else { std.num.max(new.width, 1) }
+        let height = if a.top && a.bottom { new.height } else { std.num.max(new.height, 1) }
+        request(mut tx, object, LAYER_SET_SIZE, [width, height])
+    }
+    if fresh || was.margins != new.margins {
+        let m = new.margins
+        request(mut tx, object, LAYER_SET_MARGIN, [m.top.to_u32(), m.right.to_u32(), m.bottom.to_u32(), m.left.to_u32()])
+    }
+    if fresh || was.exclusive_zone != new.exclusive_zone { request(mut tx, object, LAYER_SET_EXCLUSIVE_ZONE, [new.exclusive_zone.to_u32()]) }
+    if fresh || was.keyboard != new.keyboard {
+        request(mut tx, object, LAYER_SET_KEYBOARD, [match new.keyboard { .Never => 0, .Exclusive => 1, .OnDemand => 2 }])
+    }
+    if was.layer != new.layer { request(mut tx, object, LAYER_SET_LAYER, [layer_code(new.layer)]) }
+}
+
+priv fn bit(on: bool, value: u32) -> u32 { if on { value } else { 0 } }
+
+priv fn layer_code(layer: Layer) -> u32 { match layer { .Background => 0, .Bottom => 1, .Top => 2, .Overlay => 3 } }
+
+/// Opens a popup over a layer surface or another popup, or `None` when `parent` is gone.
+pub fn Client.popup(mut c: Client, parent: SurfaceId, options: PopupOptions) -> Option<SurfaceId> {
+    let p = surface_index(c, parent.n)?
+    if c.globals.wm == 0 { return .None }
+    let parent_role = c.surfaces[p].role
+    let parent_xdg: u32 = match parent_role { .Popup { xdg, .. } => xdg, .Layer { .. } => 0, .Icon => return .None }
+    let scale = c.surfaces[p].scale
+    let n = next_number(mut c)
+    let i = add_surface(mut c, n, .Icon, options.width, options.height, scale)
+    let xdg = create(mut c, c.globals.wm, WM_GET_XDG_SURFACE, .XdgSurface, n, [c.surfaces[i].object])
+    let positioner = position(mut c, options)
+    let object = create(mut c, xdg, XDG_GET_POPUP, .Popup, n, [parent_xdg, positioner])
+    retire(mut c, positioner, POSITIONER_DESTROY)
+    if parent_role is .Layer { object: layer, .. } { request(mut c.tx, layer, LAYER_GET_POPUP, [object]) }
+    if options.grab && c.pointer.press != 0 { request(mut c.tx, object, POPUP_GRAB, [c.globals.seat, c.pointer.press]) }
+    c.surfaces[i].role = .Popup { xdg, object, parent: parent.n }
+    .Some(SurfaceId { n })
+}
+
+/// Moves or resizes an open popup; a `Configure` follows when its size changes.
+pub fn Client.set_popup(mut c: Client, surface: SurfaceId, options: PopupOptions) {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    let .Popup { object, .. } = c.surfaces[i].role else { return }
+    let positioner = position(mut c, options)
+    request(mut c.tx, object, POPUP_REPOSITION, [positioner, 0])
+    retire(mut c, positioner, POSITIONER_DESTROY)
+}
+
+priv fn position(mut c: Client, o: PopupOptions) -> u32 {
+    let id = create(mut c, c.globals.wm, WM_CREATE_POSITIONER, .Positioner, 0, [])
+    request(mut c.tx, id, POSITIONER_SET_SIZE, [side(o.width), side(o.height)])
+    request(mut c.tx, id, POSITIONER_SET_ANCHOR_RECT, [o.at.x.to_u32(), o.at.y.to_u32(), side(std.num.max(o.at.w, 0).to_u32()), side(std.num.max(o.at.h, 0).to_u32())])
+    request(mut c.tx, id, POSITIONER_SET_ANCHOR, [side_code(o.anchor)])
+    request(mut c.tx, id, POSITIONER_SET_GRAVITY, [side_code(o.gravity)])
+    // slide and flip on both axes
+    request(mut c.tx, id, POSITIONER_SET_CONSTRAINT, [15])
+    request(mut c.tx, id, POSITIONER_SET_OFFSET, [o.offset_x.to_u32(), o.offset_y.to_u32()])
+    id
+}
+
+/// A positioner refuses empty sizes.
+priv fn side(n: u32) -> u32 { std.num.clamp(n, 1, MAX_SIDE) }
+
+priv fn side_code(s: Side) -> u32 {
+    match s { .Center => 0, .Top => 1, .Bottom => 2, .Left => 3, .Right => 4, .TopLeft => 5, .BottomLeft => 6, .TopRight => 7, .BottomRight => 8 }
+}
+
+/// Makes the `wl_surface` every role builds on.
+priv fn add_surface(mut c: Client, n: u64, role: Role, width: u32, height: u32, scale: u32) -> u64 {
+    let object = create(mut c, c.globals.compositor, COMPOSITOR_CREATE_SURFACE, .Surface, n, [])
+    let viewport = create(mut c, c.globals.viewporter, VIEWPORTER_GET_VIEWPORT, .Viewport, n, [object])
+    let fractional = if c.globals.fractional == 0 { 0 } else { create(mut c, c.globals.fractional, FRACTIONAL_GET, .Fractional, n, [object]) }
+    c.surfaces.push(Surface { n, role, object, viewport, fractional, width, height, scale, next: (width, height), stretched: (0, 0), configured: false })
+    c.surfaces.len() - 1
+}
+
+/// Destroys a surface and the popups over it. Nothing happens if it is already gone.
+pub fn Client.destroy(mut c: Client, surface: SurfaceId) {
+    // a popup must go before what it hangs from
+    while c.surfaces.find_index({ s => s.role is .Popup { parent, .. } && parent == surface.n }) is .Some(child) {
+        c.destroy(SurfaceId { n: c.surfaces[child].n })
+    }
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    drop_buffers(mut c, i)
+    match c.surfaces[i].role {
+        .Layer { object, .. } => retire(mut c, object, LAYER_DESTROY)
+        .Popup { xdg, object, .. } => { retire(mut c, object, POPUP_DESTROY); retire(mut c, xdg, XDG_DESTROY) }
+        .Icon => {}
+    }
+    retire(mut c, c.surfaces[i].viewport, VIEWPORT_DESTROY)
+    retire(mut c, c.surfaces[i].fractional, FRACTIONAL_DESTROY)
+    retire(mut c, c.surfaces[i].object, SURFACE_DESTROY)
+    let _ = c.surfaces.remove(i) catch { NotFound {} => return }
+    if c.pointer.focus == surface.n { c.pointer.focus = 0 }
+    if c.drag.over == surface.n { c.drag.over = 0 }
+    if c.keyboard_focus == surface.n {
+        c.keyboard_focus = 0
+        c.steps.push_back(.Unfocus { surface })
+    }
+}
+
+/// Takes a layer surface off the screen, freeing its buffers and the space it reserved.
+/// `map` brings it back. A menu that must open instantly should `Client.clear` instead.
+pub fn Client.unmap(mut c: Client, surface: SurfaceId) {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    if !c.surfaces[i].configured { return }
+    request(mut c.tx, c.surfaces[i].object, SURFACE_ATTACH, [0, 0, 0])
+    drop_buffers(mut c, i)
+    commit(mut c, i)
+    c.surfaces[i].configured = false
+    c.surfaces[i].stretched = (0, 0)
+    // nothing will be drawn that could finish it
+    c.surfaces[i].frame = 0
+}
+
+/// Asks for a new `Configure` after `unmap`.
+pub fn Client.map(mut c: Client, surface: SurfaceId) {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    if c.surfaces[i].configured { return }
+    // the compositor forgot everything with the unmap
+    if c.surfaces[i].role is .Layer { object, style } {
+        send_style(mut c.tx, object, .None, style)
+        request(mut c.tx, object, LAYER_SET_LAYER, [layer_code(style.layer)])
+    }
+    c.surfaces[i].dirty = true
+}
+
+/// Asks for one `Frame` event, when it is a good time to draw again. Repeating it before the
+/// event arrives changes nothing. A hidden surface may never get it.
+pub fn Client.request_frame(mut c: Client, surface: SurfaceId) {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    if c.surfaces[i].frame != 0 { return }
+    c.surfaces[i].frame = create(mut c, c.surfaces[i].object, SURFACE_FRAME, .Callback, surface.n, [])
+    c.surfaces[i].dirty = true
+}
+
+/// Limits where the surface takes the pointer, in logical pixels.
+pub fn Client.set_input_region(mut c: Client, surface: SurfaceId, move shape: InputRegion) {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    if c.surfaces[i].input == shape { return }
+    let object = c.surfaces[i].object
+    let id = if shape is .Everything { 0 } else { create(mut c, c.globals.compositor, COMPOSITOR_CREATE_REGION, .Region, 0, []) }
+    if shape is .Rects { rects } {
+        for r in rects {
+            if !r.is_empty() { request(mut c.tx, id, REGION_ADD, [r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()]) }
+        }
+    }
+    request(mut c.tx, object, SURFACE_SET_INPUT_REGION, [id])
+    retire(mut c, id, REGION_DESTROY)
+    c.surfaces[i].input = move shape
+    c.surfaces[i].dirty = true
+}
+
+/// The pointer's shape while it is over the surface.
+pub fn Client.set_cursor(mut c: Client, surface: SurfaceId, cursor: Cursor) {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    if c.surfaces[i].cursor == cursor { return }
+    c.surfaces[i].cursor = cursor
+    if c.pointer.focus == surface.n { show_cursor(mut c) }
+}
+
+priv fn commit(mut c: Client, i: u64) {
+    // hyprland forgets an offset when a buffer is attached after it
+    if c.surfaces[i].offset is .Some(o) && !c.surfaces[i].pool.slots.is_empty() {
+        request(mut c.tx, c.surfaces[i].object, SURFACE_OFFSET, [o.0.to_u32(), o.1.to_u32()])
+        c.surfaces[i].offset = .None
+    }
+    request(mut c.tx, c.surfaces[i].object, SURFACE_COMMIT, [])
+    c.surfaces[i].dirty = false
+    pool_committed(mut c.surfaces[i].pool)
+}
+
+/// Forgets a surface's buffers. The compositor keeps the memory of the one it shows until it is done.
+priv fn drop_buffers(mut c: Client, i: u64) {
+    let pool = std.mem.replace(mut c.surfaces[i].pool, Pool {})
+    for s in pool.slots { free_slot(mut c, s) }
+}
+
+priv fn free_slot(mut c: Client, s: Slot) {
+    retire(mut c, s.buffer, BUFFER_DESTROY)
+    retire(mut c, s.pool, POOL_DESTROY)
+    if s.fd >= 0 { c.fds_to_close.push(s.fd) }
+}
+
+// ---- events
+
+priv fn on_release(mut c: Client, owner: u64, buffer: u32) {
+    let .Some(i) = surface_index(c, owner) else { return }
+    if pool_released(mut c.surfaces[i].pool, buffer) { emit(mut c, .BufferReady { surface: SurfaceId { n: owner } }) }
+    free_idle(mut c, i)
+}
+
+priv fn on_surface(mut c: Client, owner: u64, opcode: u32, mut a: Args) {
+    // preferred_buffer_scale is the whole-number fallback for the fractional one
+    if opcode == 2 && c.globals.fractional == 0 { on_scale(mut c, owner, std.num.clamp(int(mut a), 1, 10).to_u32() * 120) }
+}
+
+priv fn on_scale(mut c: Client, owner: u64, scale: u32) {
+    let .Some(i) = surface_index(c, owner) else { return }
+    let sane = std.num.clamp(scale, 30, 1200)
+    if c.surfaces[i].scale == sane { return }
+    c.surfaces[i].scale = sane
+    if c.surfaces[i].configured { announce(mut c, i) }
+}
+
+priv fn announce(mut c: Client, i: u64) {
+    let s = c.surfaces[i]
+    let event: Event = .Configure { surface: SurfaceId { n: s.n }, width: s.width, height: s.height, scale: s.scale }
+    emit(mut c, move event)
+}
+
+/// A new size was acknowledged: the next commit must match it.
+priv fn configure(mut c: Client, i: u64) {
+    let (width, height) = c.surfaces[i].next
+    let same = c.surfaces[i].configured && c.surfaces[i].width == width && c.surfaces[i].height == height
+    // without a new size nothing would be drawn, and the acknowledgement needs a commit
+    if c.surfaces[i].configured { c.surfaces[i].dirty = true }
+    if same { return }
+    c.surfaces[i].width = width
+    c.surfaces[i].height = height
+    c.surfaces[i].configured = true
+    announce(mut c, i)
+}
+
+priv fn on_layer_surface(mut c: Client, owner: u64, opcode: u32, mut a: Args) {
+    let .Some(i) = surface_index(c, owner) else { return }
+    let .Layer { object, style } = c.surfaces[i].role else { return }
+    if opcode == 1 { return emit(mut c, .Closed { surface: SurfaceId { n: owner } }) }
+    request(mut c.tx, object, LAYER_ACK_CONFIGURE, [uint(mut a)])
+    let width = uint(mut a)
+    let height = uint(mut a)
+    // 0 leaves the choice to us
+    c.surfaces[i].next = (
+        std.num.clamp(if width == 0 { style.width } else { width }, 1, MAX_SIDE),
+        std.num.clamp(if height == 0 { style.height } else { height }, 1, MAX_SIDE),
+    )
+    configure(mut c, i)
+}
+
+priv fn on_popup(mut c: Client, owner: u64, opcode: u32, mut a: Args) {
+    let .Some(i) = surface_index(c, owner) else { return }
+    match opcode {
+        0 => {
+            for _ in 0..2 { let _ = int(mut a) }
+            let width = std.num.clamp(int(mut a), 1, MAX_SIDE.to_i32()).to_u32()
+            c.surfaces[i].next = (width, std.num.clamp(int(mut a), 1, MAX_SIDE.to_i32()).to_u32())
+        }
+        1 => emit(mut c, .PopupDone { surface: SurfaceId { n: owner } })
+        _ => {}
+    }
+}
+
+priv fn on_xdg_surface(mut c: Client, owner: u64, id: u32, serial: u32) {
+    request(mut c.tx, id, XDG_ACK_CONFIGURE, [serial])
+    if surface_index(c, owner) is .Some(i) { configure(mut c, i) }
+}

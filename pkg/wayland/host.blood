@@ -1,0 +1,52 @@
+/// The client on a real socket.
+namespace wayland
+
+/// Connects to the compositor of this session.
+pub fn connect() -> i32 needs { sys.Host, std.sys.Env } fails { std.os.Errno } {
+    sys.connect(socket_path(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", std.sys.Env.var("WAYLAND_DISPLAY") ?? ""))?
+}
+
+/// `display` names a socket in `runtime`, or is a whole path.
+priv fn socket_path(runtime: str, display: str) -> str {
+    let name = if display.is_empty() { "wayland-0" } else { display }
+    if name.starts_with("/") { name.clone() } else { "$runtime/$name" }
+}
+
+/// Reads all there is on a readable socket. Ends in `failed` when the compositor hung up.
+pub fn Client.read_from(mut c: Client, socket: i32, now_ms: u64) needs { sys.Host } {
+    let bytes = std.bytes.Bytes.new()
+    let fds: Vec<i32> = []
+    loop {
+        bytes.clear()
+        fds.clear()
+        let got = sys.recv(socket, mut bytes, mut fds)
+        c.receive(bytes, fds, now_ms)
+        match got {
+            .Moved { .. } => {}
+            .Blocked => break
+            .Closed => { fail_with(mut c, "the compositor closed the connection"); break }
+        }
+    }
+}
+
+/// Settles, sends what the socket takes and closes what is no longer needed. Poll for writing
+/// while `tx` isn't empty.
+pub fn Client.flush(mut c: Client, socket: i32) needs { sys.Host } {
+    c.settle()
+    while !c.tx.is_empty() {
+        // descriptors may arrive before the request that uses them but not after, so surplus
+        // ones go ahead with a single byte each time
+        let batch = std.num.min(c.tx_fds.len(), sys.MAX_FDS)
+        let end = if c.tx_fds.len() > batch { 1 } else { c.tx.len() }
+        match sys.send(socket, c.tx.view_range(0, end), c.tx_fds.view_of()[0..batch]) {
+            .Moved { n } => {
+                c.tx.consume(n)
+                c.tx_fds = c.tx_fds.slice(batch, c.tx_fds.len())
+            }
+            .Blocked => return
+            .Closed => { fail_with(mut c, "the compositor closed the connection"); break }
+        }
+    }
+    for fd in c.fds_to_close { sys.close(fd) }
+    c.fds_to_close.clear()
+}

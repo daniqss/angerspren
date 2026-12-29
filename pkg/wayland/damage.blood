@@ -1,0 +1,48 @@
+/// Rectangles and small sets of them, for damage and input regions.
+namespace wayland
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+/// More rectangles than this are merged into their bounding box: writing a few extra pixels
+/// beats tracking dozens of slivers.
+priv const MAX_RECTS: u64 = 12
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+
+/// The part of `r` inside a `width` by `height` buffer; empty when they don't meet.
+priv fn clip(r: Rect, width: u32, height: u32) -> Rect {
+    let left = std.num.clamp(r.x.to_i64(), 0, width.to_i64())
+    let top = std.num.clamp(r.y.to_i64(), 0, height.to_i64())
+    let right = std.num.clamp(r.x.to_i64() + r.w.to_i64(), left, width.to_i64())
+    let bottom = std.num.clamp(r.y.to_i64() + r.h.to_i64(), top, height.to_i64())
+    Rect { x: left.to_i32(), y: top.to_i32(), w: (right - left).to_i32(), h: (bottom - top).to_i32() }
+}
+
+priv fn covers(a: Rect, b: Rect) -> bool {
+    a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h
+}
+
+priv fn bounds(a: Rect, b: Rect) -> Rect {
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    Rect { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+/// Adds a clipped rectangle to a set, dropping what it covers.
+priv fn add_rect(mut set: Vec<Rect>, r: Rect) {
+    if r.is_empty() || set.any({ have => covers(have, r) }) { return }
+    set.retain { have => !covers(r, have) }
+    set.push(r)
+    if set.len() > MAX_RECTS {
+        let all = set.fold(r) { (acc: Rect, have: Rect) -> Rect => bounds(acc, have) }
+        set.clear()
+        set.push(all)
+    }
+}
+
+priv fn area(set: [Rect]) -> i64 {
+    let sum: i64 = 0
+    for r in set { sum += r.w.to_i64() * r.h.to_i64() }
+    sum
+}

@@ -1,0 +1,40 @@
+/// Replays what `probe.py` recorded from a real Hyprland, and checks after every step that the
+/// events led to the state of a fresh snapshot, or to asking for one.
+namespace hyprland.probe
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let dir = std.sys.Env.arg(0) ?? "."
+    let state = hyprland.State.new()
+    let stream = hyprland.Events.new()
+    let wrong: u64 = 0
+    let refreshed: u64 = 0
+    let steps: u64 = 0
+    while std.sys.Fs.exists("$dir/$steps.snapshot") ?? false {
+        let snapshot = std.sys.Fs.read("$dir/$steps.snapshot") ?? []
+        let what = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/$steps.what") ?? [])
+        let events: Vec<hyprland.Event> = []
+        stream.receive(std.sys.Fs.read("$dir/$steps.events") ?? [], mut events)
+        let count = events.len()
+        for e in move events { state.apply(move e) }
+        let truth = hyprland.State.new()
+        truth.request()
+        let verdict = if !truth.load(snapshot) {
+            wrong += 1
+            "NOT A SNAPSHOT"
+        } else if state.needs_refresh() {
+            refreshed += 1
+            state.request()
+            state.load(snapshot)
+            "refresh"
+        } else if state.same_as(truth) {
+            "same"
+        } else {
+            wrong += 1
+            "DIFFERENT\n$state\n$truth"
+        }
+        std.sys.Stdio.eprintln("$steps: $what: $count events, $verdict")
+        steps += 1
+    }
+    std.sys.Stdio.eprintln("$steps steps, $refreshed refreshes, $wrong wrong")
+    if wrong == 0 && steps > 1 { 0 } else { 1 }
+}

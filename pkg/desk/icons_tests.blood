@@ -1,0 +1,151 @@
+namespace desk
+
+/// Themes "Mine" (inherits "Base"), "Base", hicolor and pixmaps, spread over two data directories.
+priv fn themes() needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let user = "/home/u/.local/share/icons"
+    let system = "/usr/share/icons"
+    put("$user/Mine/index.theme", """
+        [Icon Theme]
+        Name=Mine
+        Inherits=Missing, Base ,Mine,hicolor
+        Directories=scalable/apps
+
+        [scalable/apps]
+        Size=64
+        MinSize=8
+        MaxSize=512
+        Type=Scalable
+        Context=Applications
+        """)?
+    put("$system/Base/index.theme", """
+        [Icon Theme]
+        Name=Base
+        Inherits=Mine
+
+        [16x16/actions]
+        Size=16
+        Type=Fixed
+
+        [24x24@2/actions]
+        Size=24
+        Scale=2
+        Type=Fixed
+
+        [48x48/apps]
+        Size=48
+        Context=Applications
+
+        [../../../etc]
+        Size=48
+        """)?
+    put("$system/hicolor/index.theme", """
+        [Icon Theme]
+        Name=Hicolor
+
+        [32x32/apps]
+        Size=32
+
+        [128x128/apps]
+        Size=128
+
+        [scalable/apps]
+        Size=128
+        MinSize=1
+        MaxSize=256
+        Type=Scalable
+        """)?
+    put("$user/Mine/scalable/apps/editor.svg", "")?
+    put("$system/Base/48x48/apps/editor.png", "")?
+    put("$system/Base/48x48/apps/player.png", "")?
+    put("$system/Base/16x16/actions/go.png", "")?
+    put("$system/Base/24x24@2/actions/go.png", "")?
+    put("$system/hicolor/32x32/apps/game.png", "")?
+    put("$user/hicolor/128x128/apps/game.png", "")?
+    put("$system/hicolor/scalable/apps/tool.svg", "")?
+    put("$system/hicolor/32x32/apps/tool.png", "")?
+    put("$system/hicolor/32x32/apps/old.xpm", "")?
+    put("/usr/share/pixmaps/loose.png", "")?
+}
+
+test "an icon comes from the first theme that has it" {
+    provide { std.sys.MemFs } {
+        themes()?
+        let icons = Icons.load(home(), "Mine")
+        assert icons.find("editor", 48) == .Some("/home/u/.local/share/icons/Mine/scalable/apps/editor.svg")
+        assert icons.find("player", 48) == .Some("/usr/share/icons/Base/48x48/apps/player.png")
+        assert icons.find("loose", 48) == .Some("/usr/share/pixmaps/loose.png")
+        assert icons.find("old", 48) == .None && icons.find("", 48) == .None && icons.find("-", 48) == .None
+    }
+}
+
+test "the size that looks best wins: exact, drawing, larger, smaller" {
+    provide { std.sys.MemFs } {
+        themes()?
+        let icons = Icons.load(home(), "Mine")
+        assert icons.find("go", 16) == .Some("/usr/share/icons/Base/16x16/actions/go.png")
+        assert icons.find("go", 48) == .Some("/usr/share/icons/Base/24x24@2/actions/go.png")
+        assert icons.find("go", 20) == .Some("/usr/share/icons/Base/24x24@2/actions/go.png")
+        assert icons.find("game", 200) == .Some("/home/u/.local/share/icons/hicolor/128x128/apps/game.png")
+        assert icons.find("game", 40) == .Some("/home/u/.local/share/icons/hicolor/128x128/apps/game.png")
+        assert icons.find("tool", 32) == .Some("/usr/share/icons/hicolor/32x32/apps/tool.png")
+        assert icons.find("tool", 40) == .Some("/usr/share/icons/hicolor/scalable/apps/tool.svg")
+    }
+}
+
+test "a name is cut at its dashes, but never into the icon of another app" {
+    provide { std.sys.MemFs } {
+        themes()?
+        let icons = Icons.load(home(), "Mine")
+        assert icons.find("go-next-symbolic", 16) == .Some("/usr/share/icons/Base/16x16/actions/go.png")
+        assert icons.find("editor-beta", 48) == .None
+        assert icons.find("player.png", 48) == .Some("/usr/share/icons/Base/48x48/apps/player.png")
+    }
+}
+
+test "a window without an icon of its own gets the one named like it, or the fallback" {
+    provide { std.sys.MemFs } {
+        themes()?
+        let icons = Icons.load(home(), "Mine")
+        let e = entry("org.editor", "Editor", "editor")
+        e.icon = "editor"
+        let lost = entry("lost", "Lost", "lost")
+        lost.icon = "nowhere"
+        let apps = Apps.of([e, lost])
+        let editor: Option<str> = .Some("/home/u/.local/share/icons/Mine/scalable/apps/editor.svg")
+        let player: Option<str> = .Some("/usr/share/icons/Base/48x48/apps/player.png")
+        assert icons.for_window(apps, "org.editor", "", "", 32) == editor
+        assert icons.for_window(apps, "player", "", "", 32) == player
+        assert icons.for_window(apps, "lost", "", "", 32) == .None
+        assert icons.for_window(apps, "lost", "", "player", 32) == player
+        assert icons.path("/a/b.png", "", 32) == .Some("/a/b.png")
+        assert icons.path("file:///a%20b.png", "", 32) == .Some("/a b.png")
+    }
+}
+
+test "the theme is the shell's own, else gtk's, else qt's" {
+    let d = home()
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("QS_ICON_THEME", "Forced")])?) } {
+        assert Icons.theme_name(d) == "Forced"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        assert Icons.theme_name(d) == "hicolor"
+        put("${d.config}/qt6ct/qt6ct.conf", "[Appearance]\nicon_theme=Qt One\n")?
+        assert Icons.theme_name(d) == "Qt One"
+        put("${d.config}/gtk-3.0/settings.ini", "[Settings]\ngtk-icon-theme-name = \"Gtk\"\n")?
+        assert Icons.theme_name(d) == "Gtk"
+    }
+}
+
+test "random theme files never trap" {
+    verify.property(seed: 6, trials: 400) { mut t =>
+        let pieces = ["[Icon Theme]\n", "[a/b]\n", "[", "]", "\n", "Size=", "MinSize=", "MaxSize=", "Threshold=", "Scale=", "Inherits=", "0", "4096", "99999999999999999999", "-1", "Type=Scalable\n", ","]
+        let text = ""
+        for _ in 0..t.pick(24) { text.push(pieces[t.pick(pieces.len())]) }
+        text.push(std.text.from_utf8_lossy(t.bytes(4)))
+        for dir in parse_index(text).dirs {
+            let _ = cost(dir, true, t.draw<u32>())
+            let _ = cost(dir, false, t.draw<u32>())
+        }
+        true
+    }
+}

@@ -1,0 +1,157 @@
+/// Cards on a surface as tall as a monitor. The rig is the one of osd_tests.blood.
+namespace shell
+
+priv fn OsdRig.notify(mut r: OsdRig, move n: services.Notification) -> u32 {
+    let id = r.app.session.notifications.post(mut r.app.session.bus, move n)
+    r.hear()
+    id
+}
+
+/// A frame, with what it reports handed over; true when something changed on screen.
+priv fn OsdRig.cards(mut r: OsdRig) -> bool needs { paint.Fonts } {
+    r.app.tick(r.now)
+    let out = r.scene.render(mut r.canvas, mut r.engine, r.images, 1.0, 320.0, 1080.0, r.now) { mut v => draw_toasts(mut v, r.app, mut r.art, 1.0) }
+    while r.scene.next_event() is .Some(e) { r.app.update(e.msg, e.info, r.now) }
+    !out.damage.is_empty()
+}
+
+/// How the bus was told that cards went: 1 for time, 2 for a click.
+priv fn OsdRig.closed(mut r: OsdRig) -> Vec<(i64, i64)> { [(m.i64_at(0), m.i64_at(1)) for m in r.told() if m.member == "NotificationClosed"] }
+
+test "cards stack under the top margin, the newest at the bottom, as tall as their text" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        let _ = r.notify(services.Notification { summary: "One" })
+        let _ = r.notify(services.Notification { summary: "Two", body: "body" })
+        let _ = r.cards()
+        // lines are 18 and 14.4 high here, and whole pixels
+        assert r.scene.rect("cards/1") == .Some(paint.Rect { x: 0.0, y: 20.0, w: 320.0, h: 42.0 })
+        assert r.scene.rect("cards/2") == .Some(paint.Rect { x: 0.0, y: 72.0, w: 320.0, h: 59.0 })
+        assert r.scene.rect("cards") == .Some(paint.Rect { x: 0.0, y: 20.0, w: 320.0, h: 111.0 })
+    }
+}
+
+test "a card goes when its time is over, which stops under the pointer" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.greet()
+        r.now = 1000
+        let _ = r.notify(services.Notification { summary: "Short", timeout: 1000 })
+        let _ = r.notify(services.Notification { summary: "Default" })
+        let _ = r.cards()
+        r.now = 1500
+        r.scene.pointer_move(100.0, 30.0)
+        let _ = r.cards()
+        r.now = 5000
+        let _ = r.cards()
+        assert r.app.toasts.shown.len() == 2 && r.closed().is_empty()
+        r.scene.pointer_leave()
+        let _ = r.cards()
+        r.now = 5499
+        let _ = r.cards()
+        assert r.app.toasts.shown.len() == 2
+        r.now = 5500
+        let _ = r.cards()
+        assert r.closed() == [(1, 1)]
+        r.now = 6000
+        let _ = r.cards()
+        assert r.closed() == [(2, 1)] && r.app.toasts.shown.is_empty() && r.app.toasts.deadline() is .None
+    }
+}
+
+test "a click dismisses, and the card that moves under the pointer waits" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        for name in ["a", "b"] { let _ = r.notify(services.Notification { summary: name.clone() }) }
+        r.greet()
+        let _ = r.cards()
+        r.scene.pointer_move(100.0, 30.0)
+        r.scene.pointer_button(.Left, true, 0)
+        r.scene.pointer_button(.Left, false, 0)
+        for _ in 0..3u64 { let _ = r.cards() }
+        assert r.closed() == [(1, 2)] && r.app.toasts.shown.len() == 1
+        assert r.app.toasts.shown[0].countdown.paused() && r.app.toasts.deadline() is .None
+    }
+}
+
+test "a replaced card keeps its place and the time it has left" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        let id = r.notify(services.Notification { summary: "Before", timeout: 3000 })
+        let _ = r.notify(services.Notification { summary: "Other" })
+        r.now = 2000
+        let _ = r.cards()
+        r.app.session.notifications.list[0].summary = "After"
+        r.app.service_event(.NotificationReplaced(id), r.now)
+        assert r.app.toasts.shown[0].id == id && r.app.toasts.shown[0].countdown.deadline() == .Some(3000)
+    }
+}
+
+test "bars wake the shell once per pixel at most, and together" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        for i in 0..15u64 { let _ = r.notify(services.Notification { summary: "$i", timeout: 60000 + 777 * i.to_i64() }) }
+        let (turns, idle): (u64, u64) = (0, 0)
+        let _ = r.cards()
+        while r.app.toasts.deadline() is .Some(at) && at < 10000 {
+            assert at > r.now
+            r.now = at
+            if !r.cards() { idle += 1 }
+            turns += 1
+        }
+        assert turns > 300 && turns <= 625 && idle < 10
+        let alone = osd_rig()
+        let _ = alone.notify(services.Notification { summary: "An hour", timeout: 3600000 })
+        let _ = alone.cards()
+        assert alone.app.toasts.deadline().map({ move at => at > 5000 }) ?? false
+    }
+}
+
+test "megabytes of text make a card that ends, and hundreds of cards only those that fit" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        let huge = "é漢\n\0 ".repeat(400000)
+        let _ = r.notify(services.Notification { summary: huge.clone(), body: huge })
+        let _ = r.cards()
+        let .Some(card) = r.scene.rect("cards/1") else { assert false; return }
+        assert card.h > 1080.0 && card.h < 4000.0
+        for i in 0..500u64 { let _ = r.notify(services.Notification { summary: "$i" }) }
+        let _ = r.cards()
+        assert r.scene.rect("cards/2") is .Some(_) && r.scene.rect("cards/100") is .None
+        assert r.app.toasts.shown.len() == 501
+    }
+}
+
+priv fn icon_of(a: App, n: services.Notification) -> str { icon_file(a, n, 48) ?? "" }
+
+test "the icon is the first that can be found: the image, the app's, its desktop entry's" {
+    let r = provide { paint.Fonts } { osd_rig() }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/icons/hicolor/48x48/apps")?
+        std.sys.write_text("/d/icons/hicolor/index.theme", "[Icon Theme]\nName=h\nDirectories=48x48/apps\n[48x48/apps]\nSize=48\n")?
+        for name in ["app", "other"] { std.sys.write_text("/d/icons/hicolor/48x48/apps/$name.png", "")? }
+        let dirs = desk.Dirs { home: "/h", config: "/c", data: "/d", cache: "/k", runtime: "/r", data_dirs: ["/d"] }
+        r.app.icons = desk.Icons.load(dirs, "hicolor")
+    }
+    assert icon_of(r.app, services.Notification {}) == "" && icon_of(r.app, services.Notification { app_icon: "nowhere" }) == ""
+    assert icon_of(r.app, services.Notification { app_icon: "app", image_path: "file:///a%20b.png" }) == "/a b.png"
+    assert icon_of(r.app, services.Notification { app_icon: "app", desktop_entry: "other", image_path: "nowhere" }) == "/d/icons/hicolor/48x48/apps/app.png"
+    assert icon_of(r.app, services.Notification { desktop_entry: "other" }) == "/d/icons/hicolor/48x48/apps/other.png"
+}
+
+test "a picture's path that is no file is never read" {
+    provide { std.sys.Host } {
+        assert picture_bytes("/dev/zero") is .None && picture_bytes("/proc/self") is .None && picture_bytes("/nowhere") is .None
+    }
+}
+
+test "hostile text has no way to break the layout with real fonts" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.scene.boxes = false
+        r.engine = paint.TextEngine.new(["monospace", "sans-serif", "Material Symbols Rounded", "emoji"])
+        let bodies = ["x".repeat(100000), "\u{202e}".repeat(3000), "e\u{301}\u{301}\u{301}".repeat(2000), "👩‍👩‍👧‍👦".repeat(500), "\n".repeat(9000), "\0\t\r\u{1b}[31m", "漢字".repeat(3000)]
+        for body in bodies { let _ = r.notify(services.Notification { summary: body.clone(), body: body.clone() }); let _ = r.cards(); r.scene.invalidate() }
+        assert r.app.toasts.shown.len() == bodies.len()
+    }
+}

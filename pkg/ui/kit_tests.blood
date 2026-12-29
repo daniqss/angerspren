@@ -1,0 +1,110 @@
+namespace ui
+
+/// Sizes only: what each control occupies when text is made of boxes.
+test "the shared controls have mandra's geometry" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let t = kit.Theme {}
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 400.0, 600.0, 0) { mut v =>
+            v.col("c", Box { w: .Fill }) { mut v =>
+                kit.icon_button(mut v, t, "button", "add", kit.IconButton {})
+                kit.list_row(mut v, t, "row", kit.ListRow { title: "Title", subtitle: "Below", leading: .Symbol(.None), symbol: "x" })
+                kit.list_row_with(mut v, t, "short", kit.ListRow { title: "Title", height: 40.0, leading: .Symbol(.None) }) { mut v =>
+                    kit.icon_button(mut v, t, "a", "x", kit.IconButton { size: 28.0 })
+                    kit.icon_button(mut v, t, "b", "x", kit.IconButton { size: 28.0 })
+                }
+                kit.volume_slider(mut v, t, "slider", kit.Slider { value: 0.5 }, .Hi)
+                kit.node_volume(mut v, t, "node", kit.NodeVolume { volume: 0.4 }, .Hi, .Moved)
+                kit.search_field(mut v, t, "search", TextField.new(), "Search", "search", true, .Hi)
+                kit.volume_slider(mut v, t, "tall", kit.Slider { value: 0.5, vertical: true, thickness: 10.0, length: .Px(140.0) }, .Hi)
+                kit.cover(mut v, t, "cover", ImageId.none(), 44.0)
+            }
+        }
+        assert s.scene.rect("c/button") == rect(0.0, 0.0, 34.0, 34.0)
+        assert s.scene.rect("c/row") == rect(0.0, 34.0, 400.0, 56.0)
+        assert s.scene.rect("c/short") == rect(0.0, 90.0, 400.0, 40.0)
+        assert s.scene.rect("c/short/b") == rect(362.0, 96.0, 28.0, 28.0)
+        assert s.scene.rect("c/short/a") == rect(326.0, 96.0, 28.0, 28.0)
+        assert s.scene.rect("c/slider") == rect(0.0, 130.0, 400.0, 14.0)
+        // icon 22 and percentage 30, 10 apart; the 22 pixel icon's line is 27 high
+        assert s.scene.rect("c/node") == rect(0.0, 144.0, 400.0, 27.0)
+        assert s.scene.rect("c/node/slider") == rect(32.0, 150.5, 328.0, 14.0)
+        assert s.scene.rect("c/search") == rect(0.0, 171.0, 400.0, 40.0)
+        assert s.scene.rect("c/tall") == rect(0.0, 211.0, 10.0, 140.0)
+        assert s.scene.rect("c/cover") == rect(0.0, 351.0, 44.0, 44.0)
+    }
+}
+
+fn indicator(mut s: Stage, label: str, now: u64) -> bool needs { paint.Fonts } {
+    let out = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 100.0, 100.0, now) { mut v =>
+        kit.bar_indicator(mut v, kit.Theme {}, "i", kit.Indicator { icon: "x", label, vertical: true })
+        v.on_click(.Hi)
+    }
+    out.animating
+}
+
+test "an indicator's label unfolds while hovered and relayouts on the way" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let _ = indicator(mut s, "abcde", 0)
+        // the folded label is still as wide as its line
+        assert s.scene.rect("i") == rect(0.0, 0.0, 18.0, 24.0)
+        s.scene.pointer_move(5.0, 5.0)
+        assert indicator(mut s, "abcde", 1000) && indicator(mut s, "abcde", 1075)
+        // five characters of 9 pixels make 45, 0.875 of the way out
+        assert s.scene.rect("i") == rect(0.0, 0.0, 18.0, 63.375)
+        assert !indicator(mut s, "abcde", 1150)
+        assert s.scene.rect("i") == rect(0.0, 0.0, 18.0, 69.0)
+        assert !indicator(mut s, "abcde", 1200)
+        s.scene.pointer_leave()
+        assert indicator(mut s, "abcde", 2000)
+    }
+}
+
+fn pixel(s: Stage, x: u64, y: u64) -> u32 { s.canvas.px[y * s.canvas.w.to_u64() + x] }
+
+test "a slider fills from its start, a countdown from the left inside the rounded card" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let t = kit.Theme {}
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 100.0, 120.0, 0) { mut v =>
+            v.col("", Box { w: .Fill }) { mut v =>
+                kit.volume_slider(mut v, t, "s", kit.Slider { value: 0.5 }, .Hi)
+                kit.volume_slider(mut v, t, "u", kit.Slider { value: 0.25, vertical: true, length: .Px(56.0) }, .Hi)
+                v.stack("", Box { w: .Fill, h: .Px(50.0), bg: .Color(t.background), radius: paint.Radii.all(10.0) }) { mut v => kit.countdown_bar(mut v, 0.5, t.primary) }
+            }
+        }
+        let (fill, track) = (t.primary.pixel(), t.surface_container_high.pixel())
+        assert pixel(s, 30, 7) == fill && pixel(s, 60, 7) == track
+        assert pixel(s, 7, 60) == fill && pixel(s, 7, 50) == track
+        // 98 pixels inside the border, half of them left, the three lowest rows
+        let bg = t.background.pixel()
+        assert pixel(s, 49, 119) == fill && pixel(s, 50, 119) == bg && pixel(s, 30, 117) == fill && pixel(s, 30, 116) == bg
+        assert pixel(s, 1, 119) == 0
+    }
+}
+
+test "an edge tab touches its edge with the flares and nothing else" {
+    provide { paint.Fonts } {
+        let t = kit.Theme {}
+        let w = kit.sizes.Window { rounding: 10.0 }
+        for (edge, solid, clear) in [(Edge.Bottom, (30u64, 58u64), (3u64, 30u64)), (.Top, (30, 1), (3, 30)), (.Right, (58, 30), (30, 3)), (.Left, (1, 30), (30, 3))] {
+            let s = stage()
+            let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 60.0, 60.0, 0) { mut v => kit.edge_tab(mut v, t, edge, w) }
+            assert pixel(s, solid.0, solid.1) == t.background.pixel()
+            assert pixel(s, 30, 30) == t.background.pixel()
+            assert pixel(s, clear.0, clear.1) == 0
+        }
+    }
+}
+
+test "cava bars are dots at rest and centered at any level" {
+    provide { paint.Fonts } {
+        let s = stage()
+        let t = kit.Theme {}
+        let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 60.0, 60.0, 0) { mut v => kit.cava_bars(mut v, t, [0.0, 1.0], kit.Bars { reach: 20.0 }) }
+        let fill = t.primary.pixel()
+        assert pixel(s, 1, 9) == fill && pixel(s, 1, 6) == 0
+        assert pixel(s, 9, 3) == fill && pixel(s, 9, 16) == fill && pixel(s, 13, 10) == 0
+    }
+}

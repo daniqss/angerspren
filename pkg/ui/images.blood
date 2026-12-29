@@ -1,0 +1,41 @@
+/// The pictures views refer to by id. The app owns one store and gives it to every `Scene.render`.
+namespace ui
+
+/// Names one version of one picture.
+@derive(Copy, Eq, Show)
+pub struct ImageId { priv slot: u32 = NONE, priv version: u32 = 0 }
+
+/// Names no picture and draws nothing.
+pub fn ImageId.none() -> ImageId { ImageId {} }
+pub fn ImageId.is_none(id: ImageId) -> bool { id.slot == NONE }
+
+priv struct Slot { image: paint.Image, version: u32, used: bool }
+
+pub struct Images { priv slots: Vec<Slot> = [], priv version: u32 = 0 }
+
+pub fn Images.new() -> Images { Images {} }
+
+@overflow(wrap)
+priv fn Images.stamp(mut s: Images) -> u32 { s.version += 1; s.version }
+
+pub fn Images.add(mut s: Images, move image: paint.Image) -> ImageId {
+    let version = s.stamp()
+    let new = Slot { image, version, used: true }
+    if s.slots.find_index({ x => !x.used }) is .Some(i) {
+        s.slots[i] = move new
+        return ImageId { slot: i.to_u32(), version }
+    }
+    s.slots.push(move new)
+    ImageId { slot: (s.slots.len() - 1).to_u32(), version }
+}
+
+/// Frees the pixels. Views still using the id draw nothing.
+pub fn Images.remove(mut s: Images, id: ImageId) {
+    if s.get(id) is .None { return }
+    s.slots[id.slot.to_u64()] = Slot { image: paint.Image {}, version: 0, used: false }
+}
+
+pub fn Images.get(s: Images, id: ImageId) -> Option<view paint.Image> {
+    let i = id.slot.to_u64()
+    if i < s.slots.len() && s.slots[i].used && s.slots[i].version == id.version { .Some(s.slots[i].image) } else { .None }
+}

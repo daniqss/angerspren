@@ -1,0 +1,61 @@
+/// Row kernels: everything the canvas does to pixels ends in one of these loops. They're written
+/// over equally long slices with wrapping arithmetic so that the compiler vectorises them.
+namespace paint
+
+priv const LOW: u32 = 0x00ff_00ff
+priv const HIGH: u32 = 0xff00_ff00
+priv const HALF: u32 = 0x0080_0080
+
+/// Every channel of `p` times `k`/255, rounded to nearest.
+@inline(always) @overflow(wrap)
+priv fn scale(p: u32, k: u32) -> u32 {
+    let rb = (p & LOW) * k + HALF
+    let ag = ((p >> 8) & LOW) * k + HALF
+    (((rb + ((rb >> 8) & LOW)) >> 8) & LOW) | ((ag + ((ag >> 8) & LOW)) & HIGH)
+}
+
+/// `s` over `d`, both premultiplied.
+@inline(always) @overflow(wrap)
+priv fn over(d: u32, s: u32) -> u32 { s + scale(d, 255 - (s >> 24)) }
+
+priv fn fill_row(mut dst: [u32], color: u32) { for i in 0..dst.len() { dst[i] = color } }
+
+/// `color` over every pixel.
+@overflow(wrap)
+priv fn blend_flat(mut dst: [u32], color: u32) {
+    if color >> 24 == 255 { fill_row(mut dst, color); return }
+    if color == 0 { return }
+    let k = 255 - (color >> 24)
+    for i in 0..dst.len() { dst[i] = color + scale(dst[i], k) }
+}
+
+/// `color` over every pixel, through a mask.
+@overflow(wrap)
+priv fn blend_mask(mut dst: [u32], mask: [u8], color: u32) {
+    let m = mask[0..dst.len()]
+    for i in 0..dst.len() { dst[i] = over(dst[i], scale(color, m[i].to_u32())) }
+}
+
+/// `src` times `k`/255 over `dst`.
+@overflow(wrap)
+priv fn blend_row(mut dst: [u32], src: [u32], k: u32) {
+    let s = src[0..dst.len()]
+    if k == 255 {
+        for i in 0..dst.len() { dst[i] = over(dst[i], s[i]) }
+    } else {
+        for i in 0..dst.len() { dst[i] = over(dst[i], scale(s[i], k)) }
+    }
+}
+
+/// `src` over `dst`, through a mask.
+@overflow(wrap)
+priv fn blend_row_mask(mut dst: [u32], src: [u32], mask: [u8]) {
+    let s = src[0..dst.len()]
+    let m = mask[0..dst.len()]
+    for i in 0..dst.len() { dst[i] = over(dst[i], scale(s[i], m[i].to_u32())) }
+}
+
+@overflow(wrap)
+priv fn scale_row(mut dst: [u32], k: u32) {
+    for i in 0..dst.len() { dst[i] = scale(dst[i], k) }
+}

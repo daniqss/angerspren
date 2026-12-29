@@ -1,0 +1,486 @@
+namespace shell
+
+fn menu_app() -> App {
+    let dirs = desk.Dirs { home: "/home/u", config: "/c", data: "/d", cache: "/k", runtime: "/r", data_dirs: [] }
+    let icons = provide { std.sys.MemFs } { desk.Icons.load(dirs, "hicolor") }
+    let a = App.new(dirs, desk.Now { hours: "12", minutes: "00", date: "28/12", day_month: "28 Dec" }, move icons, 1000)
+    a.window = ui.kit.sizes.Window { rounding: 10.0 }
+    a.apps = installed([
+        ("foot", "Foot", "Comment=A terminal\nExec=foot")
+        ("firefox", "Firefox", "GenericName=Web Browser\nExec=firefox --new %u\nPath=/srv")
+        ("htop", "Htop", "Exec=htop\nTerminal=true")
+        ("gimp", "Gimp", "Exec=gimp")
+    ])
+    a.emojis = desk.Emojis.parse(EMOJIS)
+    a
+}
+
+/// Desktop entries by id, name and the lines after them.
+fn installed(files: [(str, str, str)]) -> desk.Apps {
+    let entries: Vec<desk.Entry> = []
+    for (id, name, rest) in files {
+        let text = "[Desktop Entry]\nType=Application\nName=$name\n$rest\n"
+        if desk.Entry.parse(id, "/a/$id.desktop", text, desk.Locale {}, []) is .Some(e) { entries.push(e) }
+    }
+    desk.Apps.of(move entries)
+}
+
+/// Sixteen smileys, so a row of fifteen and one more, and two hearts.
+const EMOJIS: str = "# group: Smileys & Emotion\n1F600 ; fully-qualified # 😀 E1.0 grinning face\n1F601 ; fully-qualified # 😁 E0.6 beaming face\n1F602 ; fully-qualified # 😂 E0.6 face with tears of joy\n1F603 ; fully-qualified # 😃 E0.6 grinning face with big eyes\n1F604 ; fully-qualified # 😄 E0.6 smiling face\n1F605 ; fully-qualified # 😅 E0.6 sweat\n1F606 ; fully-qualified # 😆 E0.6 squint\n1F607 ; fully-qualified # 😇 E1.0 halo\n1F608 ; fully-qualified # 😈 E1.0 horns\n1F609 ; fully-qualified # 😉 E0.6 wink\n1F60A ; fully-qualified # 😊 E0.6 smiling eyes\n1F60B ; fully-qualified # 😋 E0.6 savoring\n1F60C ; fully-qualified # 😌 E0.6 relieved\n1F60D ; fully-qualified # 😍 E0.6 heart eyes\n1F60E ; fully-qualified # 😎 E1.0 sunglasses\n1F60F ; fully-qualified # 😏 E0.6 smirking\n# group: Symbols\n2764 FE0F ; fully-qualified # ❤️ E0.6 red heart\n1F499 ; fully-qualified # 💙 E0.6 blue heart\n"
+
+const CLIPS: str = "9\tnewest text\n8\t[[ binary data 52 KiB png 800x600 ]]\n7\tsome older TEXT\n6\t[[ binary data 9 KiB jpeg 64x64 ]]\n"
+
+priv fn typed(c: u32) -> (desk.Key, str) {
+    let text = ""
+    text.push_scalar(c)
+    (desk.Key { sym: c, shift: c >= 'A' && c <= 'Z' }, text)
+}
+
+/// Types plain text as the keyboard would.
+fn App.type_text(mut a: App, text: str, now: u64) {
+    for c in text.chars() {
+        let (key, typed) = typed(c)
+        a.menu_key(key, typed, now)
+    }
+}
+
+fn App.press(mut a: App, key: desk.Key) { a.menu_key(key, "", 0) }
+
+const DOWN: desk.Key = desk.Key { sym: 0xff54 }
+const UP: desk.Key = desk.Key { sym: 0xff52 }
+const RIGHT: desk.Key = desk.Key { sym: 0xff53 }
+const ENTER: desk.Key = desk.Key { sym: 0xff0d }
+const ESCAPE: desk.Key = desk.Key { sym: 0xff1b }
+
+/// The menu on a monitor of 1920 by 1080, whose events go to the app.
+struct MenuStage {
+    app: App
+    art: Art
+    scene: ui.Scene<Msg>
+    canvas: paint.Canvas
+    engine: paint.TextEngine
+    images: ui.Images
+    now: u64 = 0
+}
+
+fn menu_stage(page: desk.Page) -> MenuStage needs { paint.Fonts } {
+    let s = MenuStage {
+        app: menu_app(), art: Art.new(), scene: ui.Scene.new<Msg>(), canvas: paint.Canvas.new(0, 0)
+        engine: paint.TextEngine.new([]), images: ui.Images.new()
+    }
+    s.scene.boxes = true
+    s.app.open_menu(.Some(page), 0)
+    s.settle()
+    s
+}
+
+/// One frame, handing over what it reports; whether there is more to come.
+fn MenuStage.frame(mut s: MenuStage) -> bool needs { paint.Fonts } {
+    let app = s.app
+    let out = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 1920.0, 1080.0, s.now) { mut v => draw_menu(mut v, app, mut s.art, 1.0) }
+    let more = out.animating || s.scene.needs_frame()
+    while s.scene.next_event() is .Some(e) { s.app.update(e.msg, e.info, s.now); more = true }
+    more
+}
+
+fn MenuStage.settle(mut s: MenuStage) needs { paint.Fonts } {
+    for _ in 0..100u64 {
+        if !s.frame() { return }
+        s.now += 20
+    }
+}
+
+fn MenuStage.at(s: MenuStage, path: str) -> paint.Rect { s.scene.rect(path) ?? paint.Rect {} }
+
+fn MenuStage.point(mut s: MenuStage, path: str) needs { paint.Fonts } {
+    let r = s.at(path)
+    s.scene.pointer_move(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    s.settle()
+}
+
+fn MenuStage.click(mut s: MenuStage, path: str) needs { paint.Fonts } {
+    s.point(path)
+    // later than a double click would be
+    s.now += 1000
+    s.scene.pointer_button(.Left, true, s.now)
+    s.scene.pointer_button(.Left, false, s.now)
+    s.settle()
+}
+
+/// The programs started since the last call, each as one line.
+fn App.started(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in a.effects { if e is .Launch { argv, .. } { out.push(std.text.join(argv, " ")) } }
+    a.effects.clear()
+    out
+}
+
+// ---- the frame
+
+test "the card is centered, 720 wide, with pages of 504 over tabs of 56" {
+    provide { paint.Fonts } {
+        let s = menu_stage(.Launcher)
+        assert s.at("card") == paint.Rect { x: 600.0, y: 260.0, w: 720.0, h: 560.0 }
+        assert s.at("card/page") == paint.Rect { x: 600.0, y: 260.0, w: 720.0, h: 504.0 }
+        assert s.at("card/page/0/search") == paint.Rect { x: 616.0, y: 276.0, w: 688.0, h: 40.0 }
+        // six equal parts of what 12 pixels at each side leave
+        assert s.at("card/tabs/launcher") == paint.Rect { x: 650.0, y: 772.0, w: 40.0, h: 40.0 }
+        assert s.at("card/tabs/power") == paint.Rect { x: 1230.0, y: 772.0, w: 40.0, h: 40.0 }
+    }
+}
+
+test "a click outside closes, one on the card doesn't, and a tab goes to its page" {
+    provide { paint.Fonts } {
+        let s = menu_stage(.Launcher)
+        s.click("card/tabs/emoji")
+        assert s.app.menu.at == desk.Menu { opened: true, page: .Emoji }
+        // between the tabs
+        s.scene.pointer_move(620.0, 815.0)
+        s.scene.pointer_button(.Left, true, 5000)
+        s.scene.pointer_button(.Left, false, 5000)
+        s.settle()
+        assert s.app.menu.at.opened
+        s.scene.pointer_move(100.0, 100.0)
+        s.scene.pointer_button(.Left, true, 9000)
+        s.scene.pointer_button(.Left, false, 9000)
+        s.settle()
+        assert !s.app.menu.at.opened
+    }
+}
+
+test "opening shows the page at once, switching morphs" {
+    let a = menu_app()
+    a.open_menu(.Some(.Emoji), 1000)
+    assert a.menu.morph.page == 2 && !a.menu.morph.moving(1000)
+    a.open_menu(.Some(.Sound), 2000)
+    assert a.menu.morph.page == 3 && a.menu.morph.moving(2100)
+    // closed mid morph, it opens again at rest
+    a.close_menu()
+    a.toggle_menu(.Some(.Clipboard), 2150)
+    assert a.menu.morph.page == 1 && !a.menu.morph.moving(2150)
+    a.toggle_menu(.Some(.Clipboard), 2200)
+    assert !a.menu.at.opened
+}
+
+test "tab, alt+e, alt+b, alt+digit and escape work while a search box has the letters" {
+    let a = menu_app()
+    a.open_menu(.Some(.Launcher), 0)
+    a.press(desk.Key { sym: 0xff09 })
+    assert a.menu.at.page == .Clipboard
+    a.press(desk.Key { sym: 'e', alt: true })
+    assert a.menu.at.page == .Emoji
+    a.press(desk.Key { sym: 0xfe20, shift: true })
+    a.press(desk.Key { sym: 'b', alt: true })
+    assert a.menu.at.page == .Launcher
+    a.type_text("eb", 0)
+    assert a.menu.at.page == .Launcher && a.menu.launcher.search.text() == "eb"
+    a.press(desk.Key { sym: 'x', code: 15, alt: true })
+    assert a.menu.at.page == .Power
+    // no search box here
+    a.type_text("e", 0)
+    assert a.menu.at.page == .Launcher && a.menu.launcher.search.is_empty()
+    a.press(ESCAPE)
+    assert !a.menu.at.opened
+}
+
+test "keys mean nothing to a closed menu" {
+    let a = menu_app()
+    a.type_text("foot", 0)
+    a.press(ENTER)
+    assert a.effects.is_empty() && a.menu.launcher.search.is_empty()
+}
+
+test "the box copies, cuts and pastes through wl-copy and wl-paste" {
+    let a = menu_app()
+    a.open_menu(.Some(.Launcher), 0)
+    a.type_text("Fir", 0)
+    a.press(desk.Key { sym: 'a', ctrl: true })
+    a.press(desk.Key { sym: 'c', ctrl: true })
+    a.press(desk.Key { sym: 'x', ctrl: true })
+    assert a.started() == ["wl-copy -- Fir", "wl-copy -- Fir"] && a.menu.launcher.search.is_empty()
+    assert a.menu.launcher.results.len() == 4
+    a.press(desk.Key { sym: 'v', ctrl: true })
+    assert a.effects == [.Run { job: .Paste, argv: ["wl-paste", "-n", "-t", "text"] }]
+    a.job_done(.Paste, .Some(0), b"gi\nmp", 0)
+    assert a.menu.launcher.search.text() == "gi mp"
+    // nothing to paste, or too late
+    a.job_done(.Paste, .Some(1), b"no", 0)
+    a.close_menu()
+    a.job_done(.Paste, .Some(0), b"no", 0)
+    assert a.menu.launcher.search.text() == "gi mp"
+}
+
+test "no key or pasted bytes trap or lose the selection on any page" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let a = menu_app()
+    a.clips_listed(std.bytes.of_str(CLIPS))
+    for _ in 0..40u64 {
+        if !a.menu.at.opened { a.open_menu(.Some(desk.PAGES[t.pick(6)]), 0) }
+        let odd: [u32; 14] = [0xff51, 0xff52, 0xff53, 0xff54, 0xff50, 0xff57, 0xffff, 0xff08, 0xff0d, 0xff09, 'a', 'j', 'v', 0]
+        let mods = t.pick(16)
+        let key = desk.Key {
+            sym: odd[t.pick(14)], code: t.pick(21).to_u32(), ctrl: mods % 2 == 1, alt: mods / 2 % 2 == 1, shift: mods / 4 % 2 == 1, logo: mods / 8 == 1
+        }
+        a.menu_key(key, ["", "e\u{301}", "👩‍🚀", "a"][t.pick(4)], 0)
+        if t.pick(6) == 0 { a.job_done(.Paste, .Some(0), t.bytes(30), 0) }
+        if t.pick(10) == 0 { a.job_done(.ClipList, .Some(0), t.bytes(60), 0) }
+        // the selection never leaves the results
+        let (apps, clips, emojis) = (a.menu.launcher.results.len(), a.menu.clipboard.results.len(), a.menu.emoji.grid.cells.len())
+        assert a.menu.launcher.selected < std.num.max(apps, 1)
+        assert a.menu.clipboard.selected < std.num.max(clips, 1)
+        assert a.menu.emoji.grid.selected < std.num.max(emojis, 1)
+    }
+}
+
+// ---- the launcher
+
+test "enter starts the selected app in its directory, remembers it and closes" {
+    let a = menu_app()
+    a.open_menu(.Some(.Launcher), 0)
+    a.type_text("f", 0)
+    // both start with it, so the alphabet decides
+    a.press(DOWN)
+    a.press(DOWN)
+    a.press(UP)
+    a.press(ENTER)
+    let scope = "systemd-run --user --scope --slice=app.slice --collect --quiet --"
+    assert a.effects.len() == 2
+    assert a.effects[0] is .Launch { cwd, .. } && cwd == "/srv"
+    assert a.effects[1] == .Save { name: "launches.json", text: "{\"counts\":{\"firefox\":1}}" }
+    assert a.started() == ["$scope firefox --new"]
+    assert !a.menu.at.opened
+    // what was launched more comes first now
+    a.open_menu(.Some(.Launcher), 0)
+    assert a.apps.entries[a.menu.launcher.results[0]].id == "firefox"
+}
+
+test "alt+j, ctrl+j and the arrows move, and stop at both ends" {
+    let a = menu_app()
+    a.open_menu(.Some(.Launcher), 0)
+    a.press(UP)
+    assert a.menu.launcher.selected == 0
+    a.press(desk.Key { sym: 'j', alt: true })
+    a.press(desk.Key { sym: 'j', ctrl: true })
+    assert a.menu.launcher.selected == 2
+    a.press(desk.Key { sym: 'k', ctrl: true })
+    a.press(desk.Key { sym: 'k', alt: true })
+    a.press(desk.Key { sym: 'h', alt: true })
+    assert a.menu.launcher.selected == 0 && a.menu.launcher.search.is_empty()
+    for _ in 0..9u64 { a.press(DOWN) }
+    assert a.menu.launcher.selected == 3
+    a.type_text("zzz", 0)
+    assert a.menu.launcher.results.is_empty()
+    a.press(ENTER)
+    assert a.effects.is_empty() && a.menu.at.opened
+}
+
+test "apps are read again after opening, once nobody types, and at most once a minute" {
+    let a = menu_app()
+    a.open_menu(.Some(.Launcher), 1000)
+    a.tick(1000)
+    assert a.effects.is_empty() && a.next_deadline() == .Some(1400)
+    a.type_text("g", 1300)
+    a.tick(1400)
+    assert a.effects.is_empty() && a.next_deadline() == .Some(1700)
+    a.tick(1700)
+    assert a.effects == [.RescanApps] && a.next_deadline() == .None
+    // what is selected stays, wherever it went
+    a.replace_apps(installed([("gedit", "Gedit", "Exec=gedit"), ("gimp", "Gimp", "Exec=gimp")]))
+    assert a.menu.launcher.results.len() == 2 && a.apps.entries[a.menu.launcher.results[a.menu.launcher.selected]].id == "gimp"
+    a.open_menu(.Some(.Emoji), 2000)
+    a.open_menu(.Some(.Launcher), 50000)
+    assert a.next_deadline() == .None
+    a.close_menu()
+    a.open_menu(.Some(.Launcher), 61700)
+    assert a.next_deadline() == .Some(62100)
+}
+
+test "a click launches its row" {
+    provide { paint.Fonts } {
+        let s = menu_stage(.Launcher)
+        s.click("card/page/0/list/3")
+        assert !s.app.menu.at.opened
+        assert s.app.started()[0].ends_with("-- htop") == false
+        assert s.app.launches.count("htop") == 1
+    }
+}
+
+// ---- the clipboard
+
+fn clip_stage() -> MenuStage needs { paint.Fonts } {
+    let s = menu_stage(.Clipboard)
+    assert s.app.effects == [.Run { job: .ClipList, argv: ["cliphist", "list"] }]
+    s.app.effects.clear()
+    s.app.job_done(.ClipList, .Some(0), std.bytes.of_str(CLIPS), 0)
+    s.settle()
+    s
+}
+
+test "opening lists the history and decodes the images in sight, each once" {
+    provide { paint.Fonts } {
+        let s = clip_stage()
+        assert s.app.menu.clipboard.results.len() == 4
+        let jobs = [job.clone() for e in s.app.effects if e is .Run { job, .. }]
+        assert jobs == [.ClipDecode { id: "8" }, .ClipDecode { id: "6" }]
+        s.app.effects.clear()
+        s.app.job_done(.ClipDecode { id: "8" }, .Some(0), [], 0)
+        s.app.job_done(.ClipDecode { id: "6" }, .Some(1), [], 0)
+        s.app.close_menu()
+        s.app.open_menu(.Some(.Clipboard), 0)
+        s.scene = ui.Scene.new<Msg>()
+        s.settle()
+        // the one that failed gets another chance
+        assert [job.clone() for e in s.app.effects if e is .Run { job, .. }] == [.ClipList, .ClipDecode { id: "6" }]
+    }
+}
+
+test "images far down the list wait until they are scrolled to" {
+    provide { paint.Fonts } {
+        let s = menu_stage(.Clipboard)
+        let text = ""
+        for i in 0..50u64 { text.push("${50 - i}\t[[ binary data 1 KiB png 8x8 ]]\n") }
+        s.app.effects.clear()
+        s.app.job_done(.ClipList, .Some(0), std.bytes.of_str(text), 0)
+        s.settle()
+        // 420 pixels of rows 58 apart
+        assert s.app.effects.len() == 8
+        s.app.effects.clear()
+        for _ in 0..49u64 { s.app.press(DOWN) }
+        s.settle()
+        assert s.app.effects.len() == 8 && s.app.effects.any({ e => e is .Run { job, .. } && job == .ClipDecode { id: "1" } })
+    }
+}
+
+test "searching ignores case, enter copies and closes" {
+    let a = menu_app()
+    a.open_menu(.Some(.Clipboard), 0)
+    a.job_done(.ClipList, .Some(0), std.bytes.of_str(CLIPS), 0)
+    a.type_text("text", 0)
+    assert a.menu.clipboard.results == [0, 2]
+    a.press(DOWN)
+    a.press(ENTER)
+    assert a.started() == [r#"sh -c printf '%s' "$1" | cliphist decode | wl-copy sh 7	"#] && !a.menu.at.opened
+}
+
+test "shift+delete removes the selected entry and selects the next" {
+    let a = menu_app()
+    a.open_menu(.Some(.Clipboard), 0)
+    a.job_done(.ClipList, .Some(0), std.bytes.of_str(CLIPS), 0)
+    let delete = desk.Key { sym: 0xffff, shift: true }
+    a.press(DOWN)
+    a.press(delete)
+    a.press(delete)
+    assert a.started() == [r#"sh -c printf '%s' "$1" | cliphist delete sh 8	"#, r#"sh -c printf '%s' "$1" | cliphist delete sh 7	"#]
+    assert [c.id.clone() for c in a.menu.clipboard.clips] == ["9", "6"] && a.menu.clipboard.selected == 1
+    a.press(delete)
+    a.press(delete)
+    a.press(delete)
+    assert a.menu.clipboard.clips.is_empty() && a.started().len() == 2
+}
+
+test "the buttons copy, remove and wipe" {
+    provide { paint.Fonts } {
+        let s = clip_stage()
+        s.app.effects.clear()
+        s.click("card/page/1/preview/remove")
+        assert s.app.menu.clipboard.clips.len() == 3
+        s.click("card/page/1/preview/copy")
+        assert s.app.started().len() == 2 && !s.app.menu.at.opened
+        s.app.open_menu(.Some(.Clipboard), s.now)
+        s.settle()
+        s.click("card/page/1/wipe")
+        assert s.app.started() == ["cliphist wipe"] && s.app.menu.clipboard.clips.is_empty()
+    }
+}
+
+test "ctrl+click marks along with what was selected, and a drag takes every marked image" {
+    provide { paint.Fonts } {
+        let s = clip_stage()
+        s.app.menu.clipboard.selected = 1
+        s.settle()
+        s.scene.mods = ui.Mods { ctrl: true }
+        s.click("card/page/1/list/3/6")
+        assert s.app.menu.clipboard.marks.ids == ["8", "6"] && s.app.menu.clipboard.selected == 3
+        s.app.effects.clear()
+        let icon = ui.ImageId.none()
+        s.app.update(.Menu(.Clipboard(.Drag { row: 1, icon })), ui.Info { what: .DragStart }, 0)
+        s.app.update(.Menu(.Clipboard(.Drag { row: 1, icon })), ui.Info { what: .Drag }, 0)
+        let uris = "file:///k/angerspren/clipboard/clipboard-8.png\r\nfile:///k/angerspren/clipboard/clipboard-6.jpg\r\n"
+        assert s.app.effects == [.Drag { uris, icon }]
+        // a plain click forgets the marks
+        s.scene.mods = ui.Mods {}
+        s.click("card/page/1/list/0/9")
+        assert s.app.menu.clipboard.marks.ids.is_empty() && s.app.menu.clipboard.selected == 0 && s.app.menu.at.opened
+    }
+}
+
+test "a double click copies" {
+    provide { paint.Fonts } {
+        let s = clip_stage()
+        s.app.effects.clear()
+        s.point("card/page/1/list/2/7")
+        for at in [5000u64, 5200] {
+            s.scene.pointer_button(.Left, true, at)
+            s.scene.pointer_button(.Left, false, at + 50)
+        }
+        s.settle()
+        assert s.app.started().len() == 1 && !s.app.menu.at.opened
+    }
+}
+
+// ---- emojis
+
+test "keys walk the grid, enter copies the emoji and remembers it" {
+    let a = menu_app()
+    a.open_menu(.Some(.Emoji), 0)
+    a.press(DOWN)
+    a.press(RIGHT)
+    // row 2 has only one, and then the hearts start
+    assert a.menu.emoji.grid.selected == 16
+    a.press(ENTER)
+    assert a.effects == [
+        .Launch { argv: ["wl-copy", "--", "❤️"], cwd: "" }
+        .Save { name: "emoji.json", text: "{\"used\":[\"❤️\"]}" }
+    ]
+    assert !a.menu.at.opened
+    a.open_menu(.Some(.Emoji), 0)
+    assert a.menu.emoji.grid.sections[0] == "Recent" && a.menu.emoji.grid.selected == 0
+    a.type_text("blue heart", 0)
+    assert a.menu.emoji.grid.cells.len() == 1
+}
+
+test "the pointer selects, but not when keys scroll the grid under it" {
+    provide { paint.Fonts } {
+        let s = menu_stage(.Emoji)
+        s.point("card/page/2/grid/1/3")
+        assert s.app.menu.emoji.grid.selected == 3
+        s.app.press(DOWN)
+        assert s.app.menu.emoji.grid.selected == 17
+        let at = s.app.menu.emoji.pointer
+        s.app.update(.Menu(.Emoji(.Point { cell: 2 })), ui.Info { surface_x: at.0, surface_y: at.1 }, 0)
+        assert s.app.menu.emoji.grid.selected == 17
+        s.app.update(.Menu(.Emoji(.Point { cell: 2 })), ui.Info { surface_x: at.0 + 1.0, surface_y: at.1 }, 0)
+        assert s.app.menu.emoji.grid.selected == 2
+        s.click("card/page/2/grid/1/4")
+        assert s.app.effects[0] == .Launch { argv: ["wl-copy", "--", "😄"], cwd: "" }
+    }
+}
+
+test "a click in the category bar brings its section to the top, and it's back at the start next time" {
+    provide { paint.Fonts } {
+        let s = menu_stage(.Emoji)
+        // enough rows to scroll
+        for i in 0..200u64 { s.app.emojis.all.push(desk.Emoji { text: "x", name: "x $i" }) }
+        s.app.emojis.groups.push(desk.EmojiGroup { name: "Objects", start: 18, len: 200 })
+        s.app.search_emojis()
+        s.settle()
+        let top = s.at("card/page/2/grid").y
+        s.click("card/page/2/sections/2/jump")
+        // two sections of 2 and 1 rows, with their headers
+        assert s.app.menu.emoji.grid.rows[5].header && s.at("card/page/2/grid/5").y == top
+        s.app.close_menu()
+        s.app.open_menu(.Some(.Emoji), s.now)
+        s.settle()
+        assert s.at("card/page/2/grid/0").y == top
+    }
+}

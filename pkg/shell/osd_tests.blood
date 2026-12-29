@@ -1,0 +1,362 @@
+/// The panel on a surface of its size, with a sound card and a player at the other ends of the wires.
+namespace shell
+
+struct OsdRig {
+    app: App
+    art: Art
+    scene: ui.Scene<Msg>
+    canvas: paint.Canvas
+    engine: paint.TextEngine
+    images: ui.Images
+    now: u64 = 0
+}
+
+/// One message of the sound daemon.
+priv fn osd_audio(mut c: pipewire.Client, id: u32, opcode: u32, move args: Vec<pipewire.Pod>) {
+    let body = std.bytes.Bytes.new()
+    pipewire.Pod.Struct(args).encode(mut body)
+    let out = std.bytes.Bytes.new()
+    for word in [id, opcode << 24 | body.len().to_u32(), 0, 0] { out.push_u32_le(word) }
+    out.push_bytes(body)
+    c.receive(out)
+}
+
+priv fn osd_dict(pairs: [(str, str)]) -> pipewire.Pod {
+    let items: Vec<pipewire.Pod> = [.Int(pairs.len().to_i32())]
+    for (k, v) in pairs { items.push(.Str(k.clone())); items.push(.Str(v.clone())) }
+    .Struct(items)
+}
+
+priv fn osd_global(mut c: pipewire.Client, id: i32, interface: str, props: [(str, str)]) {
+    osd_audio(mut c, 2, 0, [.Int(id), .Int(456), .Str("PipeWire:Interface:$interface"), .Int(3), osd_dict(props)])
+}
+
+/// What the daemon says about the node behind `proxy`: the linear volume of each channel.
+priv fn OsdRig.volume(mut r: OsdRig, proxy: u32, volume: f32, muted: bool) {
+    osd_audio(mut r.app.audio, proxy, 1, [.Int(0), .Id(2), .Int(0), .Int(1), .Object { kind: 0x40002, id: 2, props: [
+        pipewire.Prop { key: 0x10004, value: .Bool(muted) }, pipewire.Prop { key: 0x10008, value: .Array([.Float(volume)]) }
+    ] }])
+    r.hear()
+}
+
+/// Hands over the events like the loop does.
+fn OsdRig.hear(mut r: OsdRig) {
+    while r.app.audio.next_event() is .Some(e) { r.app.audio_event(e, r.now) }
+    while r.app.session.next_event() is .Some(e) { r.app.service_event(move e, r.now) }
+}
+
+/// Speakers (proxy 3) and a microphone (4) at 50%, in a session that began at 0. Nothing playing.
+priv fn osd_rig() -> OsdRig needs { paint.Fonts } {
+    let dirs = desk.Dirs { home: "/h", config: "/c", data: "/d", cache: "/k", runtime: "/r", data_dirs: [] }
+    let icons = provide { std.sys.MemFs } { desk.Icons.load(dirs, "hicolor") }
+    let app = App.new(dirs, desk.Now { hours: "12", minutes: "00", date: "28/12", day_month: "28 Dec" }, move icons, 1000)
+    app.window = ui.kit.sizes.Window { rounding: 10.0 }
+    let r = OsdRig {
+        app, art: Art.new(), scene: ui.Scene.new<Msg>(), canvas: paint.Canvas.new(0, 0), engine: paint.TextEngine.new([]), images: ui.Images.new()
+    }
+    r.scene.boxes = true
+    r.app.tick(0)
+    for (id, proxy, class, title) in [(40i32, 3u32, "Audio/Sink", "Speakers"), (41, 4, "Audio/Source", "Microphone")] {
+        let name = "n$id"
+        osd_global(mut r.app.audio, id, "Node", [("media.class", class.clone()), ("node.name", name), ("node.description", title.clone()), ("object.serial", "1")])
+        osd_audio(mut r.app.audio, proxy, 0, [.Int(0), .Int(0), .Int(0), .Long(31), .Int(0), .Int(0), .Id(1), .None, osd_dict([]), .Struct([.Int(1), .Id(2), .Int(6)])])
+        r.volume(proxy, 0.125, false)
+    }
+    osd_global(mut r.app.audio, 60, "Metadata", [("metadata.name", "default")])
+    for (key, name) in [("default.audio.sink", "n40"), ("default.audio.source", "n41")] {
+        osd_audio(mut r.app.audio, 5, 0, [.Int(0), .Str(key.clone()), .Str("Spa:String:JSON"), .Str("{ \"name\": \"$name\" }")])
+    }
+    // the answers to the syncs of the start end it; nothing is reported before
+    for seq in 1i32..12 { osd_audio(mut r.app.audio, 0, 1, [.Int(0), .Int(0x40000000 + seq)]) }
+    r.hear()
+    r
+}
+
+/// Turns of the loop until `at`.
+priv fn OsdRig.until(mut r: OsdRig, at: u64) needs { paint.Fonts } {
+    loop {
+        r.app.tick(r.now)
+        r.frame()
+        if r.now >= at { return }
+        r.now = std.num.min(r.now + 16, at)
+    }
+}
+
+priv fn OsdRig.frame(mut r: OsdRig) needs { paint.Fonts } {
+    if !r.app.osd.reveal.active(r.now) { r.scene = ui.Scene.new<Msg>(); r.scene.boxes = true; return }
+    let (w, h) = r.app.osd_size()
+    let _ = r.scene.render(mut r.canvas, mut r.engine, r.images, 1.0, w.to_f32(), h.to_f32(), r.now) { mut v => draw_osd(mut v, r.app, mut r.art, 1.0) }
+    while r.scene.next_event() is .Some(e) { r.app.update(e.msg, e.info, r.now) }
+}
+
+priv fn OsdRig.shown(r: OsdRig) -> bool { r.app.osd.reveal.shown }
+
+priv fn middle(place: Option<paint.Rect>) -> (f32, f32) { let r = place ?? paint.Rect {}; (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// The session bus lets us in.
+fn OsdRig.greet(mut r: OsdRig) {
+    r.app.session.receive(b"OK 00\r\n")
+    r.bus(dbus.Message { kind: .Reply, reply_to: 1, sender: dbus.BUS, body: [dbus.Value.str(":1.7")] })
+    r.app.session.bus.conn.tx.clear()
+}
+
+/// A player called Spotify on the session bus, or the next song of the one that is there.
+priv fn OsdRig.play(mut r: OsdRig, title: str, status: str) {
+    let song = dbus.Value.props([
+        ("xesam:title", dbus.Value.str(title)), ("xesam:album", dbus.Value.str("Album")), ("xesam:artist", dbus.Value.strs(["Artist"]))
+        ("mpris:artUrl", dbus.Value.str("file:///covers/a%20b.png"))
+    ])
+    let props = dbus.Value.props([
+        ("Metadata", song), ("PlaybackStatus", dbus.Value.str(status)), ("CanGoNext", .Bool(true)), ("CanPlay", .Bool(true)), ("CanPause", .Bool(true)), ("CanControl", .Bool(true))
+    ])
+    if r.app.session.players.current().is_some() {
+        r.bus(dbus.Message { kind: .Signal, sender: ":1.4", path: "/org/mpris/MediaPlayer2", iface: dbus.PROPERTIES, member: "PropertiesChanged", body: [dbus.Value.str("org.mpris.MediaPlayer2.Player"), props, dbus.Value.strs([])] })
+        return
+    }
+    r.greet()
+    r.bus(dbus.Message { kind: .Signal, sender: dbus.BUS, path: dbus.BUS_PATH, iface: dbus.BUS, member: "NameOwnerChanged", body: [dbus.Value.str("org.mpris.MediaPlayer2.spotify"), dbus.Value.str(""), dbus.Value.str(":1.4")] })
+    for m in r.told() {
+        if m.member != "GetAll" { continue }
+        let body = if m.str_at(0) == "org.mpris.MediaPlayer2" { dbus.Value.props([("Identity", dbus.Value.str("Spotify"))]) } else { props.clone() }
+        r.bus(dbus.Message { kind: .Reply, reply_to: m.serial, sender: ":1.4", body: [body] })
+    }
+}
+
+priv fn OsdRig.bus(mut r: OsdRig, move m: dbus.Message) {
+    m.serial = 99
+    r.app.session.receive(m.to_bytes())
+    r.hear()
+}
+
+priv fn OsdRig.click(mut r: OsdRig, path: str) needs { paint.Fonts } {
+    let (x, y) = middle(r.scene.rect(path))
+    r.scene.pointer_move(x, y)
+    r.scene.pointer_button(.Left, true, r.now)
+    r.scene.pointer_button(.Left, false, r.now)
+    r.until(r.now + 16)
+}
+
+/// What was asked of cava since the last look.
+priv fn OsdRig.cava(mut r: OsdRig) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in std.mem.take(mut r.app.effects) {
+        if e is .Run { job, .. } && job == .Cava { out.push("run") }
+        if e == .Stop(.Cava) { out.push("stop") }
+    }
+    out
+}
+
+/// What we sent to the session bus since the last look.
+fn OsdRig.told(mut r: OsdRig) -> Vec<dbus.Message> {
+    let reader = dbus.Conn.new(0)
+    reader.receive(b"OK 00\r\n")
+    reader.receive(r.app.session.bus.conn.tx)
+    r.app.session.bus.conn.tx.clear()
+    let out: Vec<dbus.Message> = []
+    while reader.next_message() is .Some(m) { out.push(m) }
+    out
+}
+
+test "volumes and mutes show the panel for a second and a half, but what the start brings doesn't" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        assert r.app.audio.sink() == .Some(40) && r.app.audio.source() == .Some(41)
+        r.now = 900
+        r.volume(3, 0.2, false)
+        assert !r.shown() && !r.app.osd.open
+        r.now = 1100
+        r.hear()
+        r.volume(3, 0.2, false)
+        assert !r.shown()
+        for (at, proxy, muted) in [(2000u64, 3u32, true), (5000, 3, false), (8000, 4, true)] {
+            r.now = at
+            r.volume(proxy, 0.2, muted)
+            assert r.shown()
+            r.until(at + 1499)
+            assert r.shown()
+            r.until(at + 1500)
+            assert !r.shown() && r.app.osd.reveal.active(r.now)
+            r.until(at + 1800)
+            assert !r.app.osd.reveal.active(r.now) && r.app.next_deadline() is .None && !r.app.osd.open
+        }
+    }
+}
+
+test "another volume while the panel is up gives it all of its time again" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.now = 2000
+        r.volume(3, 0.3, false)
+        r.until(3400)
+        r.volume(3, 0.4, false)
+        r.until(4899)
+        assert r.shown()
+        r.until(4900)
+        assert !r.shown()
+    }
+}
+
+test "the slim layout has mandra's geometry, touching the right edge" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.now = 2000
+        r.volume(3, 0.3, false)
+        r.until(2400)
+        let (w, h) = r.app.osd_size()
+        let .Some(p) = r.scene.rect("panel") else { assert false; return }
+        assert p.x + p.w == w.to_f32() && (p.y + p.h / 2.0 - h.to_f32() / 2.0).abs() <= 1.0
+        let .Some(s) = r.scene.rect("panel/pages/0/sink/slider") else { assert false; return }
+        assert s.w == 10.0 && s.h == 140.0
+        // inside the padding, the rounding and the flares
+        let .Some(first) = r.scene.rect("panel/pages/0/sink") else { assert false; return }
+        assert first.y == p.y + 30.0
+        r.play("Song", "Playing")
+        r.until(2800)
+        let .Some(cover) = r.scene.rect("panel/pages/0/cover") else { assert false; return }
+        assert cover.w == 44.0 && cover.h == 44.0
+        assert r.app.osd_input(r.scene, r.now) == r.scene.rect("panel")
+    }
+}
+
+test "the surface has room for either layout" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.now = 2000
+        r.play("Song", "Playing")
+        r.until(2400)
+        let (_, h) = r.app.osd_size()
+        let .Some(p) = r.scene.rect("panel") else { assert false; return }
+        assert p.y >= 0.0 && p.y + p.h <= h.to_f32()
+    }
+}
+
+test "hovering opens the full layout around the pointer, wherever it came in, and leaving dismisses" {
+    provide { paint.Fonts } {
+        for part in [0.03f32, 0.3, 0.5, 0.8, 0.97] {
+            let r = osd_rig()
+            r.now = 2000
+            r.play("Song", "Playing")
+            r.until(2400)
+            let .Some(slim) = r.scene.rect("panel") else { assert false; return }
+            let (x, y) = (slim.x + 20.0, slim.y + slim.h * part)
+            r.scene.pointer_move(x, y)
+            for _ in 0..100u64 {
+                r.until(r.now + 16)
+                assert r.app.osd.hovered && r.shown()
+            }
+            // no timer is left, so nothing wakes the shell
+            assert r.app.osd.deadline() is .None
+            let .Some(full) = r.scene.rect("panel") else { assert false; return }
+            assert full.w == 365.0 && full.h < slim.h && full.y >= slim.y - 1.0 && full.y + full.h <= slim.y + slim.h + 1.0
+            r.scene.pointer_leave()
+            r.frame()
+            let left = r.now
+            r.until(left + 249)
+            assert r.shown()
+            r.until(left + 250)
+            assert !r.shown()
+            r.until(left + 600)
+            assert r.app.osd.morph.page == 0 && !r.app.osd.hovered
+        }
+    }
+}
+
+test "coming back within a moment keeps the panel, and the slide out can't be stopped" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.now = 2000
+        r.volume(3, 0.3, false)
+        r.until(2400)
+        let (x, y) = middle(r.scene.rect("panel"))
+        r.scene.pointer_move(x, y)
+        r.until(3000)
+        r.scene.pointer_leave()
+        r.until(3100)
+        r.scene.pointer_move(x, y)
+        r.until(6000)
+        assert r.shown()
+        r.scene.pointer_leave()
+        r.until(6300)
+        assert !r.shown()
+        r.scene.pointer_move(x + 1.0, y)
+        r.until(7000)
+        assert !r.app.osd.reveal.active(r.now) && !r.app.osd.hovered
+        // and the next one leaves by itself
+        r.volume(3, 0.4, false)
+        r.until(9000)
+        assert !r.shown()
+    }
+}
+
+test "while it moves the whole surface takes the pointer" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.now = 2000
+        r.volume(3, 0.3, false)
+        let (w, h) = r.app.osd_size()
+        assert r.app.osd_input(r.scene, 2100) == .Some(paint.Rect { w: w.to_f32(), h: h.to_f32() })
+        r.app.osd.morph.go(1, 3000)
+        assert r.app.osd_input(r.scene, 3100) == .Some(paint.Rect { w: w.to_f32(), h: h.to_f32() })
+    }
+}
+
+test "icons mute, sliders follow the pointer and the wheel, and the player obeys" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.now = 2000
+        r.play("Song", "Playing")
+        r.until(2400)
+        let (sx, sy) = middle(r.scene.rect("panel/pages/0/sink/slider"))
+        r.scene.pointer_move(sx, sy + 35.0)
+        r.until(3000)
+        let _ = r.told()
+        r.click("panel/pages/1/sink/mute")
+        assert r.app.audio.muted(40) && !r.app.audio.muted(41)
+        r.click("panel/pages/1/source/mute")
+        assert r.app.audio.muted(41)
+        r.click("panel/pages/1/sink/slider")
+        assert (r.app.audio.volume(40) - 0.5).abs() < 0.01
+        r.scene.pointer_wheel(120.0, r.now)
+        r.until(r.now + 16)
+        assert (r.app.audio.volume(40) - 0.55).abs() < 0.01
+        for path in ["cover", "toggle"] { r.click("panel/pages/1/player/$path") }
+        // names of icons made of boxes push these two off the surface
+        for msg in [OsdMsg.Next, .Previous] { r.app.update(.Osd(msg), ui.Info {}, r.now) }
+        // there is nothing before the first song
+        assert [m.member.clone() for m in r.told()] == ["Pause", "Pause", "Next"]
+        // our own changes don't bring the timer back while the pointer is there
+        assert r.app.osd.deadline() is .None
+    }
+}
+
+test "cava runs while the panel is there and the player plays" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.now = 1000
+        r.play("Song", "Paused")
+        r.until(1400)
+        assert r.shown() && r.cava().is_empty()
+        r.play("Song", "Playing")
+        assert r.cava() == ["run"]
+        r.app.job_done(.Cava, .None, b"100;100;100;100;100;100;100;100;\n", r.now)
+        assert r.app.cava.levels.len() == 8
+        r.play("Song", "Paused")
+        assert r.cava() == ["stop"] && r.app.cava.levels.is_empty()
+        r.play("Song", "Playing")
+        r.until(8000)
+        assert !r.app.osd.open && r.cava() == ["run", "stop"]
+        // playing on with nobody to see it
+        r.play("Next song", "Playing")
+        r.until(8100)
+        assert r.cava() == ["run"]
+    }
+}
+
+test "a new song shows its cover for four seconds" {
+    provide { paint.Fonts } {
+        let r = osd_rig()
+        r.now = 3000
+        r.play("Song", "Playing")
+        assert r.app.osd.cover == "/covers/a b.png" && r.app.osd.deadline() == .Some(7000)
+    }
+}

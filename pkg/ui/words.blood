@@ -1,0 +1,206 @@
+/// Text in the tree: measuring it for layout and listing it for painting, real or as boxes.
+namespace ui
+
+/// Without fonts, every character is a box this wide and lines are this high, in ems: `Scene.boxes`.
+priv const BOX_W: f32 = 0.6
+priv const BOX_H: f32 = 1.2
+
+priv fn font_of(s: Text, scale: f32) -> paint.Font {
+    paint.Font {
+        family: s.family, size: tame(s.size).clamp(0.0, 1000.0) * scale, weight: s.weight
+        italic: s.italic, fill: s.fill, spacing: tame(s.spacing) * scale
+    }
+}
+
+priv fn options_of(s: Text, width: Option<f32>) -> paint.TextOptions {
+    paint.TextOptions {
+        width, max_lines: std.num.max(s.lines, 1), wrap_anywhere: s.wrap_anywhere
+        align: match s.align { .Auto | .Start => .Start, .Center => .Center, .End => .End }
+    }
+}
+
+priv fn measure_boxes(text: str, font: paint.Font, o: paint.TextOptions) -> paint.TextSize {
+    let cell = font.size * BOX_W + font.spacing
+    let n = std.text.char_count(text)
+    let per = if o.width is .Some(w) && cell > 0.0 { std.num.max((w / cell + 0.001).floor().to_u64(), 1) } else { std.num.max(n, 1) }
+    let lines = std.num.clamp((std.num.max(n, 1) - 1) / per + 1, 1, o.max_lines.to_u64())
+    let w = std.num.min(n, per).to_f32() * cell
+    paint.TextSize {
+        w: if o.align == .Start { w } else { o.width ?? w }
+        h: lines.to_f32() * font.size * BOX_H, baseline: font.size, lines: lines.to_u32()
+    }
+}
+
+/// A block per character, as tall as its code, so that tests see which text is where.
+priv fn draw_boxes(mut c: paint.Canvas, text: str, x: f32, y: f32, font: paint.Font, o: paint.TextOptions, p: paint.Paint, vertical: bool, opacity: f32) {
+    let cell = font.size * BOX_W + font.spacing
+    let per = if o.width is .Some(w) && cell > 0.0 { std.num.max((w / cell + 0.001).floor().to_u64(), 1) } else { std.u64.MAX }
+    let n = std.text.char_count(text)
+    let shown = std.num.min(n, per).to_f32() * cell
+    let indent = if vertical { 0.0 } else {
+        match o.align { .Start => 0.0, .Center => ((o.width ?? shown) - shown) / 2.0, .End => (o.width ?? shown) - shown }
+    }
+    let i: u64 = 0
+    for ch in text.chars() {
+        let line = i / per
+        if line >= o.max_lines.to_u64() { return }
+        let at = (i % per).to_f32() * cell
+        let tall = font.size * (0.4 + (ch % 7).to_f32() / 12.0)
+        let r = if vertical { paint.Rect { x: x + font.size - tall, y: y + shown - at - cell * 0.8, w: tall, h: cell * 0.8 } }
+            else { paint.Rect { x: x + indent + at, y: y + line.to_f32() * font.size * BOX_H + font.size - tall, w: cell * 0.8, h: tall } }
+        c.fill_rect(r, paint.Radii {}, faded_paint(p, opacity))
+        i += 1
+    }
+}
+
+fn Tree.measure(t: Tree, mut engine: paint.TextEngine, span: Span, font: paint.Font, o: paint.TextOptions) -> paint.TextSize needs { paint.Fonts } {
+    let text: view str = t.text[span.from..span.to]
+    if t.boxes { measure_boxes(text, font, o) } else { engine.measure(text, font, o) }
+}
+
+fn Tree.caret(t: Tree, mut engine: paint.TextEngine, span: Span, at: u64, font: paint.Font) -> f32 needs { paint.Fonts } {
+    let text: view str = t.text[span.from..span.to]
+    if t.boxes { std.text.char_count(text[0..at]).to_f32() * (font.size * BOX_W + font.spacing) } else { engine.caret_x(text, at, font) }
+}
+
+/// The caret position nearest to `x`.
+fn Tree.caret_at(t: Tree, mut engine: paint.TextEngine, span: Span, x: f32, font: paint.Font) -> u64 needs { paint.Fonts } {
+    let text: view str = t.text[span.from..span.to]
+    if !t.boxes { return std.num.min(engine.index_at(text, x, font), text.len()) }
+    let cell = font.size * BOX_W + font.spacing
+    if !(cell > 0.0) { return 0 }
+    let left = (x / cell + 0.5).to_u64()
+    for (at, _) in text.char_indices() {
+        if left == 0 { return at }
+        left -= 1
+    }
+    text.len()
+}
+
+/// Whole pixels that hold `v`; what `f32` adds to a sum of advances isn't worth another one.
+priv fn whole(v: f32) -> f32 { (v - 0.01).ceil() }
+
+/// What a text wants along `axis`, whole pixels like QML's implicit sizes.
+fn Tree.want_text(mut t: Tree, i: u64, axis: u64, span: Span, style: Text, mut engine: paint.TextEngine) -> f32 needs { paint.Fonts } {
+    let font = font_of(style, t.scale)
+    if axis == 0 {
+        t.nodes[i].natural = t.measure(mut engine, span, font, options_of(Text { align: .Start, ..style }, .None))
+    }
+    let natural = t.nodes[i].natural
+    if style.vertical { return whole(if axis == 0 { natural.h } else { natural.w }) / t.scale }
+    if axis == 0 { return whole(natural.w) / t.scale }
+    // it fits as it is
+    let wide = t.nodes[i].size[0] * t.scale
+    if natural.w <= wide + SLOP { return whole(natural.h) / t.scale }
+    whole(t.measure(mut engine, span, font, options_of(style, .Some(wide))).h) / t.scale
+}
+
+/// Glyphs may stick out of their line box, italics above all; what sticks out further is cut.
+priv fn overhang(r: paint.Rect, size: f32) -> Px {
+    let m = (size / 4.0).ceil() + 1.0
+    Px.around(paint.Rect { x: r.x - m, y: r.y - m, w: r.w + 2.0 * m, h: r.h + 2.0 * m })
+}
+
+fn Display.text(mut d: Display, t: Tree, i: u64, span: Span, style: Text) {
+    let node = t.nodes[i]
+    if span.from == span.to { return }
+    let font = font_of(style, t.scale)
+    let natural = node.natural
+    let tight = natural.w > node.r.w + SLOP && !style.vertical
+    let o = options_of(style, if tight || (style.align != .Start && !style.vertical) { .Some(node.r.w) } else { .None })
+    let (x, y) = (node.r.x.round(), node.r.y.round())
+    let r = paint.Rect { x, y, w: node.r.w, h: node.r.h.max(if tight { 0.0 } else if style.vertical { natural.w } else { natural.h }) }
+    let ink = paint.Rect { x, w: if tight { node.r.w } else { natural.w }, ..r }
+    let .Some(p) = paint_of(style.color, ink) else { return }
+    let turn = tame(style.turn)
+    let area = if turn == 0.0 { paint.Rect { w: r.w.max(if style.vertical { natural.h } else { ink.w }), ..r } } else {
+        // the corners reach this far on their way around
+        let far = (natural.w * natural.w + natural.h * natural.h).sqrt() / 2.0
+        paint.Rect { x: x + natural.w / 2.0 - far, y: y + natural.h / 2.0 - far, w: 2.0 * far, h: 2.0 * far }
+    }
+    d.put(t, .Text { span, x, y, font, o, p, vertical: style.vertical, turn, opacity: 1.0 }, overhang(area, font.size), node.clip)
+}
+
+// ---- text fields
+
+priv fn field_font(look: FieldLook, scale: f32) -> paint.Font {
+    font_of(Text { family: look.family, size: look.size, weight: look.weight }, scale)
+}
+
+fn Tree.field_height(t: Tree, f: u64, mut engine: paint.TextEngine) -> f32 needs { paint.Fonts } {
+    let node = t.fields[f]
+    let span = if node.text.from == node.text.to { node.placeholder } else { node.text }
+    whole(t.measure(mut engine, span, field_font(node.look, t.scale), paint.TextOptions {}).h) / t.scale
+}
+
+fn Display.field(mut d: Display, mut t: Tree, i: u64, f: u64, mut engine: paint.TextEngine) needs { paint.Fonts } {
+    let field = t.fields[f]
+    let look = field.look
+    let font = field_font(look, t.scale)
+    let r = snapped(t.nodes[i].r)
+    let clip = t.nodes[i].clip.meet(Px.around(r))
+    let empty = field.text.from == field.text.to
+    let shown = if empty { field.placeholder } else { field.text }
+    let size = t.measure(mut engine, shown, font, paint.TextOptions {})
+    let y = (r.y + (r.h - size.h) / 2.0).round()
+    // the text moves sideways just enough to keep the cursor in sight
+    let caret = t.caret(mut engine, field.text, field.cursor, font).round()
+    let hair = t.scale.round().max(1.0)
+    let most = (if empty { 0.0 } else { size.w + hair - r.w }).max(0.0)
+    let moved = t.scrolls[field.state].from.min(most)
+    if caret < moved { moved = caret }
+    if caret + hair > moved + r.w { moved = caret + hair - r.w }
+    moved = moved.max(0.0).round()
+    t.scrolls[field.state].from = moved
+    let x = r.x - moved
+    let color = if empty { look.placeholder } else { look.color }
+    let line = paint.Rect { x, y, w: size.w, h: size.h }
+    let text = Op.Text { span: shown, x, y, font, o: paint.TextOptions {}, p: .Solid(color), vertical: false, turn: 0.0, opacity: 1.0 }
+    if shown.from != shown.to { d.put(t, text, overhang(line, font.size), clip) }
+    if field.from < field.to {
+        let from = t.caret(mut engine, field.text, field.from, font).round()
+        let to = t.caret(mut engine, field.text, field.to, font).round()
+        let behind = paint.Rect { x: x + from, y, w: to - from, h: size.h }
+        d.put(t, .Fill { r: behind, radii: paint.Radii {}, p: .Solid(look.selection) }, Px.around(behind), clip)
+        // the same glyphs again in the other color, cut to the selection
+        d.put(t, .Text { span: shown, x, y, font, o: paint.TextOptions {}, p: .Solid(look.selected), vertical: false, turn: 0.0, opacity: 1.0 }, Px.around(behind), clip)
+    }
+    if look.focused {
+        let bar = paint.Rect { x: x + caret, y, w: hair, h: size.h }
+        d.put(t, .Fill { r: bar, radii: paint.Radii {}, p: .Solid(look.color) }, Px.around(bar), clip)
+    }
+}
+
+// ---- scrollbars
+
+/// Track and thumb of a scroll container, physical. `.None` when everything fits.
+fn Tree.bar(t: Tree, i: u64, state: u64) -> Option<(paint.Rect, paint.Rect)> {
+    let s = t.scrolls[state]
+    let .Some(bar) = s.bar else { return .None }
+    if s.most() <= 0.5 { return .None }
+    let r = t.nodes[i].r
+    let w = tame(bar.width).max(0.0) * t.scale
+    let track = paint.Rect { x: r.x + r.w - w, y: r.y, w, h: r.h }
+    // long lists would leave nothing to grab
+    let h = (r.h * s.view / s.content).max(MIN_THUMB * t.scale).min(r.h)
+    .Some((track, paint.Rect { y: r.y + (r.h - h) * (s.offset(t.now) / s.most()), h, ..track }))
+}
+
+priv const MIN_THUMB: f32 = 20.0
+
+fn Display.scrollbar(mut d: Display, mut t: Tree, i: u64, state: u64) {
+    let .Some(both) = t.bar(i, state) else { return }
+    let (track, thumb) = both
+    let .Some(look) = t.scrolls[state].bar else { return }
+    let id = mix(t.scrolls[state].id, BAR)
+    let color = if t.pressed == id { look.press } else if t.hovered.contains(id) { look.hover } else { look.thumb }
+    let radii = paint.Radii.all(track.w / 2.0)
+    let shade = t.tracks.color(id, color, t.now, SCROLL_MS, .Linear)
+    let clip = t.nodes[i].clip
+    let (a, b) = (snapped(track), snapped(thumb))
+    if look.track.a > 0 { d.put(t, .Fill { r: a, radii, p: .Solid(look.track) }, Px.around(a), clip) }
+    d.put(t, .Fill { r: b, radii, p: .Solid(shade) }, Px.around(b), clip)
+}
+
+/// Turns a scroll container's id into its bar's.
+priv const BAR: u64 = 0xba2

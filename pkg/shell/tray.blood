@@ -1,0 +1,211 @@
+/// The tray icons in the bar, and the menus behind them in a popup next to it.
+namespace shell
+
+@derive(Eq, Show)
+pub enum TrayMsg {
+    /// Clicks on the icon of `item` in the bar of `monitor`.
+    Activate { item: str, monitor: str }
+    ToggleMenu { item: str, monitor: str }
+    /// The pointer came into the open menu, or left it.
+    Inside
+    Outside
+    /// An entry of the open menu.
+    Pick { id: i64 }
+    /// An entry that has more entries below it.
+    Unfold { id: i64 }
+}
+
+/// The open menu: which item, on which monitor, and how far down its icon is.
+pub struct Tray {
+    pub open: Option<TrayAnchor> = .None
+    /// submenus whose entries are shown
+    priv unfolded: Vec<i64> = []
+    /// when to close because the pointer left. It has to come in first, or the menu would close before
+    /// the pointer gets there.
+    priv close_at: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct TrayAnchor { pub item: str, pub monitor: str, pub y: f32 }
+
+priv const TRAY_CLOSE_MS: u64 = 250
+priv const TRAY_ENTRY: f32 = 30.0
+priv const TRAY_DIVIDER: f32 = 9.0
+priv const TRAY_GAP: f32 = 2.0
+priv const TRAY_PAD: f32 = 6.0
+/// How much further right the entries of a submenu are.
+priv const TRAY_INDENT: f32 = 14.0
+/// A longer menu scrolls, or it wouldn't fit on a small screen.
+priv const TRAY_MOST_HEIGHT: f32 = 640.0
+/// Deeper submenus than this aren't shown; no real menu has them.
+priv const TRAY_MOST_DEPTH: u32 = 8
+
+pub fn App.update_tray(mut a: App, move msg: TrayMsg, info: ui.Info, now: u64) {
+    match move msg {
+        .Activate { item, monitor } => {
+            let menu_only = a.session.tray.find(item) is .Some(i) && i.only_menu
+            if menu_only { a.toggle_tray_menu(item, monitor, info) } else { a.session.tray.activate(mut a.session.bus, item, 0, 0) }
+        }
+        .ToggleMenu { item, monitor } => a.toggle_tray_menu(item, monitor, info)
+        .Inside => a.tray.close_at = .None
+        .Outside => a.tray.close_at = .Some(now + TRAY_CLOSE_MS)
+        .Pick(id) => {
+            a.session.tray.click(mut a.session.bus, id)
+            a.close_tray_menu()
+        }
+        .Unfold(id) => {
+            if a.tray.unfolded.find_index({ x => x == id }) is .Some(i) {
+                let _ = a.tray.unfolded.try_remove(i)
+                if a.session.tray.menu is .Some(menu) { menu.event(mut a.session.bus, id, "closed") }
+            } else {
+                a.tray.unfolded.push(id)
+                a.session.tray.open_submenu(mut a.session.bus, id)
+            }
+        }
+    }
+}
+
+priv fn App.toggle_tray_menu(mut a: App, item: str, monitor: str, info: ui.Info) {
+    let again = a.tray.open is .Some(o) && o.item == item && o.monitor == monitor
+    a.close_tray_menu()
+    if again || !(a.session.tray.find(item) is .Some(i) && i.has_menu()) { return }
+    a.session.tray.open_menu(mut a.session.bus, item)
+    // the menu grows upwards from the bottom of the icon
+    a.tray.open = .Some(TrayAnchor { item: item.clone(), monitor: monitor.clone(), y: info.surface_y - info.y + info.h })
+}
+
+priv fn App.close_tray_menu(mut a: App) {
+    a.tray = Tray {}
+    a.session.tray.close_menu(mut a.session.bus)
+}
+
+/// The items or the open menu changed.
+pub fn App.sync_tray(mut a: App, now: u64) {
+    let there = a.tray.open is .Some(o) && a.session.tray.menu is .Some(menu) && menu.item == o.item
+    if !there && (a.tray.open.is_some() || a.session.tray.menu.is_some()) { a.close_tray_menu() }
+}
+
+pub fn Tray.deadline(t: Tray) -> Option<u64> { t.close_at }
+
+pub fn App.tick_tray(mut a: App, now: u64) { if a.tray.close_at is .Some(at) && now >= at { a.close_tray_menu() } }
+
+/// Size of the popup in logical pixels; `.None` while there is nothing to show.
+pub fn App.tray_size(a: App) -> Option<(u32, u32)> {
+    let .Some(menu) = a.session.tray.menu else { return .None }
+    if a.tray.open.is_none() { return .None }
+    let height = tray_entries_height(menu.root.children, a.tray.unfolded, 0)
+    if height == 0.0 { return .None }
+    .Some((ui.kit.sizes.POPUP_MENU_WIDTH.to_u32(), (height - TRAY_GAP + 2.0 * TRAY_PAD).min(TRAY_MOST_HEIGHT).to_u32()))
+}
+
+/// With a gap after each entry.
+priv fn tray_entries_height(entries: Vec<services.MenuItem>, unfolded: Vec<i64>, depth: u32) -> f32 {
+    let height: f32 = 0.0
+    for e in entries {
+        if !e.visible { continue }
+        height += TRAY_GAP + if e.separator { TRAY_DIVIDER } else { TRAY_ENTRY }
+        if tray_unfolds(e, unfolded, depth) { height += tray_entries_height(e.children, unfolded, depth + 1) }
+    }
+    height
+}
+
+priv fn tray_unfolds(e: services.MenuItem, unfolded: Vec<i64>, depth: u32) -> bool {
+    !e.separator && depth < TRAY_MOST_DEPTH && unfolded.contains(e.id)
+}
+
+pub fn draw_tray(mut v: ui.View<Msg>, a: App, mut art: Art, scale: f32) {
+    let .Some(menu) = a.session.tray.menu else { return }
+    let theme_path = if a.session.tray.find(menu.item) is .Some(i) { i.theme_path.clone() } else { "" }
+    let t = a.theme
+    let card = ui.Box {
+        w: .Fill, h: .Fill, bg: .Color(t.background), radius: paint.Radii.all(ui.kit.sizes.RADIUS)
+        border: ui.kit.sizes.BORDER, border_color: t.outline_variant
+    }
+    v.stack("menu", card) { mut v =>
+        v.scroll("entries", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(TRAY_PAD), gap: TRAY_GAP }, ui.Scroll {}) { mut v =>
+            tray_entries(mut v, a, mut art, menu.root.children, theme_path, scale, 0)
+        }
+    }
+    v.on_enter(.Tray(.Inside))
+    v.on_leave(.Tray(.Outside))
+}
+
+priv fn tray_entries(mut v: ui.View<Msg>, a: App, mut art: Art, entries: Vec<services.MenuItem>, theme_path: str, scale: f32, depth: u32) {
+    for e in entries {
+        if !e.visible { continue }
+        if e.separator {
+            v.stack("", ui.Box { w: .Fill, h: .Px(TRAY_DIVIDER), pad: ui.Insets.xy(6.0, 0.0), justify: .Center }) { mut v =>
+                v.rect("", ui.Box { w: .Fill, h: .Px(1.0), bg: .Color(a.theme.outline_variant) })
+            }
+            continue
+        }
+        let open = tray_unfolds(e, a.tray.unfolded, depth)
+        tray_entry(mut v, a.theme, entry_icon(a, mut art, e, theme_path, scale), e, open, depth)
+        if e.enabled { v.on_click(.Tray(if e.submenu { .Unfold(e.id) } else { .Pick(e.id) })) }
+        if open { tray_entries(mut v, a, mut art, e.children, theme_path, scale, depth + 1) }
+    }
+}
+
+priv fn entry_icon(a: App, mut art: Art, e: services.MenuItem, theme_path: str, scale: f32) -> ui.ImageId {
+    let px = bar_px(ui.kit.sizes.ICON_SMALL, scale)
+    let named = art.icon_in(a, theme_path, e.icon_name, px)
+    if named.is_none() { art.bytes(e.icon_png, px, .Contain) } else { named }
+}
+
+priv fn tray_entry(mut v: ui.View<Msg>, t: ui.kit.Theme, icon: ui.ImageId, e: services.MenuItem, open: bool, depth: u32) {
+    let key = "${e.id}"
+    let hovered = e.enabled && v.hovered(key)
+    let row = ui.Box {
+        w: .Fill, h: .Px(TRAY_ENTRY), pad: ui.Insets { l: 10.0 + depth.to_f32() * TRAY_INDENT, r: 10.0 }, gap: 8.0
+        bg: if hovered { .Color(t.surface_container_highest) } else { .None }, radius: paint.Radii.all(6.0)
+        opacity: if e.enabled { 1.0 } else { 0.4 }, cursor: if e.enabled { .Hand } else { .Arrow }
+    }
+    v.row(key, row) { mut v =>
+        if e.toggle != .None {
+            let radio = e.toggle == .Radio
+            let ring = ui.Box {
+                w: .Px(15.0), h: .Px(15.0), align: .Center, justify: .Center, radius: paint.Radii.all(if radio { 7.5 } else { 3.0 })
+                border: 1.5, border_color: if e.checked { t.primary } else { t.outline }
+            }
+            v.stack("", ring) { mut v =>
+                if e.checked { v.rect("", ui.Box { w: .Px(7.0), h: .Px(7.0), bg: .Color(t.primary), radius: paint.Radii.all(if radio { 3.5 } else { 2.0 }) }) }
+            }
+        } else if !e.icon_name.is_empty() || !e.icon_png.is_empty() {
+            let size = ui.kit.sizes.ICON_SMALL
+            v.image(icon, ui.Picture { w: .Px(size), h: .Px(size) })
+        }
+        v.text(e.label, ui.Text { size: ui.kit.sizes.TEXT_SMALL, color: .Color(t.on_surface), w: .Fill })
+        if e.submenu {
+            v.icon(if open { "expand_more" } else { "chevron_right" }, ui.Icon { size: ui.kit.sizes.ICON_SMALL, color: .Color(t.on_surface_variant) })
+        }
+    }
+}
+
+/// The icons in the bar.
+priv fn tray_icons(mut v: ui.View<Msg>, a: App, mut art: Art, monitor: str, scale: f32) {
+    let size = ui.kit.sizes.BAR_TRAY_ICON
+    v.col("icons", ui.Box { gap: ui.kit.sizes.BAR_TRAY_SPACING }) { mut v =>
+        for item in a.session.tray.items {
+            if item.hidden() { continue }
+            let icon = tray_picture(a, mut art, item, item.shown(), scale)
+            let overlay = tray_picture(a, mut art, item, item.overlay, scale)
+            v.stack(item.address, ui.Box { w: .Px(size), h: .Px(size), cursor: .Hand }) { mut v =>
+                // a hard shadow, so that dark icons can be told from the bar
+                let shadow = ui.Fill.Color(paint.Color { a: 255 })
+                v.image(icon, ui.Picture { w: .Px(size), h: .Px(size), tint: shadow, float: .Some(ui.Float { x: 1.0, y: 1.0 }) })
+                v.image(icon, ui.Picture {})
+                v.image(overlay, ui.Picture { float: .Some(ui.Float {}) })
+            }
+            v.on_click(.Tray(.Activate { item: item.address.clone(), monitor: monitor.clone() }))
+            v.on_click_of(.Right, .Tray(.ToggleMenu { item: item.address.clone(), monitor: monitor.clone() }))
+        }
+    }
+}
+
+/// The icon by name, or the pixels the app sent when there is none.
+priv fn tray_picture(a: App, mut art: Art, item: services.TrayItem, icon: services.Icon, scale: f32) -> ui.ImageId {
+    let px = bar_px(ui.kit.sizes.BAR_TRAY_ICON, scale)
+    let named = art.icon_in(a, item.theme_path, icon.name, px)
+    if !named.is_none() { return named }
+    if services.best_size(icon.sizes, px) is .Some(p) { art.pixels(p, px, .Contain) } else { ui.ImageId.none() }
+}

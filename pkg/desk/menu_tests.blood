@@ -1,0 +1,99 @@
+namespace desk
+
+@derive(Copy)
+struct MenuModel {}
+
+@derive(Copy, Eq, Show)
+enum Act { Open { page: Option<Page> }, Toggle { page: Option<Page> }, Close, Press { key: Key } }
+
+fn run(before: Menu, a: Act) -> Menu {
+    let m = before
+    match a {
+        .Open { page } => m.open(page)
+        .Toggle { page } => m.toggle(page)
+        .Close => m.close()
+        .Press { key } => { let _ = m.key(key) }
+    }
+    m
+}
+
+impl verify.Model<Menu, Act> for MenuModel {
+    fn init(_m: Self, mut out: Vec<Menu>) { out.push(Menu {}) }
+
+    fn actions(_m: Self, _s: Menu, mut out: Vec<Act>) {
+        out.push(.Close)
+        out.push(.Open { page: .None })
+        out.push(.Toggle { page: .None })
+        for p in PAGES {
+            out.push(.Open { page: .Some(p) })
+            out.push(.Toggle { page: .Some(p) })
+        }
+        for sym in [ESCAPE, TAB, LEFT_TAB, 'e', 'b', 'x'] {
+            for alt in [false, true] { out.push(.Press { key: Key { sym, alt } }) }
+        }
+        for code in 9..17u32 { out.push(.Press { key: Key { sym: 0, code, alt: true } }) }
+    }
+
+    fn step(_m: Self, s: Menu, a: Act) -> Option<Menu> { .Some(run(s, a)) }
+
+    fn check(_m: Self, s: Menu, mut broken: Vec<verify.FailureId>) {
+        for p in PAGES {
+            // opening shows the page, and toggling it then closes the menu on it
+            let opened = run(s, .Open { page: .Some(p) })
+            if opened != (Menu { opened: true, page: p }) { broken.push(verify.FailureId.invariant("open", .Custom("broken promise"))) }
+            for q in PAGES {
+                // toggling another page goes there instead
+                let toggled = run(opened, .Toggle { page: .Some(q) })
+                if q != p && toggled != (Menu { opened: true, page: q }) { broken.push(verify.FailureId.invariant("switch", .Custom("broken promise"))) }
+            }
+            if run(opened, .Toggle { page: .Some(p) }) != (Menu { opened: false, page: p }) { broken.push(verify.FailureId.invariant("toggle", .Custom("broken promise"))) }
+        }
+        let round = s
+        round.cycle(1)
+        if round == s { broken.push(verify.FailureId.invariant("stuck", .Custom("broken promise"))) }
+        round.cycle(-1)
+        if round != s { broken.push(verify.FailureId.invariant("cycle", .Custom("broken promise"))) }
+        for _ in 0..PAGES.len() { round.cycle(1) }
+        if round != s { broken.push(verify.FailureId.invariant("around", .Custom("broken promise"))) }
+        // a closed menu takes no keys
+        let closed = Menu { opened: false, ..s }
+        if run(closed, .Press { key: Key { sym: TAB } }) != closed { broken.push(verify.FailureId.invariant("deaf", .Custom("broken promise"))) }
+    }
+}
+
+test "the menu holds its promises in every state it can reach" {
+    let sp = verify.spec<MenuModel, Menu, Act>(MenuModel {})
+    let explored = sp.explore(.{ name: "menu", deadlock: true })
+    assert explored.states_len() == 12
+}
+
+/// The page after pressing `k` on `page`, or `.None` when the menu didn't take the key.
+priv fn after(page: Page, k: Key) -> Option<Menu> {
+    let m = Menu { opened: true, page }
+    if m.key(k) { .Some(m) } else { .None }
+}
+
+test "letters switch pages only when nobody is typing them" {
+    assert after(.Sound, Key { sym: 'e' }) == .Some(Menu { opened: true, page: .Bluetooth })
+    assert after(.Sound, Key { sym: 'b' }) == .Some(Menu { opened: true, page: .Emoji })
+    assert after(.Emoji, Key { sym: 'e' }) == .None
+    assert after(.Emoji, Key { sym: 'e', alt: true }) == .Some(Menu { opened: true, page: .Sound })
+    assert after(.Power, Key { sym: 'e', alt: true, ctrl: true }) == .None
+    assert after(.Power, Key { sym: 'e', logo: true }) == .None
+}
+
+test "tab goes around the pages, alt and a digit to one, and escape out" {
+    assert after(.Power, Key { sym: TAB }) == .Some(Menu { opened: true, page: .Launcher })
+    assert after(.Launcher, Key { sym: LEFT_TAB, shift: true }) == .Some(Menu { opened: true, page: .Power })
+    assert after(.Launcher, Key { sym: 0x26, code: 12, alt: true }) == .Some(Menu { opened: true, page: .Emoji })
+    assert after(.Launcher, Key { sym: '3', code: 12 }) == .None
+    assert after(.Sound, Key { sym: '3', code: 12 }) == .None
+    assert after(.Launcher, Key { sym: '7', code: 16, alt: true }) == .None
+    assert after(.Clipboard, Key { sym: ESCAPE }) == .Some(Menu { opened: false, page: .Clipboard })
+}
+
+test "pages go by the names shortcuts use" {
+    for p in PAGES { assert Page.from_name(p.name()) == .Some(p) && !p.icon().is_empty() }
+    assert Page.from_name("") == .None
+    assert power_actions().map { a => a.argv[0].clone() } == ["systemctl", "systemctl", "hyprctl", "loginctl", "systemctl"]
+}

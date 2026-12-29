@@ -1,0 +1,16 @@
+/// `sys`: the only door between angerspren and the kernel. Everything above it is sans-IO.
+Package {
+    name: "sys"
+    caps: [.Clock, .Env, .Fs]
+    ffi: Ffi {
+        symbols: [
+            "ang_*", "poll", "memfd_create", "ftruncate", "pwrite", "pread", "read", "write", "close",
+            "inotify_init1", "inotify_add_watch", "inotify_rm_watch",
+        ]
+        linux: Link { c_sources: ["sys.c"], c_flags: ["-std=c23", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror"] }
+    }
+    batches: [
+        Batch { name: "sys", include: ["pkg/sys/*.blood"], exclude: ["pkg/sys/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/sys/*_tests.blood"] }
+    ]
+}

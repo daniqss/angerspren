@@ -1,0 +1,115 @@
+namespace shell
+
+priv const TOOTH_HCI: str = "/org/bluez/hci0"
+priv const TOOTH_PROPS: str = "org.freedesktop.DBus.Properties"
+
+priv fn tooth_added(mut a: App, path: str, iface: str, move props: Vec<(str, dbus.Value)>) {
+    let entries: Vec<dbus.Entry> = [dbus.Entry { key: dbus.Value.str(iface), value: dbus.Value.props(props) }]
+    told(mut a, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", [dbus.Value.path(path), .Dict { key: "s", of: "a{sv}", entries }])
+}
+
+priv fn tooth_path(n: u64) -> str { "$TOOTH_HCI/dev_$n" }
+
+priv fn tooth_found(mut a: App, n: u64, name: str, connected: bool, paired: bool) {
+    tooth_added(mut a, tooth_path(n), "org.bluez.Device1", [
+        ("Adapter", dbus.Value.path(TOOTH_HCI)), ("Alias", dbus.Value.str(name)), ("Address", dbus.Value.str("00:00:00:00:00:0$n"))
+        ("Paired", .Bool(paired)), ("Connected", .Bool(connected))
+    ])
+}
+
+/// An adapter that is on, and devices listed as 2 (connected), 1 (paired), 3 (found).
+priv fn tooth_app() -> App {
+    let a = bus_app()
+    tooth_added(mut a, TOOTH_HCI, "org.bluez.Adapter1", [("Alias", dbus.Value.str("box")), ("Powered", .Bool(true)), ("Discovering", .Bool(false))])
+    tooth_found(mut a, 1, "b", false, true)
+    tooth_found(mut a, 2, "a", true, true)
+    tooth_found(mut a, 3, "c", false, false)
+    let _ = asked(mut a)
+    a
+}
+
+priv fn tooth_change(mut a: App, path: str, iface: str, move name: str, value: bool) {
+    told(mut a, path, TOOTH_PROPS, "PropertiesChanged", [dbus.Value.str(iface), dbus.Value.props([(name, .Bool(value))]), dbus.Value.strs([])])
+}
+
+test "enter disconnects, connects or pairs what the keyboard is on" {
+    provide { paint.Fonts } {
+        let p = Page.open(tooth_app(), .Bluetooth)
+        let _ = p.press(0xff0d)
+        assert asked_for(mut p.app) == ["Disconnect ${tooth_path(2)}"]
+        let _ = p.press('j')
+        let _ = p.press(0xff0d)
+        assert asked_for(mut p.app) == ["Connect ${tooth_path(1)}"]
+        let _ = p.press(0xff54)
+        let _ = p.press('j')
+        let _ = p.press(0xff0d)
+        assert asked_for(mut p.app) == ["RegisterAgent /org/bluez", "Set ${tooth_path(3)}", "Pair ${tooth_path(3)}"]
+        assert !p.press('e') && !p.press('b')
+    }
+}
+
+test "the keyboard stays on its device while the list sorts itself, and in its place when it goes" {
+    provide { paint.Fonts } {
+        let p = Page.open(tooth_app(), .Bluetooth)
+        let _ = p.press('j')
+        assert p.app.menu.bluetooth.chosen(p.app.bluetooth_rows()) == 1
+        tooth_change(mut p.app, tooth_path(2), "org.bluez.Device1", "Connected", false)
+        tooth_change(mut p.app, tooth_path(1), "org.bluez.Device1", "Connected", true)
+        assert p.app.menu.bluetooth.chosen(p.app.bluetooth_rows()) == 0
+        let _ = p.press('j')
+        assert p.press(0xffff) && asked_for(mut p.app) == ["RemoveDevice $TOOTH_HCI"]
+        told(mut p.app, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", [dbus.Value.path(tooth_path(2)), dbus.Value.strs(["org.bluez.Device1"])])
+        let _ = p.press(0xffff)
+        let calls = asked(mut p.app)
+        assert calls.len() == 1 && calls[0].str_at(0) == tooth_path(3)
+    }
+}
+
+test "clicks use and forget devices, but only the paired can be forgotten" {
+    provide { paint.Fonts } {
+        let p = Page.open(tooth_app(), .Bluetooth)
+        p.click("page/list/1/row", 0.3)
+        assert asked_for(mut p.app) == ["Connect ${tooth_path(1)}"] && p.app.menu.bluetooth.chosen(p.app.bluetooth_rows()) == 1
+        p.click("page/list/0/row/forget")
+        let calls = asked(mut p.app)
+        assert calls.len() == 1 && calls[0].member == "RemoveDevice" && calls[0].str_at(0) == tooth_path(2)
+        assert p.scene.rect("page/list/2/row").is_some() && p.scene.rect("page/list/2/row/forget").is_none()
+    }
+}
+
+test "the radar turns while scanning and the page rests afterwards" {
+    provide { paint.Fonts } {
+        let p = Page.open(tooth_app(), .Bluetooth)
+        p.click("page/adapter/scan")
+        let _ = p.press('s')
+        assert asked_for(mut p.app) == ["StartDiscovery $TOOTH_HCI", "StartDiscovery $TOOTH_HCI"]
+        tooth_change(mut p.app, TOOTH_HCI, "org.bluez.Adapter1", "Discovering", true)
+        let from = p.now
+        assert p.frame() && p.now == from + 1200
+        assert p.press('s') && asked_for(mut p.app) == ["StopDiscovery $TOOTH_HCI"]
+        tooth_change(mut p.app, TOOTH_HCI, "org.bluez.Adapter1", "Discovering", false)
+        let _ = p.frame()
+        let _ = p.frame()
+        assert !p.frame()
+    }
+}
+
+test "an adapter that is off can only be turned on, and none at all does nothing" {
+    provide { paint.Fonts } {
+        let p = Page.open(tooth_app(), .Bluetooth)
+        p.click("page/adapter/power")
+        assert asked_for(mut p.app) == ["Set $TOOTH_HCI"]
+        tooth_change(mut p.app, TOOTH_HCI, "org.bluez.Adapter1", "Powered", false)
+        let _ = p.frame()
+        assert p.scene.rect("page/list").is_none()
+        p.click("page/adapter/scan")
+        for sym in [0xff0du32, 0xffff, 'j', 'k'] { assert p.press(sym) }
+        assert asked_for(mut p.app).is_empty()
+        p.click("page/adapter/power")
+        assert asked_for(mut p.app) == ["Set $TOOTH_HCI"]
+        let none = Page.open(bus_app(), .Bluetooth)
+        none.click("page/adapter/power")
+        for sym in [0xff0du32, 0xffff, 'j', 's'] { assert none.press(sym) }
+        assert asked_for(mut none.app).is_empty()
+    }
+}

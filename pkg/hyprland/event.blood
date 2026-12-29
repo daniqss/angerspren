@@ -1,0 +1,137 @@
+/// Hyprland's event stream (`.socket2.sock`): lines of `name>>data`.
+namespace hyprland
+
+/// The events that change what the bar shows. Workspaces go by address, which is the number for
+/// numbered ones and `special:name` or `name:name` for the rest; windows by their pointer.
+@derive(Eq, Show)
+pub enum Event {
+    /// The focused monitor shows another workspace.
+    WorkspaceActive { address: str, name: str }
+    WorkspaceCreated { address: str, name: str }
+    WorkspaceDestroyed { address: str }
+    WorkspaceMoved { address: str, monitor: str }
+    WorkspaceRenamed { address: str, name: str }
+    WorkspaceRenumbered { from: str, to: str }
+    /// `address` is empty when the special workspace closed.
+    SpecialActive { address: str, monitor: str }
+    MonitorFocused { name: str, workspace: str }
+    MonitorAdded { id: i64, name: str }
+    MonitorRemoved { name: str }
+    WindowOpened { window: u64, workspace: str, class: str, title: str }
+    WindowClosed { window: u64 }
+    WindowMoved { window: u64, workspace: str }
+    WindowTitle { window: u64, title: str }
+    /// Comes right before the `WindowActive` it describes; the only news of a changed class.
+    ActiveClass { class: str }
+    /// `window` is 0 when nothing has the focus.
+    WindowActive { window: u64 }
+    ConfigReloaded
+    /// An event we know with data we don't understand: something changed.
+    Unreadable
+}
+
+/// Splits the event stream into events, however the bytes are cut.
+pub struct Events { priv line: std.bytes.Bytes = std.bytes.Bytes.new(), priv overlong: bool = false }
+
+/// Hyprland cuts an event's data at 1024 bytes, so a longer line isn't an event.
+priv const MAX_LINE: u64 = 4096
+
+pub fn Events.new() -> Events { Events {} }
+
+/// Appends the events completed by `bytes` to `out`.
+pub fn Events.receive(mut e: Events, bytes: [u8], mut out: Vec<Event>) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if e.line.len() + (end - at) > MAX_LINE {
+            e.overlong = true
+            e.line.clear()
+        }
+        if !e.overlong { e.line.push_bytes(bytes[at..end]) }
+        if end == bytes.len() { return }
+        if e.overlong {
+            out.push(.Unreadable)
+        } else if Event.parse(e.line.view_of()) is .Some(event) {
+            out.push(event)
+        }
+        e.overlong = false
+        e.line.clear()
+        at = end + 1
+    }
+}
+
+/// One line without its newline; `.None` for events the bar doesn't care about.
+pub fn Event.parse(line: [u8]) -> Option<Event> {
+    // a title cut at 1024 bytes may end inside a character
+    let text = std.text.from_utf8_lossy(line)
+    let .Some(at) = text.find_sub_in(0, text.len(), ">>") else { return .None }
+    let data: view str = text[at + 2..text.len()]
+    // the first field, and the rest as one: only the last field of an event may have commas
+    let Cut { head, tail } = cut(data)
+    let name: view str = text[0..at]
+    match name {
+        "workspacev2" => .Some(.WorkspaceActive { address: move head, name: move tail })
+        "createworkspacev2" => .Some(.WorkspaceCreated { address: move head, name: move tail })
+        "destroyworkspacev2" => .Some(.WorkspaceDestroyed { address: move head })
+        "renameworkspace" => .Some(.WorkspaceRenamed { address: move head, name: move tail })
+        "changeworkspaceid" => .Some(.WorkspaceRenumbered { from: move head, to: move tail })
+        "moveworkspacev2" => .Some(.WorkspaceMoved { address: move head, monitor: last(tail) })
+        "activespecialv2" => .Some(.SpecialActive { address: move head, monitor: last(tail) })
+        "focusedmonv2" => .Some(.MonitorFocused { name: move head, workspace: move tail })
+        "monitoraddedv2" => {
+            let id: Option<i64> = try std.num.parse_i64(head)
+            let .Some(id) = id else { return .Some(.Unreadable) }
+            .Some(.MonitorAdded { id, name: cut(tail).head })
+        }
+        "monitorremoved" => .Some(.MonitorRemoved { name: data.to_owned() })
+        "openwindow" => {
+            let .Some(window) = address_of(head) else { return .Some(.Unreadable) }
+            let Cut { head: workspace, tail } = cut(tail)
+            let Cut { head: class, tail: title } = cut(tail)
+            .Some(.WindowOpened { window, workspace: move workspace, class: move class, title: move title })
+        }
+        "closewindow" => {
+            let .Some(window) = address_of(head) else { return .Some(.Unreadable) }
+            .Some(.WindowClosed { window })
+        }
+        "movewindowv2" => {
+            let .Some(window) = address_of(head) else { return .Some(.Unreadable) }
+            .Some(.WindowMoved { window, workspace: cut(tail).head })
+        }
+        "windowtitlev2" => {
+            let .Some(window) = address_of(head) else { return .Some(.Unreadable) }
+            .Some(.WindowTitle { window, title: move tail })
+        }
+        "activewindow" => .Some(.ActiveClass { class: move head })
+        "activewindowv2" => {
+            if data.is_empty() { return .Some(.WindowActive { window: 0 }) }
+            let .Some(window) = address_of(head) else { return .Some(.Unreadable) }
+            .Some(.WindowActive { window })
+        }
+        "configreloaded" => .Some(.ConfigReloaded)
+        _ => .None
+    }
+}
+
+priv struct Cut { head: str, tail: str }
+
+/// `data` up to its first comma, and what follows it.
+priv fn cut(data: str) -> Cut {
+    let comma = data.find_byte_in(0, data.len(), ',')
+    let tail = if comma == data.len() { "" } else { data[comma + 1..data.len()].clone() }
+    Cut { head: data[0..comma].clone(), tail }
+}
+
+/// What follows the last comma: a monitor, after a workspace name that may have commas itself.
+priv fn last(data: str) -> str {
+    match std.bytes.rfind_byte(data, ',') { .Some(comma) => data[comma + 1..data.len()].clone(), .None => data.clone() }
+}
+
+/// A window's address, with or without `0x`. `.None` for anything else, or 0.
+priv fn address_of(text: str) -> Option<u64> {
+    let digits: view str = if text.starts_with("0x") { text[2..text.len()] } else { text[0..text.len()] }
+    if digits.is_empty() || digits.len() > 16 { return .None }
+    let at: u64 = 0
+    let n = std.bytes.parse_u64(digits, 16, mut at) ?? 0
+    if at != digits.len() || n == 0 { .None } else { .Some(n) }
+}

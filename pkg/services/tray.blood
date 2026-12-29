@@ -1,0 +1,264 @@
+/// The system tray: StatusNotifierWatcher when nobody else is, and always a StatusNotifierHost.
+namespace services
+
+priv const WATCHER: str = "org.kde.StatusNotifierWatcher"
+priv const WATCHER_PATH: str = "/StatusNotifierWatcher"
+priv const ITEM: str = "org.kde.StatusNotifierItem"
+priv const INTROSPECTABLE: str = "org.freedesktop.DBus.Introspectable"
+priv const WATCHER_XML: str = r#"<node><interface name="org.kde.StatusNotifierWatcher"><method name="RegisterStatusNotifierItem"><arg type="s"/></method><method name="RegisterStatusNotifierHost"><arg type="s"/></method><property name="RegisteredStatusNotifierItems" type="as" access="read"/><property name="IsStatusNotifierHostRegistered" type="b" access="read"/><property name="ProtocolVersion" type="i" access="read"/><signal name="StatusNotifierItemRegistered"><arg type="s"/></signal><signal name="StatusNotifierItemUnregistered"><arg type="s"/></signal><signal name="StatusNotifierHostRegistered"/></interface></node>"#
+
+@derive(Copy, Eq, Show)
+pub enum ItemStatus { Passive, Active, NeedsAttention }
+
+/// An icon by name, or drawn by the app in one or more sizes.
+@derive(Eq, Show)
+pub struct Icon { pub name: str = "", pub sizes: Vec<Pixels> = [] }
+
+pub fn Icon.is_empty(i: Icon) -> bool { i.name == "" && i.sizes.is_empty() }
+
+@derive(Eq, Show)
+pub struct TrayItem {
+    /// Bus name and object path in one: the item's identity in every call below.
+    pub address: str
+    /// False until the app described itself; not worth drawing before.
+    pub ready: bool = false
+    pub id: str = ""
+    pub title: str = ""
+    pub status: ItemStatus = .Active
+    pub icon: Icon = .{}
+    pub attention: Icon = .{}
+    pub overlay: Icon = .{}
+    /// Where to look for the named icons before the icon theme, `""` for nowhere.
+    pub theme_path: str = ""
+    /// A left click should open the menu, there is nothing to activate.
+    pub only_menu: bool = false
+    priv menu_path: str = ""
+    priv dest: str
+    priv path: str
+    /// The unique name behind `dest`, known from its first answer.
+    priv owner: str = ""
+    /// The property request we wait for.
+    priv loading: u32 = 0
+    /// It changed again while we were loading.
+    priv stale: bool = false
+}
+
+/// What to draw: the attention icon while the app wants attention and has one.
+pub fn TrayItem.shown(i: TrayItem) -> view Icon from { i } {
+    if i.status is .NeedsAttention && !i.attention.is_empty() { i.attention } else { i.icon }
+}
+
+/// Qt apps without a menu say `/NO_DBUSMENU`.
+pub fn TrayItem.has_menu(i: TrayItem) -> bool { i.menu_path != "" && i.menu_path != "/NO_DBUSMENU" }
+
+/// Mandra leaves Spotify's icon out: the bar already has a player.
+pub fn TrayItem.hidden(i: TrayItem) -> bool { !i.ready || i.icon.name.contains("spotify-linux-32") }
+
+pub struct Tray {
+    /// In the order they came.
+    pub items: Vec<TrayItem>
+    /// The open menu.
+    pub menu: Option<Menu>
+    /// Whether apps register with us; otherwise another watcher tells us about them.
+    priv watching: bool
+    priv naming: u32
+    /// The request for another watcher's list.
+    priv listing: u32
+}
+
+pub fn Tray.new() -> Tray { Tray { items: [], menu: .None, watching: false, naming: 0, listing: 0 } }
+
+pub fn Tray.start(mut t: Tray, mut bus: Bus) {
+    bus.conn.add_match("type='signal',interface='$ITEM'")
+    bus.conn.add_match("type='signal',interface='$WATCHER'")
+    t.naming = bus.conn.request_name(WATCHER)
+}
+
+pub fn Tray.find(t: Tray, address: str) -> Option<view TrayItem> {
+    for i in 0..t.items.len() { if t.items[i].address == address { return .Some(t.items[i]) } }
+    .None
+}
+
+/// A left click at screen position `x`, `y`.
+pub fn Tray.activate(t: Tray, mut bus: Bus, address: str, x: i32, y: i32) {
+    t.tell(mut bus, address, "Activate", [.I32(x), .I32(y)])
+}
+
+/// A middle click.
+pub fn Tray.secondary_activate(t: Tray, mut bus: Bus, address: str, x: i32, y: i32) {
+    t.tell(mut bus, address, "SecondaryActivate", [.I32(x), .I32(y)])
+}
+
+/// Asks the app to draw its own menu, for items without `has_menu`.
+pub fn Tray.context_menu(t: Tray, mut bus: Bus, address: str, x: i32, y: i32) {
+    t.tell(mut bus, address, "ContextMenu", [.I32(x), .I32(y)])
+}
+
+pub fn Tray.scroll(t: Tray, mut bus: Bus, address: str, delta: i32, horizontal: bool) {
+    t.tell(mut bus, address, "Scroll", [.I32(delta), dbus.Value.str(if horizontal { "horizontal" } else { "vertical" })])
+}
+
+priv fn Tray.tell(t: Tray, mut bus: Bus, address: str, member: str, move args: Vec<dbus.Value>) {
+    if t.find(address) is .Some(item) { bus.conn.tell(item.dest, item.path, ITEM, member, args) }
+}
+
+/// Opens an item's menu, closing any other; it fills in with `MenuChanged`.
+pub fn Tray.open_menu(mut t: Tray, mut bus: Bus, address: str) {
+    t.close_menu(mut bus)
+    if t.find(address) is .Some(item) && item.has_menu() { t.menu = .Some(Menu.open(mut bus, item)) }
+}
+
+/// Lets the app fill submenu `id` of the open menu.
+pub fn Tray.open_submenu(mut t: Tray, mut bus: Bus, id: i64) {
+    if std.mem.take(mut t.menu) is .Some(menu) { menu.prepare(mut bus, id); t.menu = .Some(menu) }
+}
+
+/// A click on entry `id` of the open menu. Closing it is up to the caller.
+pub fn Tray.click(t: Tray, mut bus: Bus, id: i64) { if t.menu is .Some(menu) { menu.event(mut bus, id, "clicked") } }
+
+pub fn Tray.close_menu(mut t: Tray, mut bus: Bus) {
+    if std.mem.take(mut t.menu) is .Some(menu) {
+        menu.close(mut bus)
+        bus.raise(.MenuChanged)
+    }
+}
+
+/// Answers a call to the watcher; `false` when it isn't one.
+pub fn Tray.serve(mut t: Tray, mut bus: Bus, m: dbus.Message) -> bool {
+    if m.path != WATCHER_PATH { return false }
+    if m.is_call(WATCHER, "RegisterStatusNotifierItem") {
+        // Ayatana's library sends only a path, KDE's only a bus name
+        let given = m.str_at(0)
+        if !t.add(mut bus, if given.starts_with("/") { "${m.sender}$given" } else { given }) {
+            bus.conn.reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "not an item")
+            return true
+        }
+        bus.conn.reply(m, [])
+    } else if m.is_call(WATCHER, "RegisterStatusNotifierHost") {
+        bus.conn.reply(m, [])
+        bus.conn.signal(WATCHER_PATH, WATCHER, "StatusNotifierHostRegistered", [])
+    } else if m.is_call(dbus.PROPERTIES, "GetAll") {
+        bus.conn.reply(m, [t.properties()])
+    } else if m.is_call(dbus.PROPERTIES, "Get") && t.properties().get(m.str_at(1)) is .Some(v) {
+        bus.conn.reply(m, [dbus.Value.variant(v.to_owned())])
+    } else if m.is_call(INTROSPECTABLE, "Introspect") {
+        bus.conn.reply(m, [dbus.Value.str(WATCHER_XML)])
+    } else {
+        return false
+    }
+    true
+}
+
+/// We are a host, so there is always one.
+priv fn Tray.properties(t: Tray) -> dbus.Value {
+    dbus.Value.props([
+        ("RegisteredStatusNotifierItems", dbus.Value.strs([i.address.clone() for i in t.items]))
+        ("IsStatusNotifierHostRegistered", .Bool(true)), ("ProtocolVersion", .I32(0))
+    ])
+}
+
+/// Follows the item at `given`, a bus name with or without a path; `false` when it is neither.
+priv fn Tray.add(mut t: Tray, mut bus: Bus, given: str) -> bool {
+    let slash = given.find("/") ?? given.len()
+    let dest = given[..slash].clone()
+    let path = if slash == given.len() { "/StatusNotifierItem" } else { given[slash..].clone() }
+    if !dbus.is_bus_name(dest) || !dbus.is_path(path) { return false }
+    let item = TrayItem { address: "$dest$path", dest, path }
+    if t.find(item.address).is_some() { return true }
+    item.load(mut bus)
+    if t.watching { bus.conn.signal(WATCHER_PATH, WATCHER, "StatusNotifierItemRegistered", [dbus.Value.str(item.address)]) }
+    t.items.push(item)
+    true
+}
+
+priv fn Tray.remove(mut t: Tray, mut bus: Bus, address: str) {
+    let .Some(item) = t.find(address) else { return }
+    if item.ready { bus.raise(.TrayChanged) }
+    t.items.retain { i => i.address != address }
+    if t.menu is .Some(menu) && menu.item == address { t.close_menu(mut bus) }
+    if t.watching { bus.conn.signal(WATCHER_PATH, WATCHER, "StatusNotifierItemUnregistered", [dbus.Value.str(address)]) }
+}
+
+/// Becomes the watcher, or a host of the one that has the name.
+priv fn Tray.settle(mut t: Tray, mut bus: Bus, ours: bool) {
+    t.watching = ours
+    if ours {
+        bus.conn.signal(WATCHER_PATH, WATCHER, "StatusNotifierHostRegistered", [])
+        return
+    }
+    bus.conn.tell(WATCHER, WATCHER_PATH, WATCHER, "RegisterStatusNotifierHost", [dbus.Value.str(bus.conn.name)])
+    t.listing = bus.conn.call(WATCHER, WATCHER_PATH, dbus.PROPERTIES, "Get", [dbus.Value.str(WATCHER), dbus.Value.str("RegisteredStatusNotifierItems")])
+}
+
+pub fn Tray.handle(mut t: Tray, mut bus: Bus, m: dbus.Message) {
+    if std.mem.take(mut t.menu) is .Some(menu) { menu.handle(mut bus, m); t.menu = .Some(menu) }
+    if owner_change(m) is .Some((name, owner)) {
+        if name == WATCHER { if owner != "" { t.settle(mut bus, owner == bus.conn.name) }; return }
+        // an item lives as long as the name it registered with
+        let gone = [i.address.clone() for i in t.items if i.dest == name && (owner == "" || (i.owner != "" && owner != i.owner))]
+        for address in gone { t.remove(mut bus, address) }
+        return
+    }
+    if m.reply_to != 0 && m.reply_to == t.naming {
+        // 1: ours now, 4: already ours, 2: in line behind another watcher
+        if m.kind is .Reply { t.settle(mut bus, m.i64_at(0) == 1 || m.i64_at(0) == 4) }
+        return
+    }
+    if m.reply_to != 0 && m.reply_to == t.listing {
+        for address in answer(m).to_strs() { let _ = t.add(mut bus, address) }
+        return
+    }
+    if !t.watching && m.is_signal(WATCHER, "StatusNotifierItemRegistered") { let _ = t.add(mut bus, m.str_at(0)); return }
+    if !t.watching && m.is_signal(WATCHER, "StatusNotifierItemUnregistered") { t.remove(mut bus, m.str_at(0)); return }
+    let broken = ""
+    for item in mut t.items {
+        if m.reply_to != 0 && m.reply_to == item.loading {
+            if m.kind is .Error && !item.ready { broken = item.address.clone(); break }
+            item.loaded(mut bus, m)
+            break
+        }
+        // NewIcon, NewStatus and the rest: rare enough to simply ask for everything again
+        if m.kind is .Signal && m.iface == ITEM && m.sender == item.owner && m.path == item.path { item.load(mut bus) }
+    }
+    if broken != "" { t.remove(mut bus, broken) }
+}
+
+priv fn TrayItem.load(mut i: TrayItem, mut bus: Bus) {
+    i.stale = i.loading != 0
+    if !i.stale { i.loading = bus.conn.get_all(i.dest, i.path, ITEM) }
+}
+
+priv fn TrayItem.loaded(mut i: TrayItem, mut bus: Bus, m: dbus.Message) {
+    i.loading = 0
+    if m.kind is .Reply {
+        let before = i.clone()
+        i.describe(answer(m))
+        i.owner = m.sender.clone()
+        i.ready = true
+        if before != i { bus.raise(.TrayChanged) }
+    }
+    if i.stale { i.load(mut bus) }
+}
+
+priv fn TrayItem.describe(mut i: TrayItem, props: dbus.Value) {
+    i.id = props.get_str("Id")
+    i.title = props.get_str("Title")
+    i.status = match props.get_str("Status") { "Passive" => .Passive, "NeedsAttention" => .NeedsAttention, _ => .Active }
+    i.icon = read_icon(props, "IconName", "IconPixmap")
+    i.attention = read_icon(props, "AttentionIconName", "AttentionIconPixmap")
+    i.overlay = read_icon(props, "OverlayIconName", "OverlayIconPixmap")
+    i.theme_path = props.get_str("IconThemePath")
+    i.only_menu = props.get_bool("ItemIsMenu")
+    i.menu_path = props.get_str("Menu")
+    if !dbus.is_path(i.menu_path) { i.menu_path = "" }
+}
+
+priv fn read_icon(props: dbus.Value, name: str, sizes: str) -> Icon {
+    let icon = Icon { name: props.get_str(name) }
+    if props.get(sizes) is .Some(v) {
+        for i in 0..v.len() {
+            if v.at(i) is .Some(one) && Pixels.from_argb(one) is .Some(p) { icon.sizes.push(p) }
+        }
+    }
+    icon
+}

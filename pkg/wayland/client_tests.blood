@@ -1,0 +1,460 @@
+namespace wayland
+
+test "the handshake ends in Ready with the outputs known" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = Client.new("C")
+        talk(mut f, mut c)
+        let id = c.outputs[0].id
+        assert drain(mut c) == [Event.OutputAdded(id), .Ready]
+        let .Some(o) = c.output(id) else { assert false; return }
+        assert o.name == "DP-2" && o.width == 1920 && o.height == 1080 && o.refresh == 144000
+        assert c.next_deadline() == .None
+    }
+}
+
+test "a compositor without a layer shell is refused with its name" {
+let f = fake()
+        f.offers = 4
+        let c = Client.new("C")
+        serve(mut f, mut c)
+        c.receive(f.out, [], 0)
+        assert (c.failed.clone() ?? "").contains("zwlr_layer_shell_v1")
+}
+
+test "an output can come and go, and never gets its old id back" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let first = c.outputs[0].id
+        event(mut f, f.registry, 1, [2])
+        event_text(mut f, f.registry, 0, [40], "wl_output", [4])
+        talk(mut f, mut c)
+        let second = c.outputs[0].id
+        assert drain(mut c) == [Event.OutputRemoved(first), .OutputAdded(second)]
+        assert first != second && c.output(first).is_none()
+        event(mut f, newest(f, .Output), 3, [2])
+        event(mut f, newest(f, .Output), 2, [])
+        talk(mut f, mut c)
+        assert drain(mut c) == [Event.OutputChanged(second)]
+        assert c.outputs[0].scale == 2
+    }
+}
+
+priv const BAR: LayerStyle = LayerStyle {
+    layer: .Bottom, anchors: Anchors { top: true, bottom: true, left: true }, width: 48, exclusive_zone: 48
+}
+
+/// A layer surface that was configured, with nothing left to say on either side.
+priv fn mapped(mut f: Fake, mut c: Client, style: LayerStyle, width: u32, height: u32) -> SurfaceId needs { std.test.Asserts, Xkb, sys.Host } {
+    let id = c.layer_surface(.None, "test", style)
+    talk(mut f, mut c)
+    event(mut f, newest(f, .LayerSurface), 0, [7, width, height])
+    talk(mut f, mut c)
+    assert drain(mut c) == [Event.Configure { surface: id, width, height, scale: 120 }]
+    let _ = log(mut f)
+    id
+}
+
+test "a layer surface sends its style, then acknowledges its size" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = c.layer_surface(.Some(c.outputs[0].id), "angerspren:bar", BAR)
+        talk(mut f, mut c)
+        let shell = newest(f, .LayerSurface)
+        let surface = newest(f, .Surface)
+        let output = newest(f, .Output)
+        assert log(mut f)[3..] == [
+            "LayerShell.get_layer_surface $shell $surface $output 1 'angerspren:bar'"
+            "LayerSurface.set_anchor 7", "LayerSurface.set_size 48 0", "LayerSurface.set_margin 0 0 0 0"
+            "LayerSurface.set_exclusive_zone 48", "LayerSurface.set_keyboard_interactivity 0", "Surface.commit"
+        ]
+        event(mut f, shell, 0, [77, 48, 1080])
+        event(mut f, newest(f, .Fractional), 0, [180])
+        talk(mut f, mut c)
+        assert log(mut f) == ["LayerSurface.ack_configure 77"]
+        assert drain(mut c) == [
+            Event.Configure { surface: id, width: 48, height: 1080, scale: 120 }
+            .Configure { surface: id, width: 48, height: 1080, scale: 180 }
+        ]
+        assert physical(48, 180) == 72 && physical(1, 180) == 2
+    }
+}
+
+test "changing a style sends only what differs, in one commit" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let closed = LayerStyle { layer: .Background, anchors: Anchors { top: true, bottom: true, left: true, right: true }, exclusive_zone: -1 }
+        let id = mapped(mut f, mut c, closed, 1920, 1080)
+        c.set_input_region(id, .Nothing)
+        talk(mut f, mut c)
+        let r = log(mut f)
+        assert r.len() == 4 && r[1].starts_with("Surface.set_input_region ") && r[2] == "Region.destroy" && r[3] == "Surface.commit"
+        c.set_style(id, LayerStyle { layer: .Overlay, keyboard: .Exclusive, ..closed })
+        c.set_input_region(id, .Everything)
+        talk(mut f, mut c)
+        assert log(mut f) == [
+            "LayerSurface.set_keyboard_interactivity 1", "LayerSurface.set_layer 3", "Surface.set_input_region 0", "Surface.commit"
+        ]
+        c.set_style(id, LayerStyle { layer: .Overlay, keyboard: .Exclusive, ..closed })
+        c.set_input_region(id, .Everything)
+        talk(mut f, mut c)
+        assert log(mut f) == []
+    }
+}
+
+test "a frame is asked for once until it comes" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 48, 1080)
+        c.request_frame(id)
+        c.request_frame(id)
+        talk(mut f, mut c)
+        let callback = newest(f, .Callback)
+        assert log(mut f) == ["Surface.frame $callback", "Surface.commit"]
+        finish_callback(mut f, callback, 1234)
+        talk(mut f, mut c)
+        assert drain(mut c) == [Event.Frame { surface: id, time: 1234 }]
+        c.request_frame(id)
+        talk(mut f, mut c)
+        assert newest(f, .Callback) == callback
+    }
+}
+
+test "pixels are attached, damaged and committed together" {
+    provide { sys.Host, Xkb, Pixels } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = c.layer_surface(.None, "test", BAR)
+        assert !c.present(id, [1u32; 4], 2, 2, [])?
+        talk(mut f, mut c)
+        event(mut f, newest(f, .LayerSurface), 0, [7, 2, 2])
+        talk(mut f, mut c)
+        let _ = log(mut f)
+        assert c.present(id, [1u32, 2, 3, 4], 2, 2, [])?
+        let fd = c.tx_fds[0]
+        talk(mut f, mut c)
+        let buffer = newest(f, .Buffer)
+        assert log(mut f)[1..] == [
+            "ShmPool.create_buffer $buffer 0 2 2 8 0", "Surface.attach $buffer 0 0"
+            "Viewport.set_destination 2 2", "Surface.damage_buffer 0 0 2 2", "Surface.commit"
+        ]
+        assert sys.read_all_at(fd, 64)? == b"\x01\0\0\0\x02\0\0\0\x03\0\0\0\x04\0\0\0"
+        // nothing changed: nothing is sent
+        assert c.present(id, [1u32, 2, 3, 4], 2, 2, [])?
+        talk(mut f, mut c)
+        assert log(mut f) == []
+        // the first buffer is still held, so this goes to another, which needs every pixel
+        assert c.present(id, [1u32, 9, 3, 4], 2, 2, [Rect { x: 1, y: 0, w: 1, h: 1 }])?
+        let other = c.tx_fds[0]
+        talk(mut f, mut c)
+        assert other != fd && sys.read_all_at(other, 64)? == b"\x01\0\0\0\x09\0\0\0\x03\0\0\0\x04\0\0\0"
+        assert log(mut f)[4] == "Surface.damage_buffer 1 0 1 1"
+        // once released, the first one catches up with only what it missed
+        event(mut f, buffer, 0, [])
+        talk(mut f, mut c)
+        assert c.present(id, [1u32, 9, 3, 8], 2, 2, [Rect { x: 1, y: 1, w: 1, h: 1 }])?
+        assert c.tx_fds.is_empty()
+        assert sys.read_all_at(fd, 64)? == b"\x01\0\0\0\x09\0\0\0\x03\0\0\0\x08\0\0\0"
+    }
+}
+
+test "when every buffer is held the frame waits for BufferReady" {
+    provide { sys.Host, Xkb, Pixels } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 1, 1)
+        for i in 0u32..3 { assert c.present(id, [i], 1, 1, [Rect { x: 0, y: 0, w: 1, h: 1 }])?; talk(mut f, mut c) }
+        assert !c.present(id, [9u32], 1, 1, [Rect { x: 0, y: 0, w: 1, h: 1 }])?
+        event(mut f, newest(f, .Buffer), 0, [])
+        talk(mut f, mut c)
+        assert drain(mut c) == [Event.BufferReady { surface: id }]
+        assert c.present(id, [9u32], 1, 1, [])?
+    }
+}
+
+test "a resting surface keeps only the buffer with its picture, which can be read back" {
+    provide { sys.Host, Xkb, Pixels } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 2, 1)
+        assert c.shown_pixels(id) is .None
+        assert c.present(id, [1u32, 1], 2, 1, [])?
+        talk(mut f, mut c)
+        let first = newest(f, .Buffer)
+        assert c.present(id, [2u32, 3], 2, 1, [Rect { x: 0, y: 0, w: 2, h: 1 }])?
+        talk(mut f, mut c)
+        c.rest(id)
+        assert c.fds_to_close.is_empty()
+        event(mut f, first, 0, [])
+        event(mut f, newest(f, .Buffer), 0, [])
+        talk(mut f, mut c)
+        assert c.fds_to_close.len() == 1 && c.surfaces[0].pool.slots.len() == 1
+        assert c.shown_pixels(id) == .Some(([2u32, 3], 2, 1))
+        assert c.present(id, [4u32, 3], 2, 1, [Rect { x: 0, y: 0, w: 1, h: 1 }])?
+        assert c.shown_pixels(id) == .Some(([4u32, 3], 2, 1))
+    }
+}
+
+test "clearing and unmapping give the memory back" {
+    provide { sys.Host, Xkb, Pixels } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 64, 64)
+        let pixels = Vec.filled(4096, 5u32)
+        assert c.present(id, pixels, 64, 64, [])?
+        talk(mut f, mut c)
+        c.clear(id)?
+        talk(mut f, mut c)
+        assert c.fds_to_close.len() == 2 && c.surfaces[0].pool.slots.is_empty()
+        let blank = newest(f, .Buffer)
+        assert log(mut f).contains("Surface.attach $blank 0 0")
+        c.clear(id)?
+        talk(mut f, mut c)
+        assert log(mut f) == []
+        // the shared pixel is all that is left
+        assert f.kinds.filter({ k => k == Kind.Buffer }).len() == 1
+        assert c.present(id, pixels, 64, 64, [])?
+        talk(mut f, mut c)
+        let _ = log(mut f)
+        c.unmap(id)
+        c.map(id)
+        talk(mut f, mut c)
+        let r = log(mut f)
+        assert r[0] == "Surface.attach 0 0 0" && r[r.len() - 1] == "Surface.commit"
+        assert r.filter({ line => line == "Surface.commit" }).len() == 2
+        assert !c.present(id, pixels, 64, 64, [])?
+        // mapped again, it needs a configure and then all of its pixels
+        event(mut f, newest(f, .LayerSurface), 0, [8, 64, 64])
+        talk(mut f, mut c)
+        assert drain(mut c) == [Event.Configure { surface: id, width: 64, height: 64, scale: 120 }]
+        assert c.present(id, pixels, 64, 64, [])?
+        talk(mut f, mut c)
+        assert log(mut f).contains("Surface.damage_buffer 0 0 64 64")
+    }
+}
+
+test "a shrinking surface moves to smaller memory" {
+    provide { sys.Host, Xkb, Pixels } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 64, 64)
+        let pixels = Vec.filled(4096, 5u32)
+        assert c.present(id, pixels, 64, 64, [])?
+        // replaced before it was ever committed, so it is still ours
+        assert c.present(id, pixels[..3840], 60, 64, [])?
+        assert c.surfaces[0].pool.slots.len() == 1 && c.surfaces[0].pool.slots[0].capacity == 16384
+        assert c.present(id, pixels[..100], 10, 10, [])?
+        assert c.surfaces[0].pool.slots.len() == 1 && c.surfaces[0].pool.slots[0].capacity == 400
+        talk(mut f, mut c)
+    }
+}
+
+test "destroying a surface destroys its popups first and silences late events" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let bar = mapped(mut f, mut c, BAR, 48, 1080)
+        let at = Rect { x: 40, y: 10, w: 8, h: 20 }
+        let .Some(menu) = c.popup(bar, PopupOptions { at, anchor: .Right, gravity: .Right, width: 200, height: 300 }) else { assert false; return }
+        talk(mut f, mut c)
+        let made = log(mut f)
+        assert made.contains("Positioner.set_anchor_rect 40 10 8 20") && made.contains("LayerSurface.get_popup ${newest(f, .Popup)}")
+        event(mut f, newest(f, .Popup), 0, [48, 10, 200, 300])
+        event(mut f, newest(f, .XdgSurface), 0, [5])
+        talk(mut f, mut c)
+        assert drain(mut c) == [Event.Configure { surface: menu, width: 200, height: 300, scale: 120 }]
+        let .Some(child) = c.popup(menu, PopupOptions { at, width: 50, height: 50 }) else { assert false; return }
+        talk(mut f, mut c)
+        let popup = newest(f, .Popup)
+        let _ = log(mut f)
+        event(mut f, popup, 1, [])
+        c.destroy(bar)
+        // the dismissal crosses our requests
+        c.receive(f.out, [], 0)
+        f.out.clear()
+        assert drain(mut c) == []
+        talk(mut f, mut c)
+        let gone = log(mut f)
+        assert gone[0] == "Popup.destroy" && gone[1] == "XdgSurface.destroy"
+        assert gone.find_index({ l => l == "LayerSurface.destroy" }) == .Some(10)
+        assert c.surfaces.is_empty() && c.popup(child, PopupOptions { at, width: 1, height: 1 }).is_none()
+        for kind in [Kind.Surface, .Popup, .XdgSurface, .Viewport, .Fractional, .LayerSurface] { assert newest(f, kind) == 0 }
+    }
+}
+
+test "the pointer reports positions, buttons and its cursor" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 48, 1080)
+        c.set_cursor(id, .Pointer)
+        let p = newest(f, .Pointer)
+        event(mut f, p, 0, [31, newest(f, .Surface), 10 * 256 + 128, 20 * 256])
+        event(mut f, p, 5, [])
+        event(mut f, newest(f, .Keyboard), 4, [1, 1 | 64, 0, 2, 0])
+        event(mut f, p, 3, [32, 5, BUTTON_LEFT, 1])
+        event(mut f, p, 1, [33, newest(f, .Surface)])
+        // after leaving, a stray motion belongs to nobody
+        event(mut f, p, 2, [6, 0, 0])
+        talk(mut f, mut c)
+        assert log(mut f) == ["CursorDevice.set_shape 31 4"]
+        assert drain(mut c) == [
+            Event.PointerEnter { surface: id, x: 10.5, y: 20.0 }
+            .Button { surface: id, x: 10.5, y: 20.0, button: BUTTON_LEFT, pressed: true, mods: Mods { shift: true, logo: true } }
+            .PointerLeave { surface: id }
+        ]
+    }
+}
+
+test "wheels count notches and touchpads keep what is less than one step" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 48, 1080)
+        let p = newest(f, .Pointer)
+        event(mut f, p, 0, [31, newest(f, .Surface), 0, 0])
+        // a high resolution wheel: a quarter of a notch, with its motion
+        for word in [(9u32, 30u32), (4, 960)] {
+            if word.0 == 9 { event(mut f, p, 9, [0, word.1]) } else { event(mut f, p, 4, [1, 0, word.1]) }
+        }
+        event(mut f, p, 5, [])
+        // an old wheel, one notch to the left
+        event(mut f, p, 8, [1, std.u32.MAX])
+        event(mut f, p, 5, [])
+        // a touchpad moving a sixteenth of a pixel, half a step, twice
+        for _ in 0..2 { event(mut f, p, 4, [2, 0, 16]); event(mut f, p, 5, []) }
+        talk(mut f, mut c)
+        assert drain(mut c)[1..] == [
+            Event.Wheel { surface: id, dx: 0, dy: 30, precise: false }
+            .Wheel { surface: id, dx: -120, dy: 0, precise: false }
+            .Wheel { surface: id, dx: 0, dy: 1, precise: true }
+        ]
+    }
+}
+
+test "dragging out sends the data and cleans up after itself" {
+    provide { sys.Host, Xkb, Pixels } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 48, 1080)
+        assert !c.start_drag(id, ["text/uri-list"], .None)
+        event(mut f, newest(f, .Pointer), 0, [31, newest(f, .Surface), 0, 0])
+        event(mut f, newest(f, .Pointer), 3, [32, 5, BUTTON_LEFT, 1])
+        talk(mut f, mut c)
+        let _ = log(mut f)
+        let origin = newest(f, .Surface)
+        let icon = c.drag_icon(64, 64, 32, 32)
+        assert c.present(icon, [0u32; 4096], 64, 64, [])?
+        assert c.start_drag(id, ["text/uri-list"], .Some(icon)) && !c.start_drag(id, ["text/plain"], .None)
+        talk(mut f, mut c)
+        let source = newest(f, .DataSource)
+        let r = log(mut f)
+        // hyprland only keeps an offset that comes after the attach
+        let moved = r.find_index({ l => l == "Surface.offset -32 -32" }) ?? 0
+        let attached = r.find_index({ l => l.starts_with("Surface.attach ") }) ?? 99
+        assert attached < moved && r[moved + 1] == "Surface.commit"
+        assert r.contains("DataSource.offer 'text/uri-list'")
+        assert r.contains("DataDevice.start_drag $source $origin ${newest(f, .Surface)} 32")
+        let _ = drain(mut c)
+        f.fds = [900]
+        event_text(mut f, source, 1, [], "text/uri-list", [])
+        event(mut f, source, 3, [])
+        event(mut f, source, 4, [])
+        talk(mut f, mut c)
+        assert drain(mut c) == [Event.DragSend { mime: "text/uri-list", fd: 900 }, .DragDropped, .DragFinished]
+        assert newest(f, .DataSource) == 0 && newest(f, .Surface) == origin
+    }
+}
+
+test "something dragged over a surface is seen, never accepted" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 48, 1080)
+        let device = newest(f, .DataDevice)
+        event(mut f, device, 0, [SERVER_IDS])
+        event_text(mut f, SERVER_IDS, 0, [], "text/plain", [])
+        event(mut f, device, 1, [1, newest(f, .Surface), 256, 512, SERVER_IDS])
+        event(mut f, device, 3, [9, 512, 512])
+        event(mut f, device, 2, [])
+        // the clipboard, using the same id again
+        event(mut f, device, 0, [SERVER_IDS])
+        event(mut f, device, 5, [SERVER_IDS])
+        talk(mut f, mut c)
+        assert drain(mut c) == [
+            Event.DragEnter { surface: id, x: 1.0, y: 2.0 }, .DragMove { surface: id, x: 2.0, y: 2.0 }, .DragLeave { surface: id }
+        ]
+        assert log(mut f) == ["DataOffer.destroy", "DataOffer.destroy"]
+    }
+}
+
+test "global shortcuts register once the compositor offers them, and tell press from release" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = Client.new("C")
+        assert c.register_shortcut("angerspren", "menu", "open the menu") == 0
+        talk(mut f, mut c)
+        assert c.register_shortcut("angerspren", "bar", "toggle the bar") == 1
+        talk(mut f, mut c)
+        let _ = drain(mut c)
+        let bar = newest(f, .Shortcut)
+        assert log(mut f).contains("ShortcutManager.register_shortcut $bar 'bar' 'angerspren' 'toggle the bar' ''")
+        event(mut f, bar, 0, [0, 1, 2])
+        event(mut f, bar, 1, [0, 1, 3])
+        talk(mut f, mut c)
+        assert drain(mut c) == [Event.Shortcut { index: 1, pressed: true }, .Shortcut { index: 1, pressed: false }]
+    }
+}
+
+test "a protocol error, a bad header and a missing descriptor end the connection" {
+    let broken: [Vec<u8>; 4] = [
+        b"\x01\0\0\0\0\0\x18\0\x01\0\0\0\x02\0\0\0\x03\0\0\0no\0\0"
+        b"\x01\0\0\0\x01\0\x07\0\x01\0\0\0"
+        b"\x01\0\0\0\x01\0\x08\0"
+        b"\x01\0\0\0\x09\0\x08\0"
+    ]
+    let whys = ["Display error 2: no", "malformed message header", "malformed event 1", "unknown event 9"]
+    for i in 0..4 {
+        let c = Client.new("C")
+        c.receive(broken[i], [55], 0)
+        assert (c.failed.clone() ?? "").contains(whys[i])
+        // descriptors are handed back even then, and later ones too
+        c.receive([], [56], 0)
+        assert c.fds_to_close == [55, 56]
+    }
+}
+
+test "a descriptor sent to a destroyed object is closed" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let keyboard = newest(f, .Keyboard)
+        event(mut f, newest(f, .Seat), 0, [1])
+        event(mut f, keyboard, 0, [1, 100])
+        c.receive(f.out, [70, 71], 0)
+        assert c.failed == .None && c.fds_to_close == [70]
+    }
+}
+
+test "a frame asked for before an unmap doesn't block the next one" {
+    provide { sys.Host, Xkb } {
+        let f = fake()
+        let c = ready(mut f)
+        let id = mapped(mut f, mut c, BAR, 48, 1080)
+        c.request_frame(id)
+        c.unmap(id)
+        c.map(id)
+        c.request_frame(id)
+        talk(mut f, mut c)
+        let second = newest(f, .Callback)
+        let frames = log(mut f).filter { l => l.starts_with("Surface.frame ") }
+        assert frames.len() == 2 && frames[1] == "Surface.frame $second"
+        finish_callback(mut f, second, 5)
+        talk(mut f, mut c)
+        assert drain(mut c) == [Event.Frame { surface: id, time: 5 }]
+    }
+}

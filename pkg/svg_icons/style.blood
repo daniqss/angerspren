@@ -1,0 +1,136 @@
+/// Reading property values, and the ones children inherit.
+namespace svg_icons
+
+@derive(Copy)
+priv enum Source {
+    None
+    Color { color: svg.Rgba8 }
+    Current
+    /// A gradient's node, and what to use when it isn't one.
+    Server { node: u64 }
+}
+
+/// Inherited properties.
+priv struct Style {
+    fill: Source = .Color(svg.Rgba8 { r: 0, g: 0, b: 0, a: 255 })
+    stroke: Source = .None
+    color: svg.Rgba8 = svg.Rgba8 { r: 0, g: 0, b: 0, a: 255 }
+    fill_opacity: f64 = 1.0
+    stroke_opacity: f64 = 1.0
+    width: f64 = 1.0
+    cap: svg.LineCap = .Butt
+    join: svg.LineJoin = .Miter
+    miter: f64 = 4.0
+    /// The node whose `stroke-dasharray` applies.
+    dash: Option<u64> = .None
+    dash_offset: f64 = 0.0
+    rule: svg.FillRule = .NonZero
+    clip_rule: svg.FillRule = .NonZero
+    visible: bool = true
+}
+
+priv fn inherit(d: Doc, node: u64, from: Style) -> Style {
+    let s = from.clone()
+    for p in d.nodes[node].props {
+        let v = p.value
+        match p.name {
+            "color" => { if color_of(v) is .Some(c) { s.color = c } }
+            "fill" => { s.fill = source(d, v, s.fill) }
+            "stroke" => { s.stroke = source(d, v, s.stroke) }
+            "fill-opacity" => { s.fill_opacity = fraction(v, s.fill_opacity) }
+            "stroke-opacity" => { s.stroke_opacity = fraction(v, s.stroke_opacity) }
+            "stroke-width" => { s.width = length(v, 100.0, s.width) }
+            "stroke-miterlimit" => { s.miter = length(v, 1.0, s.miter) }
+            "stroke-dashoffset" => { s.dash_offset = length(v, 100.0, s.dash_offset) }
+            "stroke-dasharray" => { if v != "inherit" { s.dash = if v == "none" { .None } else { .Some(node) } } }
+            "stroke-linecap" => {
+                s.cap = match v { "round" => .Round, "square" => .Square, "butt" => .Butt, _ => s.cap }
+            }
+            "stroke-linejoin" => {
+                s.join = match v { "round" => .Round, "bevel" => .Bevel, "miter" => .Miter, _ => s.join }
+            }
+            "fill-rule" => { s.rule = rule_of(v, s.rule) }
+            "clip-rule" => { s.clip_rule = rule_of(v, s.clip_rule) }
+            "visibility" => { s.visible = v != "hidden" && v != "collapse" }
+            _ => {}
+        }
+    }
+    s
+}
+
+priv fn rule_of(v: str, now: svg.FillRule) -> svg.FillRule {
+    match v { "evenodd" => .EvenOdd, "nonzero" => .NonZero, _ => now }
+}
+
+priv fn color_of(v: str) -> Option<svg.Rgba8> { svg.parse_color(std.bytes.of_str(v), svg.Span { start: 0, end: v.len() }) }
+
+priv fn source(d: Doc, v: str, now: Source) -> Source {
+    if v == "none" { return .None }
+    if v.starts_with("url(") {
+        if link(d, v) is .Some(node) { return .Server(node) }
+        // what follows the reference stands in for one that's missing
+        let end = v.find(")") catch { NotFound => { return .None } }
+        return source(d, std.text.trim(v[end + 1..v.len()]), .None)
+    }
+    if v == "currentColor" || v == "currentcolor" { return .Current }
+    if color_of(v) is .Some(color) { .Color(color) } else { now }
+}
+
+/// The node `url(#id)`, `url("#id")` or `#id` names.
+priv fn link(d: Doc, v: str) -> Option<u64> {
+    let hash = v.find("#") catch { NotFound => { return .None } }
+    let end = hash + 1
+    while end < v.len() && v.byte(end) != ')' && v.byte(end) != '"' && v.byte(end) != 39 { end += 1 }
+    d.ids.lookup_str(v[hash + 1..end])
+}
+
+/// The number at the start of `s`, and where it ends.
+priv fn number_at(s: str, start: u64) -> Option<(f64, u64)> {
+    let i = start
+    let b: [u8] = s
+    let digits = false
+    while i < b.len() {
+        let c = b[i]
+        let sign = (c == '-' || c == '+') && (i == start || b[i - 1] == 'e' || b[i - 1] == 'E')
+        // "2em" is 2, "2e3" is 2000
+        let exponent = (c == 'e' || c == 'E') && digits && i + 1 < b.len() && (b[i + 1] == '-' || (b[i + 1] >= '0' && b[i + 1] <= '9'))
+        let digit = c >= '0' && c <= '9'
+        if digit { digits = true }
+        if !(digit || c == '.' || sign || exponent) { break }
+        i += 1
+    }
+    if !digits { return .None }
+    let v = std.num.parse_f64(s[start..i]) catch { std.Malformed { .. } => { return .None } }
+    if v.is_finite() { .Some((v, i)) } else { .None }
+}
+
+/// Every number in a list split by blanks and commas.
+priv fn numbers(s: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < s.len() && out.len() < 4096 {
+        if number_at(s, i) is .Some((v, end)) { out.push(v); i = end } else { i += 1 }
+    }
+    out
+}
+
+/// A length in user units; a percentage is one of `whole`.
+priv fn length(s: str, whole: f64, otherwise: f64) -> f64 {
+    let v = std.text.trim(s)
+    let .Some((n, end)) = number_at(v, 0) else { return otherwise }
+    match v[end..v.len()] {
+        "%" => n / 100.0 * whole
+        "pt" => n * 4.0 / 3.0
+        "pc" | "em" => n * 16.0
+        "mm" => n * 96.0 / 25.4
+        "cm" => n * 96.0 / 2.54
+        "in" => n * 96.0
+        _ => n
+    }
+}
+
+priv fn fraction(s: str, otherwise: f64) -> f64 { length(s, 1.0, otherwise).clamp(0.0, 1.0) }
+
+priv fn transform_of(v: str) -> svg.Transform {
+    svg.parse_transform(std.bytes.of_str(v), svg.Span { start: 0, end: v.len() })
+}

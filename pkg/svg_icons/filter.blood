@@ -1,0 +1,168 @@
+/// The filter primitives icons use, mostly for shadows. Colors are worked on as sRGB.
+namespace svg_icons
+
+/// Replaces the layer with what the `<filter>` makes of it.
+priv fn run_filter(mut r: Render, d: Doc, node: u64, tf: svg.Transform) {
+    let zoom = tf.max_scale()
+    let source = r.layer.clone()
+    let results: Map<str, Vec<u32>> = Map.new()
+    let last = source.clone()
+    for c in d.nodes[node].children {
+        if !charge(mut r) { break }
+        let a = input(prop(d, c, "in"), source, last, results)
+        let made: Vec<u32> = match d.nodes[c].tag {
+            "feGaussianBlur" => {
+                let v = numbers(prop(d, c, "stdDeviation"))
+                let sx = if v.len() > 0 { v[0] } else { 0.0 }
+                blur(a, r.w, r.h, sx * zoom, (if v.len() > 1 { v[1] } else { sx }) * zoom)
+            }
+            "feOffset" => {
+                let (x, y) = (get(d, c, "dx", 0.0, 0.0), get(d, c, "dy", 0.0, 0.0))
+                shifted(a, r.w, r.h, (x * tf.a + y * tf.c).round().to_i64(), (x * tf.b + y * tf.d).round().to_i64())
+            }
+            "feFlood" => {
+                let color = color_of(prop(d, c, "flood-color")) ?? svg.rgba_black()
+                Vec.filled<u32>(a.len(), solid(color, fraction(prop(d, c, "flood-opacity"), 1.0)))
+            }
+            "feColorMatrix" => recolored(a, prop(d, c, "type"), numbers(prop(d, c, "values")))
+            "feBlend" => {
+                let b = input(prop(d, c, "in2"), source, last, results)
+                let mode = prop(d, c, "mode")
+                for i in 0..a.len() { a[i] = blend(b[i], a[i], mode) }
+                a
+            }
+            "feComposite" => composite(d, c, a, input(prop(d, c, "in2"), source, last, results))
+            "feMerge" => {
+                let out = Vec.filled<u32>(source.len(), 0u32)
+                for m in d.nodes[c].children {
+                    let layer = input(prop(d, m, "in"), source, last, results)
+                    for i in 0..out.len() { out[i] = over(out[i], layer[i]) }
+                }
+                out
+            }
+            // descriptions and effects no icon needs leave things as they are
+            _ => { continue }
+        }
+        let name = prop(d, c, "result")
+        if !name.is_empty() { results.insert(name.to_owned(), made.clone()) }
+        last = move made
+    }
+    r.layer = move last
+}
+
+priv fn input(name: str, source: Vec<u32>, last: Vec<u32>, results: Map<str, Vec<u32>>) -> Vec<u32> {
+    match name {
+        "" => last.clone()
+        "SourceGraphic" => source.clone()
+        "SourceAlpha" => source.map({ p => p & 0xff00_0000 })
+        // icons are drawn on nothing
+        "BackgroundImage" | "BackgroundAlpha" => Vec.filled<u32>(source.len(), 0)
+        _ => results.lookup_str(name) ?? last.clone()
+    }
+}
+
+priv fn shifted(px: Vec<u32>, w: u64, h: u64, dx: i64, dy: i64) -> Vec<u32> {
+    let out = Vec.filled<u32>(px.len(), 0)
+    if dx.unsigned_abs() >= w || dy.unsigned_abs() >= h { return out }
+    for y in 0..h {
+        let from = y.to_i64() - dy
+        if from < 0 || from >= h.to_i64() { continue }
+        for x in 0..w {
+            let at = x.to_i64() - dx
+            if at >= 0 && at < w.to_i64() { out[y * w + x] = px[from.to_u64() * w + at.to_u64()] }
+        }
+    }
+    out
+}
+
+/// Three box blurs, which the SVG specification takes for a Gaussian.
+priv fn blur(px: Vec<u32>, w: u64, h: u64, sx: f64, sy: f64) -> Vec<u32> {
+    let out = px.clone()
+    let line: Vec<u32> = []
+    for (deviation, count, len, stride, next) in [(sx, h, w, 1u64, w), (sy, w, h, w, 1u64)] {
+        let size = (deviation.clamp(0.0, 500.0) * 1.8799712 + 0.5).to_u64()
+        if size < 2 { continue }
+        for i in 0..count {
+            for pass in 0..3 {
+                line.clear()
+                for j in 0..len { line.push(out[i * next + j * stride]) }
+                // an even box has no middle: one pass leans left, one right, the last is a pixel wider
+                let (before, span) = if size % 2 == 1 { (size / 2, size) } else if pass == 2 { (size / 2, size + 1) } else { (size / 2 - pass, size) }
+                box_line(line, before, span, mut out, i * next, stride)
+            }
+        }
+    }
+    out
+}
+
+/// Averages `span` pixels starting `before` ones back, for every pixel of `line`.
+priv fn box_line(line: [u32], before: u64, span: u64, mut out: Vec<u32>, start: u64, stride: u64) {
+    let sum = [0u64; 4]
+    // the window of pixel 0 ends just before this one
+    let ahead = span - before
+    for j in 0..std.num.min(ahead, line.len()) { add_to(mut sum, line[j]) }
+    for i in 0..line.len() {
+        let p: u32 = 0
+        for k in 0..4 { p |= ((sum[k] + span / 2) / span).to_u32() << (k * 8).to_u32() }
+        out[start + i * stride] = p
+        if i + ahead < line.len() { add_to(mut sum, line[i + ahead]) }
+        if i >= before { for k in 0..4 { sum[k] -= ((line[i - before] >> (k * 8).to_u32()) & 255).to_u64() } }
+    }
+}
+
+priv fn add_to(mut sum: [u64; 4], p: u32) { for k in 0..4 { sum[k] += ((p >> (k * 8).to_u32()) & 255).to_u64() } }
+
+priv fn recolored(px: Vec<u32>, kind: str, values: Vec<f64>) -> Vec<u32> {
+    let m: Vec<f64> = match kind {
+        "luminanceToAlpha" => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2125, 0.7154, 0.0721, 0.0, 0.0]
+        "saturate" => {
+            let s = if values.len() > 0 { values[0] } else { 1.0 }
+            let (r, g, b) = (0.213 * (1.0 - s), 0.715 * (1.0 - s), 0.072 * (1.0 - s))
+            [r + s, g, b, 0.0, 0.0, r, g + s, b, 0.0, 0.0, r, g, b + s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        }
+        _ => values.clone()
+    }
+    if m.len() != 20 || kind == "hueRotate" { return px.clone() }
+    px.map({ p =>
+        let a = channel(p, 24)
+        let k = if a > 0.0 { 1.0 / a } else { 0.0 }
+        let c = [channel(p, 16) * k, channel(p, 8) * k, channel(p, 0) * k, a]
+        let v = [0.0f64; 4]
+        for row in 0..4 {
+            v[row] = m[row * 5] * c[0] + m[row * 5 + 1] * c[1] + m[row * 5 + 2] * c[2] + m[row * 5 + 3] * c[3] + m[row * 5 + 4]
+        }
+        pack(v[0], v[1], v[2], v[3])
+    })
+}
+
+priv fn composite(d: Doc, node: u64, a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let op = prop(d, node, "operator")
+    let k = [get(d, node, "k1", 1.0, 0.0), get(d, node, "k2", 1.0, 0.0), get(d, node, "k3", 1.0, 0.0), get(d, node, "k4", 1.0, 0.0)]
+    let out: Vec<u32> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        let (s, t) = (a[i], b[i])
+        let (sa, ta) = (s >> 24, t >> 24)
+        out.push(match op {
+            "in" => scale(s, ta)
+            "out" => scale(s, 255 - ta)
+            "atop" => scale(s, ta) + scale(t, 255 - sa)
+            "xor" => scale(s, 255 - ta) + scale(t, 255 - sa)
+            "arithmetic" => arithmetic(s, t, k)
+            _ => over(t, s)
+        })
+    }
+    out
+}
+
+priv fn arithmetic(s: u32, t: u32, k: [f64; 4]) -> u32 {
+    let out: u32 = 0
+    // alpha first: colors can't exceed it
+    let most: f64 = 1.0
+    for shift in [24u32, 16, 8, 0] {
+        let (x, y) = (channel(s, shift), channel(t, shift))
+        let v = (k[0] * x * y + k[1] * x + k[2] * y + k[3]).clamp(0.0, most)
+        if shift == 24 { most = v }
+        out |= part(v) << shift
+    }
+    out
+}

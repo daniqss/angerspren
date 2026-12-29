@@ -1,0 +1,206 @@
+namespace shell
+
+priv const TRAY_ITEM: str = ":1.20/item"
+
+priv fn tray_bytes(move m: dbus.Message) -> std.bytes.Bytes {
+    if m.serial == 0 { m.serial = 99 }
+    if m.sender == "" { m.sender = dbus.BUS }
+    m.to_bytes()
+}
+
+/// What we sent since the last look.
+priv fn tray_sent(mut a: App) -> Vec<dbus.Message> {
+    let raw = a.session.bus.conn.tx.view_of().to_vec()
+    a.session.bus.conn.tx.clear()
+    let reader = dbus.Conn.new(0)
+    reader.receive(b"OK 00\r\n")
+    let begin: u64 = if std.bytes.starts_with(raw, b"BEGIN\r\n") { 7 } else { 0 }
+    reader.receive(raw[begin..])
+    let out: Vec<dbus.Message> = []
+    while reader.next_message() is .Some(m) { out.push(m) }
+    out
+}
+
+/// Answers the last call to `member`.
+priv fn tray_answer(mut a: App, calls: Vec<dbus.Message>, member: str, move body: Vec<dbus.Value>) needs { std.test.Asserts } {
+    let serial: u32 = 0
+    for m in calls { if m.member == member { serial = m.serial } }
+    assert serial != 0
+    a.session.receive(tray_bytes(.{ kind: .Reply, reply_to: serial, sender: ":1.20", body }))
+}
+
+/// Passes on what the services raised, as the host does.
+priv fn tray_settle(mut a: App, now: u64) { while a.session.next_event() is .Some(e) { a.service_event(move e, now) } }
+
+/// An app with one item in the tray, whose menu has a submenu and one of everything.
+priv fn tray_app() -> App needs { std.sys.Fs, std.test.Asserts } {
+    let a = bar_app()
+    a.session.receive(b"OK 00\r\n")
+    a.session.receive(tray_bytes(.{ kind: .Reply, reply_to: 1, body: [dbus.Value.str(":1.7")] }))
+    let _ = tray_sent(mut a)
+    a.session.receive(tray_bytes(.{
+        kind: .Call, sender: ":1.20", path: "/StatusNotifierWatcher", iface: "org.kde.StatusNotifierWatcher"
+        member: "RegisterStatusNotifierItem", body: [dbus.Value.str("/item")]
+    }))
+    let props = dbus.Value.props([("Id", dbus.Value.str("app")), ("IconName", dbus.Value.str("app")), ("Menu", dbus.Value.path("/Menu"))])
+    let calls = tray_sent(mut a)
+    tray_answer(mut a, calls, "GetAll", [props])
+    tray_settle(mut a, 0)
+    a
+}
+
+priv fn menu_node(id: i32, move props: Vec<(str, dbus.Value)>, move children: Vec<dbus.Value>) -> dbus.Value {
+    .Struct([.I32(id), dbus.Value.props(props), .Array { of: "v", items: [dbus.Value.variant(c.clone()) for c in children] }])
+}
+
+priv fn menu_label(id: i32, label: str) -> dbus.Value { menu_node(id, [("label", dbus.Value.str(label))], []) }
+
+priv fn load_menu(mut a: App) needs { std.test.Asserts } {
+    let calls = tray_sent(mut a)
+    tray_answer(mut a, calls, "AboutToShow", [.Bool(false)])
+    let calls = tray_sent(mut a)
+    tray_answer(mut a, calls, "GetLayout", [.U32(1), menu_node(0, [], [
+        menu_label(1, "Show"), menu_node(2, [("type", dbus.Value.str("separator"))], [])
+        menu_node(3, [("label", dbus.Value.str("Off")), ("enabled", .Bool(false))], [])
+        menu_node(4, [("label", dbus.Value.str("More")), ("children-display", dbus.Value.str("submenu"))], [menu_label(5, "Deep")])
+        menu_node(6, [("label", dbus.Value.str("Not here")), ("visible", .Bool(false))], [])
+    ])])
+    tray_settle(mut a, 0)
+}
+
+/// Clicks the only icon in the bar of `s`.
+priv fn click_icon(mut s: BarStage, mut a: App, button: ui.Button) needs { paint.Fonts, std.test.Asserts } {
+    let _ = bar_turn(mut s, mut a, 1000)
+    let (x, y) = bar_middle(s, "status/tray/icons")
+    bar_click(mut s, button, x, y, 1000)
+    let _ = bar_turn(mut s, mut a, 1000)
+    tray_settle(mut a, 1000)
+}
+
+/// Draws the open menu, and hands over what the pointer did.
+priv fn menu_turn(mut s: BarStage, mut a: App, now: u64) needs { paint.Fonts } {
+    let (w, h) = a.tray_size() ?? (0, 0)
+    let _ = s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, w.to_f32(), h.to_f32(), now) { mut v => draw_tray(mut v, a, mut s.art, 1.0) }
+    while s.scene.next_event() is .Some(e) { a.update(e.msg.clone(), e.info, now) }
+    tray_settle(mut a, now)
+}
+
+priv fn menu_events(calls: Vec<dbus.Message>) -> Vec<(i64, str)> { [(m.i64_at(0), m.str_at(1)) for m in calls if m.member == "Event"] }
+
+test "a left click activates an item, a right one opens its menu and closes it again" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, bar) = (tray_app(), bar_stage("two"))
+        click_icon(mut bar, mut a, .Left)
+        assert tray_sent(mut a).any { m => m.member == "Activate" }
+        assert a.tray.open.is_none()
+        click_icon(mut bar, mut a, .Right)
+        let .Some(tray) = bar.scene.rect("slide/bar/status/tray") else { assert false; return }
+        assert a.tray.open == .Some(TrayAnchor { item: TRAY_ITEM, monitor: "two", y: tray.y + 16.0 })
+        // there is nothing to show before the app answers
+        assert a.tray_size().is_none()
+        load_menu(mut a)
+        assert a.tray_size() == .Some((220, 12 + 3 * 30 + 9 + 3 * 2))
+        click_icon(mut bar, mut a, .Right)
+        assert a.tray.open.is_none() && a.tray_size().is_none()
+        assert menu_events(tray_sent(mut a)) == [(0i64, "closed")]
+    }
+}
+
+test "entries do what they say, submenus unfold in place" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, bar, s) = (tray_app(), bar_stage("one"), bar_stage("one"))
+        click_icon(mut bar, mut a, .Right)
+        load_menu(mut a)
+        menu_turn(mut s, mut a, 2000)
+        assert s.scene.rect("menu/entries/4") == .Some(paint.Rect { x: 6.0, y: 81.0, w: 208.0, h: 30.0 })
+        // the disabled entry takes no clicks
+        bar_click(mut s, .Left, 100.0, 60.0, 2000)
+        bar_click(mut s, .Left, 100.0, 90.0, 2000)
+        menu_turn(mut s, mut a, 2000)
+        assert menu_events(tray_sent(mut a)) == [(4i64, "opened")]
+        assert a.tray_size() == .Some((220, 117 + 32))
+        menu_turn(mut s, mut a, 2000)
+        assert s.scene.rect("menu/entries/5") == .Some(paint.Rect { x: 6.0, y: 113.0, w: 208.0, h: 30.0 })
+        bar_click(mut s, .Left, 100.0, 90.0, 3000)
+        menu_turn(mut s, mut a, 3000)
+        assert menu_events(tray_sent(mut a)) == [(4i64, "closed")] && a.tray_size() == .Some((220, 117))
+        bar_click(mut s, .Left, 100.0, 90.0, 4000)
+        menu_turn(mut s, mut a, 4000)
+        menu_turn(mut s, mut a, 4000)
+        bar_click(mut s, .Left, 100.0, 125.0, 4000)
+        menu_turn(mut s, mut a, 4000)
+        assert menu_events(tray_sent(mut a)) == [(4i64, "opened"), (5, "clicked"), (0, "closed")]
+        assert a.tray.open.is_none()
+    }
+}
+
+test "the menu closes a while after the pointer has left it, if it was ever there" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, bar, s) = (tray_app(), bar_stage("one"), bar_stage("one"))
+        click_icon(mut bar, mut a, .Right)
+        load_menu(mut a)
+        menu_turn(mut s, mut a, 2000)
+        assert a.next_deadline().is_none()
+        s.scene.pointer_move(50.0, 50.0)
+        menu_turn(mut s, mut a, 2100)
+        s.scene.pointer_leave()
+        menu_turn(mut s, mut a, 2200)
+        assert a.next_deadline() == .Some(2450)
+        s.scene.pointer_move(50.0, 50.0)
+        menu_turn(mut s, mut a, 2300)
+        a.tick(2500)
+        assert a.tray.open.is_some() && a.next_deadline().is_none()
+        s.scene.pointer_leave()
+        menu_turn(mut s, mut a, 3000)
+        a.tick(3249)
+        assert a.tray.open.is_some()
+        a.tick(3250)
+        assert a.tray.open.is_none() && a.tray_size().is_none()
+    }
+}
+
+test "the menu goes with its app" {
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, bar) = (tray_app(), bar_stage("one"))
+        click_icon(mut bar, mut a, .Right)
+        load_menu(mut a)
+        a.session.receive(tray_bytes(.{
+            kind: .Signal, path: dbus.BUS_PATH.clone(), iface: dbus.BUS.clone(), member: "NameOwnerChanged"
+            body: [dbus.Value.str(":1.20"), dbus.Value.str(":1.20"), dbus.Value.str("")]
+        }))
+        tray_settle(mut a, 0)
+        assert a.tray.open.is_none() && a.tray_size().is_none()
+    }
+}
+
+priv fn random_tray_entries(mut t: std.Tape, depth: u64) -> Vec<services.MenuItem> {
+    let out: Vec<services.MenuItem> = []
+    for _ in 0..t.pick(4) {
+        let e = services.MenuItem { id: t.pick(6).to_i64(), label: "x", visible: t.pick(5) > 0, separator: t.pick(4) == 0, submenu: true }
+        if depth > 0 { e.children = random_tray_entries(mut t, depth - 1) }
+        out.push(e)
+    }
+    out
+}
+
+test "the popup is as high as what is drawn in it, whatever the menu" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.MemFs, paint.Fonts } {
+        let (a, bar, s) = (tray_app(), bar_stage("one"), bar_stage("one"))
+        click_icon(mut bar, mut a, .Right)
+        load_menu(mut a)
+        if std.mem.take(mut a.session.tray.menu) is .Some(menu) {
+            menu.root.children = random_tray_entries(mut t, 3)
+            a.session.tray.menu = .Some(menu)
+        }
+        for id in 0..6i64 { if t.pick(2) == 0 { a.tray.unfolded.push(id) } }
+        let .Some((w, h)) = a.tray_size() else { return }
+        let size = s.scene.measure(mut s.engine, 1.0, w.to_f32(), 5000.0, 0) { mut v =>
+            v.col("", ui.Box { pad: ui.Insets.all(TRAY_PAD), gap: TRAY_GAP }) { mut v =>
+                let children = if a.session.tray.menu is .Some(menu) { menu.root.children.clone() } else { [] }
+                tray_entries(mut v, a, mut s.art, children, "", 1.0, 0)
+            }
+        }
+        assert size.1.min(TRAY_MOST_HEIGHT) == h.to_f32()
+    }
+}

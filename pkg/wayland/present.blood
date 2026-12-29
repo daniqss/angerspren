@@ -1,0 +1,146 @@
+/// Putting pixels on a surface through shared memory.
+namespace wayland
+
+/// Reads and writes that take pixels as they are, without going through bytes.
+pub extern service Pixels {
+    priv fn pwrite(fd: i32, @ptr pixels: [u32], bytes: u64, at: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    priv fn pread(fd: i32, @ptr mut pixels: [u32], bytes: u64, at: i64) -> i64 fails { std.os.Errno } = "pread"
+}
+
+/// Shows `pixels`, premultiplied ARGB rows of `width`, stretched over the whole surface: draw
+/// `physical` sizes for them to match the screen. `damage` is what changed since the previous call, in
+/// those pixels; a new size counts as all of it.
+///
+/// False when nothing could be attached. Draw again then on the `Configure` or `BufferReady`
+/// that follows; the damage is remembered.
+pub fn Client.present(mut c: Client, surface: SurfaceId, pixels: [u32], width: u32, height: u32, damage: [Rect]) -> bool
+needs { sys.Host, Pixels } fails { std.os.Errno }
+requires pixels.len() == width.to_u64() * height.to_u64() {
+    let .Some(i) = surface_index(c, surface.n) else { return false }
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return false }
+    pool_damage(mut c.surfaces[i].pool, width, height, damage)
+    c.surfaces[i].pool.resting = false
+    if !c.surfaces[i].configured { return false }
+    if c.surfaces[i].pool.unshown.is_empty() && c.surfaces[i].stretched == (c.surfaces[i].width, c.surfaces[i].height) { return true }
+    let .Some(at) = pool_pick(mut c.surfaces[i].pool) else { return false }
+    fit_slot(mut c, i, at, width, height)?
+    for r in c.surfaces[i].pool.slots[at].stale { write_rect(c.surfaces[i].pool.slots[at].fd, pixels, width, r)? }
+    let object = c.surfaces[i].object
+    attach(mut c, i, c.surfaces[i].pool.slots[at].buffer)
+    for r in c.surfaces[i].pool.unshown {
+        request(mut c.tx, object, SURFACE_DAMAGE_BUFFER, [r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()])
+    }
+    pool_attached(mut c.surfaces[i].pool, at)
+    c.surfaces[i].blank = false
+    true
+}
+
+/// Makes a surface fully transparent and frees its buffers, but keeps it mapped: one pixel
+/// stretched over it. Repeat it on a `Configure`; showing pixels again is just a `present`.
+pub fn Client.clear(mut c: Client, surface: SurfaceId) needs { sys.Host } fails { std.os.Errno } {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    let size = (c.surfaces[i].width, c.surfaces[i].height)
+    if !c.surfaces[i].configured || (c.surfaces[i].blank && c.surfaces[i].stretched == size) { return }
+    if c.blank == 0 {
+        let fd = sys.memfd("angerspren-blank", 4)?
+        let pool = make_pool(mut c, fd, 4)
+        c.blank = create(mut c, pool, POOL_CREATE_BUFFER, .Buffer, 0, [0, 1, 1, 4, 0])
+        retire(mut c, pool, POOL_DESTROY)
+        c.fds_to_close.push(fd)
+    }
+    attach(mut c, i, c.blank)
+    request(mut c.tx, c.surfaces[i].object, SURFACE_DAMAGE_BUFFER, [0, 0, 1, 1])
+    drop_buffers(mut c, i)
+    c.surfaces[i].blank = true
+}
+
+priv fn attach(mut c: Client, i: u64, buffer: u32) {
+    request(mut c.tx, c.surfaces[i].object, SURFACE_ATTACH, [buffer, 0, 0])
+    request(mut c.tx, c.surfaces[i].viewport, VIEWPORT_SET_DESTINATION, [c.surfaces[i].width, c.surfaces[i].height])
+    c.surfaces[i].stretched = (c.surfaces[i].width, c.surfaces[i].height)
+    c.surfaces[i].dirty = true
+}
+
+priv fn make_pool(mut c: Client, fd: i32, size: u32) -> u32 {
+    c.tx_fds.push(fd)
+    create(mut c, c.globals.shm, SHM_CREATE_POOL, .ShmPool, 0, [size])
+}
+
+/// Gives slot `at` a buffer of this size, in the memory it has when that is neither too small nor
+/// more than twice what it needs. The memory never shrinks in place: the compositor may be reading it.
+priv fn fit_slot(mut c: Client, i: u64, at: u64, width: u32, height: u32) needs { sys.Host } fails { std.os.Errno } {
+    let need = width.to_u64() * height.to_u64() * 4
+    let s = c.surfaces[i].pool.slots[at].clone()
+    if s.capacity < need || s.capacity / 2 > need {
+        free_slot(mut c, s)
+        s = Slot { stale: [Rect { x: 0, y: 0, w: width.to_i32(), h: height.to_i32() }] }
+        c.surfaces[i].pool.slots[at] = s.clone()
+        s.fd = sys.memfd("angerspren-pixels", need)?
+        s.capacity = need
+        s.pool = make_pool(mut c, s.fd, need.to_u32())
+    } else if s.width == width && s.height == height { return } else { retire(mut c, s.buffer, BUFFER_DESTROY) }
+    s.width = width
+    s.height = height
+    // format 0 is ARGB8888
+    s.buffer = create(mut c, s.pool, POOL_CREATE_BUFFER, .Buffer, c.surfaces[i].n, [0, width, height, width * 4, 0])
+    c.surfaces[i].pool.slots[at] = move s
+}
+
+/// Copies one rectangle. Rows are contiguous when it is as wide as the surface, and copying some
+/// extra pixels is cheaper than a system call per row when it is almost that wide.
+priv fn write_rect(fd: i32, pixels: [u32], stride: u32, r: Rect) needs { Pixels } fails { std.os.Errno } {
+    let row = stride.to_u64()
+    if r.w.to_u64() * 2 >= row {
+        return store_pixels(fd, pixels[r.y.to_u64() * row..(r.y + r.h).to_u64() * row], r.y.to_u64() * row)?
+    }
+    for y in r.y..r.y + r.h {
+        let from = y.to_u64() * row + r.x.to_u64()
+        store_pixels(fd, pixels[from..from + r.w.to_u64()], from)?
+    }
+}
+
+/// Writes `pixels` to a file, starting at pixel `at`.
+pub fn store_pixels(fd: i32, pixels: [u32], at: u64) needs { Pixels } fails { std.os.Errno } {
+    let done: u64 = 0
+    while done < pixels.len() {
+        // a short write may end inside a pixel, which is then written again
+        let whole = Pixels.pwrite(fd, pixels[done..], (pixels.len() - done) * 4, ((at + done) * 4).to_i64())?.to_u64() / 4
+        if whole == 0 { fail std.os.Errno { code: std.os.EIO } }
+        done += whole
+    }
+}
+
+/// Reads `count` pixels from a file, starting at pixel `at`. A file that ends before is an error.
+pub fn load_pixels(fd: i32, count: u64, at: u64) -> Vec<u32> needs { Pixels } fails { std.os.Errno } {
+    let out: Vec<u32> = Vec.filled(count, 0)
+    let done: u64 = 0
+    while done < count {
+        let rest = out.items.slice_mut(done, count)
+        let whole = Pixels.pread(fd, mut rest, (count - done) * 4, ((at + done) * 4).to_i64())?.to_u64() / 4
+        if whole == 0 { fail std.os.Errno { code: std.os.EIO } }
+        done += whole
+    }
+    out
+}
+
+/// What the surface shows, read back from its buffer, with its width and height: whoever presents
+/// pictures once doesn't have to keep them. `.None` before the first `present`.
+pub fn Client.shown_pixels(c: Client, surface: SurfaceId) -> Option<(Vec<u32>, u32, u32)> needs { Pixels } {
+    let p = c.surfaces[surface_index(c, surface.n)?].pool
+    let at = pool_newest(p)?
+    let pixels = (try load_pixels(p.slots[at].fd, p.width.to_u64() * p.height.to_u64(), 0)).ok()?
+    .Some((move pixels, p.width, p.height))
+}
+
+/// Nothing will be presented for a while: frees all buffers but the one with the newest picture, as
+/// soon as the compositor lets go of them. The next `present` ends it.
+pub fn Client.rest(mut c: Client, surface: SurfaceId) {
+    let .Some(i) = surface_index(c, surface.n) else { return }
+    c.surfaces[i].pool.resting = true
+    free_idle(mut c, i)
+}
+
+/// Frees what a resting surface doesn't need.
+priv fn free_idle(mut c: Client, i: u64) {
+    for s in pool_idle(mut c.surfaces[i].pool) { free_slot(mut c, s) }
+}

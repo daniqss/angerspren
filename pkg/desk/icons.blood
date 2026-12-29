@@ -1,0 +1,254 @@
+/// Icon themes: https://specifications.freedesktop.org/icon-theme-spec/latest, with Qt's fallback
+/// from `a-b-c` to `a-b`.
+namespace desk
+
+/// Every icon file of the user's theme and the themes it inherits, listed once so that finding an
+/// icon doesn't look at the disk.
+pub struct Icons {
+    /// in the order they're searched; the last one is for icons outside any theme
+    priv themes: u32 = 0
+    priv dirs: Vec<IconDir> = []
+    priv files: Vec<IconFile> = []
+    /// the first of a name's files, linked by `next` in theme order
+    priv first: Map<str, u32> = Map.new()
+    /// the last of them, to append while listing
+    priv last: Vec<u32> = []
+}
+
+/// One directory listed in a theme's `index.theme`.
+priv struct IconDir {
+    path: str
+    theme: u32
+    /// pixels at scale 1
+    size: u32 = 48
+    min: u32 = 48
+    max: u32 = 48
+    scale: u32 = 1
+    /// holds icons of apps or file types, whose names aren't cut at a dash: `text-x-java` isn't `text`
+    proper_names: bool = false
+}
+
+@derive(Copy)
+priv struct IconFile { dir: u32, svg: bool, next: u32 = NONE }
+
+priv const NONE: u32 = std.u32.MAX
+/// More than any icon, less than what could overflow.
+priv const MAX_SIZE: u32 = 4096
+/// Inheritance this long is a mistake in some theme.
+priv const MAX_THEMES: u64 = 32
+
+/// The name of the user's icon theme.
+pub fn Icons.theme_name(d: Dirs) -> str needs { std.sys.Env, std.sys.Fs } {
+    for variable in ["QS_ICON_THEME", "ANGERSPREN_ICON_THEME"] {
+        if std.sys.Env.var_non_empty(variable) is .Some(name) { return name }
+    }
+    for (file, key) in [("gtk-3.0/settings.ini", "gtk-icon-theme-name"), ("qt6ct/qt6ct.conf", "icon_theme")] {
+        for line in (read("${d.config}/$file") ?? "").lines_views() {
+            let eq = line.find_byte_in(0, line.len(), '=')
+            if eq == line.len() || line[0..eq].trim_view() != key { continue }
+            let name = std.text.trim_matches(line[eq + 1..line.len()].trim(), "\"")
+            if !name.is_empty() { return name.clone() }
+        }
+    }
+    "hicolor"
+}
+
+/// Lists the icons of `theme`, of what it inherits, and those without a theme.
+pub fn Icons.load(d: Dirs, theme: str) -> Icons needs { std.sys.Fs } {
+    let bases: Vec<str> = ["${d.home}/.icons"]
+    for dir in d.data_dirs { bases.push("$dir/icons") }
+    let icons = Icons {}
+    let visited: Vec<str> = []
+    add_theme(mut icons, bases, theme, mut visited)
+    // every theme falls back to it, whether it says so or not
+    add_theme(mut icons, bases, "hicolor", mut visited)
+    let loose = bases.clone()
+    for dir in d.data_dirs { loose.push("$dir/pixmaps") }
+    if !d.data_dirs.contains("/usr/share") { loose.push("/usr/share/pixmaps") }
+    for path in loose { add_dir(mut icons, IconDir { path: path.clone(), theme: icons.themes }) }
+    icons.themes += 1
+    icons
+}
+
+/// Adds `theme` and then its parents, each with its own, skipping the ones already there.
+priv fn add_theme(mut icons: Icons, bases: Vec<str>, theme: str, mut visited: Vec<str>) needs { std.sys.Fs } {
+    // a name from a file ends in a path
+    if theme.is_empty() || theme.contains("/") || visited.contains(theme) || visited.len() == MAX_THEMES { return }
+    visited.push(theme.clone())
+    let index: Option<str> = .None
+    for base in bases {
+        index = read("$base/$theme/index.theme")
+        if index.is_some() { break }
+    }
+    let .Some(index) = index else { return }
+    let parsed = parse_index(index)
+    for base in bases {
+        // hicolor names hundreds of directories, and most bases have few of them
+        let sizes = listed_files("$base/$theme").map { f => f.name.clone() }
+        for dir in parsed.dirs {
+            let slash = dir.path.find_byte_in(0, dir.path.len(), '/')
+            if !sizes.contains(dir.path[0..slash]) { continue }
+            add_dir(mut icons, IconDir { path: "$base/$theme/${dir.path}", theme: icons.themes, ..dir.clone() })
+        }
+    }
+    icons.themes += 1
+    for parent in parsed.inherits {
+        let parent = parent.trim()
+        if parent != "hicolor" { add_theme(mut icons, bases, parent, mut visited) }
+    }
+}
+
+priv fn add_dir(mut icons: Icons, move dir: IconDir) needs { std.sys.Fs } {
+    let files = listed_files(dir.path)
+    if files.is_empty() { return }
+    let index = icons.dirs.len().to_u32()
+    icons.dirs.push(move dir)
+    for f in files {
+        let svg = f.name.ends_with(".svg")
+        if !svg && !f.name.ends_with(".png") { continue }
+        let name: view str = f.name[0..f.name.len() - 4]
+        let at = icons.files.len().to_u32()
+        icons.files.push(IconFile { dir: index, svg })
+        if icons.first.get_cloned_str(name) is .Some(first) {
+            // `last` is kept at the index of the first file of each name
+            icons.files[icons.last[first.to_u64()].to_u64()].next = at
+            icons.last[first.to_u64()] = at
+        } else {
+            icons.first.insert(name.to_owned(), at)
+        }
+        icons.last.push(at)
+    }
+}
+
+priv struct ThemeIndex { inherits: Vec<str> = [], dirs: Vec<IconDir> = [] }
+
+/// Reads an `index.theme`. Sizes out of reason and nameless directories are dropped.
+priv fn parse_index(text: str) -> ThemeIndex {
+    let index = ThemeIndex {}
+    let group = ""
+    let dir = IconDir { path: "", theme: 0 }
+    let min: Option<u32> = .None
+    let max: Option<u32> = .None
+    let threshold: u32 = 2
+    let kind = ""
+    let lines = text.lines_views()
+    // one line more, to finish the last group
+    for i in 0..=lines.len() {
+        let line: view str = if i < lines.len() { lines[i].trim_view() } else { "[" }
+        if line.starts_with("[") {
+            if !group.is_empty() && group != "Icon Theme" && dir.size > 0 && !group.contains("..") {
+                dir.path = group.clone()
+                if kind == "Scalable" {
+                    dir.min = min ?? dir.size
+                    dir.max = max ?? dir.size
+                } else if kind == "Fixed" {
+                    dir.min = dir.size
+                    dir.max = dir.size
+                } else {
+                    dir.min = dir.size - std.num.min(threshold, dir.size)
+                    dir.max = dir.size + threshold
+                }
+                index.dirs.push(move dir)
+            }
+            group = line[1..line.find_byte_in(1, line.len(), ']')].clone()
+            dir = IconDir { path: "", theme: 0, size: 0 }
+            min = .None
+            max = .None
+            threshold = 2
+            kind = ""
+            continue
+        }
+        let eq = line.find_byte_in(0, line.len(), '=')
+        if eq == line.len() { continue }
+        let value: view str = line[eq + 1..line.len()].trim_view()
+        match line[0..eq].trim_end_view() {
+            "Inherits" => {
+                if group == "Icon Theme" { index.inherits = value.to_owned().split(",") }
+            }
+            "Size" => { dir.size = size(value) ?? 0 }
+            "MinSize" => { min = size(value) }
+            "MaxSize" => { max = size(value) }
+            "Threshold" => { threshold = size(value) ?? 2 }
+            "Scale" => { dir.scale = std.num.max(size(value) ?? 1, 1) }
+            "Type" => { kind = value.to_owned() }
+            "Context" => { dir.proper_names = value == "Applications" || value == "MimeTypes" }
+            _ => {}
+        }
+    }
+    index
+}
+
+priv fn size(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? std.u64.MAX
+    if n > MAX_SIZE.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+/// The file for icon `name` that looks best at `px` physical pixels.
+pub fn Icons.find(icons: Icons, name: str, px: u32) -> Option<str> {
+    if icons.best(name, px, false) is .Some(path) { return .Some(path) }
+    // some entries say `Icon=app.png`, which is no icon name but clear enough
+    if name.ends_with(".png") || name.ends_with(".svg") || name.ends_with(".xpm") {
+        return icons.best(name[0..name.len() - 4], px, false)
+    }
+    let short = name.clone()
+    while std.bytes.rfind_byte(short, '-') is .Some(dash) {
+        short = short[0..dash].clone()
+        if icons.best(short, px, true) is .Some(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The best file of exactly this name, from the first theme that has it: a theme's look matters
+/// more than a perfect size. `shortened` names don't match icons of apps and file types.
+priv fn Icons.best(icons: Icons, name: str, px: u32, shortened: bool) -> Option<str> {
+    let at = icons.first.get_cloned_str(name)?
+    let best: Option<IconFile> = .None
+    let best_cost: u64 = std.u64.MAX
+    let theme = NONE
+    while at != NONE {
+        let file = icons.files[at.to_u64()]
+        let dir = icons.dirs[file.dir.to_u64()]
+        at = file.next
+        if shortened && dir.proper_names { continue }
+        if theme != NONE && dir.theme != theme { break }
+        theme = dir.theme
+        let file_cost = cost(dir, file.svg, px)
+        if file_cost < best_cost {
+            best = .Some(file)
+            best_cost = file_cost
+        }
+    }
+    let file = best?
+    .Some("${icons.dirs[file.dir.to_u64()].path}/$name${if file.svg { ".svg" } else { ".png" }}")
+}
+
+/// How badly an icon of this directory suits `px` pixels: pixmaps of that very size, then
+/// drawings, then pixmaps to shrink, then pixmaps to enlarge.
+priv fn cost(dir: IconDir, svg: bool, px: u32) -> u64 {
+    let step: u64 = 1_000_000
+    let size = (dir.size * dir.scale).to_u64()
+    let want = px.to_u64()
+    if svg {
+        // drawn for this size, or the nearest: small ones have less detail
+        let low = (dir.min * dir.scale).to_u64()
+        let high = (dir.max * dir.scale).to_u64()
+        return step + if want < low { low - want } else if want > high { want - high } else { 0 }
+    }
+    if size == want { 0 } else if size > want { 2 * step + size - want } else { 3 * step + want - size }
+}
+
+/// An `Icon=` value or a notification's icon to a file: a path or `file://` URI as it is, a name
+/// through the theme, then `fallback` (a name, or empty).
+pub fn Icons.path(icons: Icons, icon: str, fallback: str, px: u32) -> Option<str> {
+    if icon.starts_with("/") { return .Some(icon.clone()) }
+    if icon.starts_with("file://") { return .Some(percent_decoded(icon[7..icon.len()])) }
+    if !icon.is_empty() && icons.find(icon, px) is .Some(path) { return .Some(path) }
+    if fallback.is_empty() { .None } else { icons.find(fallback, px) }
+}
+
+/// The icon of a window: its entry's, else one with the app id as its name, else `fallback`.
+/// `title` as in `Apps.lookup`.
+pub fn Icons.for_window(icons: Icons, apps: Apps, app_id: str, title: str, fallback: str, px: u32) -> Option<str> {
+    if apps.lookup(app_id, title) is .Some(i) && icons.path(apps.entries[i].icon, "", px) is .Some(path) { return .Some(path) }
+    icons.path(app_id, fallback, px)
+}

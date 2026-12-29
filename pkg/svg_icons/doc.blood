@@ -1,0 +1,182 @@
+/// Icon-theme SVG: radial gradients, `<style>` classes, clip paths, masks, dashes and the filters
+/// shadows are made of, which Blood's `svg` package leaves out.
+///
+/// A file becomes a tree whose nodes carry their final presentation properties: attributes, then
+/// matching `<style>` rules, then `style="..."`.
+namespace svg_icons
+
+/// Icons have hundreds of nodes; these bound what a hostile file can cost.
+priv const MAX_NODES: u64 = 50_000
+priv const MAX_NESTING: u64 = 256
+priv const MAX_RULES: u64 = 512
+
+priv struct Prop { name: str, value: str }
+
+priv struct Node { tag: str, props: Vec<Prop> = [], children: Vec<u64> = [] }
+
+/// A parsed file.
+pub struct Doc {
+    priv nodes: Vec<Node>
+    priv ids: Map<str, u64>
+    /// The outermost `<svg>`.
+    priv root: u64
+}
+
+/// The value of a property set on the node itself, "" when there's none.
+priv fn prop(d: Doc, node: u64, name: str) -> view str from { d } {
+    for p in d.nodes[node].props { if p.name == name { return p.value } }
+    ""
+}
+
+priv fn has(d: Doc, node: u64, name: str) -> bool { !prop(d, node, name).is_empty() }
+
+priv fn put(mut props: Vec<Prop>, name: str, value: str) {
+    for p in mut props { if p.name == name { p.value = value.clone(); return } }
+    props.push(Prop { name: name.clone(), value: value.clone() })
+}
+
+/// What a file says until its first XML error; `None` when that's not even an `<svg>`.
+pub fn Doc.parse(bytes: [u8]) -> Option<Doc> {
+    let d = Doc { nodes: [], ids: Map.new(), root: 0 }
+    let css: str = ""
+    // whatever came before an error is still worth showing
+    let _ = (try read(bytes, mut d, mut css)).ok()
+    let .Some(root) = d.nodes.find_index({ n => n.tag == "svg" }) else { return .None }
+    d.root = root
+    style_nodes(mut d, css)
+    for i in 0..d.nodes.len() {
+        let id = prop(d, i, "id").to_owned()
+        if !id.is_empty() && !d.ids.contains(id) { d.ids.insert(id, i) }
+    }
+    .Some(d)
+}
+
+priv fn read(bytes: [u8], mut d: Doc, mut css: str) fails { xml.Error } {
+    let scanner = xml.Scanner.with_options(xml.Options { reject_duplicate_attrs: false })
+    scanner.try_push(bytes)?
+    scanner.finish()
+    let open: Vec<u64> = []
+    while true {
+        let .Token(t) = scanner.next()? else { return }
+        let buf = scanner.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if d.nodes.len() >= MAX_NODES || open.len() >= MAX_NESTING { return }
+                let node = Node { tag: text_of(t.local(buf)) }
+                let attrs = t.attrs(buf)
+                while attrs.next(buf) is .Some(a) { put(mut node.props, text_of(a.local(buf)), a.value(buf)) }
+                let i = d.nodes.len()
+                if open.len() > 0 { d.nodes[open[open.len() - 1]].children.push(i) }
+                d.nodes.push(move node)
+                if t.kind == .StartTag { open.push(i) }
+            }
+            .EndTag => { let _ = open.try_pop() }
+            .Text | .Cdata => {
+                if open.len() > 0 && d.nodes[open[open.len() - 1]].tag == "style" { css.push(text_of(t.content(buf))) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "" }
+
+/// A selector made of one element: `tag`, `.class`, `#id` or a mix; empty parts match anything.
+priv struct Rule { tag: str = "", id: str = "", class: str = "", weight: u64 = 0, props: Vec<Prop> = [] }
+
+/// Folds stylesheet rules and `style` attributes into every node's properties.
+priv fn style_nodes(mut d: Doc, css: str) {
+    let rules = parse_css(css)
+    for n in mut d.nodes {
+        if rules.len() > 0 {
+            let id = attribute(n, "id")
+            let classes = attribute(n, "class").replace("\t", " ").replace("\n", " ").split(" ")
+            for r in rules {
+                let hit = (r.tag.is_empty() || r.tag == n.tag) && (r.id.is_empty() || r.id == id) &&
+                    (r.class.is_empty() || classes.contains(r.class))
+                if hit { for p in r.props { put(mut n.props, p.name, p.value) } }
+            }
+        }
+        for p in declarations(attribute(n, "style")) { put(mut n.props, p.name, p.value) }
+    }
+}
+
+priv fn attribute(n: Node, name: str) -> str {
+    for p in n.props { if p.name == name { return p.value.clone() } }
+    ""
+}
+
+/// Rules in the order they apply: by specificity, then as written.
+priv fn parse_css(css: str) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    for block in top_level(without_comments(css)).split("}") {
+        let parts = block.split("{")
+        if parts.len() != 2 { continue }
+        for selector in parts[0].split(",") {
+            if rules.len() >= MAX_RULES { break }
+            if parse_selector(selector.trim()) is .Some(r) { rules.push(Rule { props: declarations(parts[1]), ..r }) }
+        }
+    }
+    rules.sort_by({ (a: Rule, b: Rule) -> Ordering => a.weight.cmp(b.weight) })
+    rules
+}
+
+/// Without `@media` and other nested blocks: they ask about screens and dark modes, not icons.
+priv fn top_level(css: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let skipping = false
+    for b in std.bytes.of_str(css) {
+        if b == '@' && depth == 0 { skipping = true }
+        if b == '{' { depth += 1 }
+        if !skipping { out.push_byte(b) }
+        if b == '}' && depth > 0 { depth -= 1 }
+        if skipping && depth == 0 && (b == '}' || b == ';') { skipping = false }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn without_comments(css: str) -> str {
+    let out: str = ""
+    let pieces = css.split("/*")
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        if i == 0 { out.push(piece); continue }
+        let end = piece.find("*/") catch { NotFound => { break } }
+        out.push(piece[end + 2..piece.len()])
+    }
+    out
+}
+
+priv fn parse_selector(s: str) -> Option<Rule> {
+    let r = Rule {}
+    let kind: u8 = ' '
+    let start: u64 = 0
+    for i in 0..s.len() + 1 {
+        let b: u8 = if i < s.len() { s.byte(i) } else { '.' }
+        if b == ' ' || b == '>' || b == ':' || b == '[' || b == '+' || b == '~' { return .None }
+        if b != '.' && b != '#' { continue }
+        let name = s[start..i]
+        if !name.is_empty() && name != "*" {
+            match kind {
+                '.' => { r.class = name.clone(); r.weight += 10 }
+                '#' => { r.id = name.clone(); r.weight += 100 }
+                _ => { r.tag = name.clone(); r.weight += 1 }
+            }
+        }
+        kind = b
+        start = i + 1
+    }
+    if s.is_empty() { .None } else { .Some(r) }
+}
+
+/// `a: b; c: d`
+priv fn declarations(s: str) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    for d in s.split(";") {
+        let colon = d.find(":") catch { NotFound => { continue } }
+        let value = d[colon + 1..d.len()].clone().replace("!important", "")
+        out.push(Prop { name: d[0..colon].trim().clone(), value: value.trim().clone() })
+    }
+    out
+}

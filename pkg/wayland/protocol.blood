@@ -1,0 +1,172 @@
+/// The part of the Wayland protocols the shell speaks: interfaces, opcodes and event layouts.
+/// Numbers come from the order of requests and events in the protocol XML files.
+namespace wayland
+
+/// What an object id stands for, which decides how its events are read.
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    /// Free, or an id we never handed out.
+    None
+    Display, Registry
+    /// `wl_display.sync` or `wl_surface.frame`.
+    Callback
+    Compositor, Shm, ShmPool, Buffer, Surface, Region
+    Seat, Pointer, Keyboard, Output
+    LayerShell, LayerSurface
+    WmBase, Positioner, XdgSurface, Popup
+    Viewporter, Viewport, FractionalManager, Fractional
+    CursorManager, CursorDevice
+    ShortcutManager, Shortcut
+    DataManager, DataDevice, DataSource, DataOffer
+}
+
+/// The arguments of an event: `u` uint, `i` int, `f` fixed, `o` object, `n` new id, `s` string,
+/// `a` array, `h` file descriptor. `None` when the interface has no such event.
+priv fn layout(kind: Kind, opcode: u32) -> Option<str> {
+    match (kind, opcode) {
+        (.Display, 0) => .Some("ous")
+        (.Display, 1) => .Some("u")
+        (.Registry, 0) => .Some("usu")
+        (.Registry, 1) => .Some("u")
+        (.Callback, 0) => .Some("u")
+        (.Shm, 0) => .Some("u")
+        (.Buffer, 0) => .Some("")
+        (.Surface, 0) => .Some("o")
+        (.Surface, 1) => .Some("o")
+        (.Surface, 2) => .Some("i")
+        (.Surface, 3) => .Some("u")
+        (.Seat, 0) => .Some("u")
+        (.Seat, 1) => .Some("s")
+        (.Pointer, 0) => .Some("uoff")
+        (.Pointer, 1) => .Some("uo")
+        (.Pointer, 2) => .Some("uff")
+        (.Pointer, 3) => .Some("uuuu")
+        (.Pointer, 4) => .Some("uuf")
+        (.Pointer, 5) => .Some("")
+        (.Pointer, 6) => .Some("u")
+        (.Pointer, 7) => .Some("uu")
+        (.Pointer, 8) => .Some("ui")
+        (.Pointer, 9) => .Some("ui")
+        (.Pointer, 10) => .Some("uu")
+        (.Keyboard, 0) => .Some("uhu")
+        (.Keyboard, 1) => .Some("uoa")
+        (.Keyboard, 2) => .Some("uo")
+        (.Keyboard, 3) => .Some("uuuu")
+        (.Keyboard, 4) => .Some("uuuuu")
+        (.Keyboard, 5) => .Some("ii")
+        (.Output, 0) => .Some("iiiiissi")
+        (.Output, 1) => .Some("uiii")
+        (.Output, 2) => .Some("")
+        (.Output, 3) => .Some("i")
+        (.Output, 4) => .Some("s")
+        (.Output, 5) => .Some("s")
+        (.LayerSurface, 0) => .Some("uuu")
+        (.LayerSurface, 1) => .Some("")
+        (.WmBase, 0) => .Some("u")
+        (.XdgSurface, 0) => .Some("u")
+        (.Popup, 0) => .Some("iiii")
+        (.Popup, 1) => .Some("")
+        (.Popup, 2) => .Some("u")
+        (.Fractional, 0) => .Some("u")
+        (.Shortcut, 0) => .Some("uuu")
+        (.Shortcut, 1) => .Some("uuu")
+        (.DataDevice, 0) => .Some("n")
+        (.DataDevice, 1) => .Some("uoffo")
+        (.DataDevice, 2) => .Some("")
+        (.DataDevice, 3) => .Some("uff")
+        (.DataDevice, 4) => .Some("")
+        (.DataDevice, 5) => .Some("o")
+        (.DataSource, 0) => .Some("s")
+        (.DataSource, 1) => .Some("sh")
+        (.DataSource, 2) => .Some("")
+        (.DataSource, 3) => .Some("")
+        (.DataSource, 4) => .Some("")
+        (.DataSource, 5) => .Some("u")
+        (.DataOffer, 0) => .Some("s")
+        (.DataOffer, 1) => .Some("u")
+        (.DataOffer, 2) => .Some("u")
+        _ => .None
+    }
+}
+
+/// Always object 1.
+priv const DISPLAY: u32 = 1
+/// Ids from here on were allocated by the compositor.
+priv const SERVER_IDS: u32 = 0xff000000
+
+priv const DISPLAY_SYNC: u32 = 0
+priv const DISPLAY_GET_REGISTRY: u32 = 1
+priv const REGISTRY_BIND: u32 = 0
+
+priv const COMPOSITOR_CREATE_SURFACE: u32 = 0
+priv const COMPOSITOR_CREATE_REGION: u32 = 1
+priv const REGION_DESTROY: u32 = 0
+priv const REGION_ADD: u32 = 1
+
+priv const SHM_CREATE_POOL: u32 = 0
+priv const POOL_CREATE_BUFFER: u32 = 0
+priv const POOL_DESTROY: u32 = 1
+priv const BUFFER_DESTROY: u32 = 0
+
+priv const SURFACE_DESTROY: u32 = 0
+priv const SURFACE_ATTACH: u32 = 1
+priv const SURFACE_FRAME: u32 = 3
+priv const SURFACE_SET_INPUT_REGION: u32 = 5
+priv const SURFACE_COMMIT: u32 = 6
+priv const SURFACE_DAMAGE_BUFFER: u32 = 9
+priv const SURFACE_OFFSET: u32 = 10
+
+priv const SEAT_GET_POINTER: u32 = 0
+priv const SEAT_GET_KEYBOARD: u32 = 1
+priv const SEAT_RELEASE: u32 = 3
+priv const POINTER_RELEASE: u32 = 1
+priv const KEYBOARD_RELEASE: u32 = 0
+priv const OUTPUT_RELEASE: u32 = 0
+
+priv const SHELL_GET_LAYER_SURFACE: u32 = 0
+priv const LAYER_SET_SIZE: u32 = 0
+priv const LAYER_SET_ANCHOR: u32 = 1
+priv const LAYER_SET_EXCLUSIVE_ZONE: u32 = 2
+priv const LAYER_SET_MARGIN: u32 = 3
+priv const LAYER_SET_KEYBOARD: u32 = 4
+priv const LAYER_GET_POPUP: u32 = 5
+priv const LAYER_ACK_CONFIGURE: u32 = 6
+priv const LAYER_DESTROY: u32 = 7
+priv const LAYER_SET_LAYER: u32 = 8
+
+priv const WM_CREATE_POSITIONER: u32 = 1
+priv const WM_GET_XDG_SURFACE: u32 = 2
+priv const WM_PONG: u32 = 3
+priv const POSITIONER_DESTROY: u32 = 0
+priv const POSITIONER_SET_SIZE: u32 = 1
+priv const POSITIONER_SET_ANCHOR_RECT: u32 = 2
+priv const POSITIONER_SET_ANCHOR: u32 = 3
+priv const POSITIONER_SET_GRAVITY: u32 = 4
+priv const POSITIONER_SET_CONSTRAINT: u32 = 5
+priv const POSITIONER_SET_OFFSET: u32 = 6
+priv const XDG_DESTROY: u32 = 0
+priv const XDG_GET_POPUP: u32 = 2
+priv const XDG_ACK_CONFIGURE: u32 = 4
+priv const POPUP_DESTROY: u32 = 0
+priv const POPUP_GRAB: u32 = 1
+priv const POPUP_REPOSITION: u32 = 2
+
+priv const VIEWPORTER_GET_VIEWPORT: u32 = 1
+priv const VIEWPORT_DESTROY: u32 = 0
+priv const VIEWPORT_SET_DESTINATION: u32 = 2
+priv const FRACTIONAL_GET: u32 = 1
+priv const FRACTIONAL_DESTROY: u32 = 0
+priv const CURSOR_GET_POINTER: u32 = 1
+priv const CURSOR_DEVICE_DESTROY: u32 = 0
+priv const CURSOR_SET_SHAPE: u32 = 1
+
+priv const SHORTCUT_REGISTER: u32 = 0
+
+priv const DATA_CREATE_SOURCE: u32 = 0
+priv const DATA_GET_DEVICE: u32 = 1
+priv const DEVICE_START_DRAG: u32 = 0
+priv const DEVICE_RELEASE: u32 = 2
+priv const SOURCE_OFFER: u32 = 0
+priv const SOURCE_DESTROY: u32 = 1
+priv const SOURCE_SET_ACTIONS: u32 = 2
+priv const OFFER_DESTROY: u32 = 2

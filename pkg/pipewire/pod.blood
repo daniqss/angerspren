@@ -1,0 +1,237 @@
+/// SPA POD, the tagged binary format of every PipeWire message: a `size, type` header, the body, and
+/// zeros up to the next 8 byte boundary.
+namespace pipewire
+
+/// A decoded value. Decoding copies: messages are small, and nothing keeps the receive buffer alive.
+@derive(Eq, Show)
+pub enum Pod {
+    None
+    Bool { v: bool }
+    Id { v: u32 }
+    Int { v: i32 }
+    Long { v: i64 }
+    Float { v: f32 }
+    Double { v: f64 }
+    Str { v: str }
+    Bytes { v: Vec<u8> }
+    Rectangle { width: u32, height: u32 }
+    Fraction { num: u32, denom: u32 }
+    Bitmap { v: Vec<u8> }
+    /// The items share one type and one size, those of the first; encoding drops any other.
+    Array { items: Vec<Pod> }
+    Struct { items: Vec<Pod> }
+    /// `kind` is the object type (`OBJECT_PROPS`), `id` the param it is a value of (`PARAM_PROPS`).
+    Object { kind: u32, id: u32, props: Vec<Prop> }
+    Pointer { kind: u32, v: u64 }
+    /// An index into the descriptors that came with the message.
+    Fd { v: i64 }
+    /// `items[0]` is the current value, the rest depend on `kind` (range, step, enum, flags).
+    Choice { kind: u32, flags: u32, items: Vec<Pod> }
+    /// A type this client has no use for (`Sequence`, or one from the future), kept as it came.
+    Other { kind: u32, body: Vec<u8> }
+}
+
+@derive(Eq, Show)
+pub struct Prop {
+    pub key: u32
+    pub flags: u32 = 0
+    pub value: Pod
+}
+
+priv const NONE: u32 = 1
+priv const BOOL: u32 = 2
+priv const ID: u32 = 3
+priv const INT: u32 = 4
+priv const LONG: u32 = 5
+priv const FLOAT: u32 = 6
+priv const DOUBLE: u32 = 7
+priv const STRING: u32 = 8
+priv const BYTES: u32 = 9
+priv const RECTANGLE: u32 = 10
+priv const FRACTION: u32 = 11
+priv const BITMAP: u32 = 12
+priv const ARRAY: u32 = 13
+priv const STRUCT: u32 = 14
+priv const OBJECT: u32 = 15
+priv const POINTER: u32 = 17
+priv const FD: u32 = 18
+priv const CHOICE: u32 = 19
+
+/// Real messages nest five deep. The limit keeps hostile ones off the stack.
+priv const MAX_DEPTH: u64 = 16
+
+/// Reads the pod at `at` and moves `at` past it and its padding. `.None` if it is malformed or
+/// does not fit; `at` then means nothing.
+pub fn Pod.decode(bytes: [u8], mut at: u64) -> Option<Pod> { decode_pod(bytes, mut at, 0) }
+
+priv fn decode_pod(bytes: [u8], mut at: u64, depth: u64) -> Option<Pod> {
+    if at > bytes.len() || bytes.len() - at < 8 { return .None }
+    let start = at + 8
+    let size = std.bytes.load_u32_le(bytes, at).to_u64()
+    if size > bytes.len() - start { return .None }
+    // the padding of the last pod may be missing
+    at = std.num.min(start + padded(size), bytes.len())
+    decode_body(std.bytes.load_u32_le(bytes, start - 4), bytes[start..start + size], depth)
+}
+
+priv fn decode_body(kind: u32, b: [u8], depth: u64) -> Option<Pod> {
+    let least: u64 = match kind {
+        BOOL | ID | INT | FLOAT => 4
+        LONG | DOUBLE | RECTANGLE | FRACTION | FD | ARRAY | OBJECT => 8
+        POINTER | CHOICE => 16
+        STRING => 1
+        _ => 0
+    }
+    if b.len() < least || depth > MAX_DEPTH { return .None }
+    .Some(match kind {
+        NONE => .None
+        BOOL => .Bool(word(b, 0) != 0)
+        ID => .Id(word(b, 0))
+        INT => .Int(std.bytes.load_i32_le(b, 0))
+        LONG => .Long(std.bytes.load_i64_le(b, 0))
+        FLOAT => .Float(std.f32.from_bits(word(b, 0)))
+        DOUBLE => .Double(std.f64.from_bits(std.bytes.load_u64_le(b, 0)))
+        STRING => .Str(std.text.from_utf8_lossy(b[0..std.bytes.find_byte(b, 0, b.len(), 0)]))
+        BYTES => .Bytes(b.to_vec())
+        RECTANGLE => .Rectangle { width: word(b, 0), height: word(b, 4) }
+        FRACTION => .Fraction { num: word(b, 0), denom: word(b, 4) }
+        BITMAP => .Bitmap(b.to_vec())
+        ARRAY => .Array(decode_items(b, depth)?)
+        STRUCT => {
+            let items = []
+            let at: u64 = 0
+            while at < b.len() { items.push(decode_pod(b, mut at, depth + 1)?) }
+            .Struct(items)
+        }
+        OBJECT => {
+            let props = []
+            let at: u64 = 8
+            while at < b.len() {
+                if b.len() - at < 8 { return .None }
+                let key = word(b, at)
+                let flags = word(b, at + 4)
+                at += 8
+                props.push(Prop { key, flags, value: decode_pod(b, mut at, depth + 1)? })
+            }
+            .Object { kind: word(b, 0), id: word(b, 4), props }
+        }
+        POINTER => .Pointer { kind: word(b, 0), v: std.bytes.load_u64_le(b, 8) }
+        FD => .Fd(std.bytes.load_i64_le(b, 0))
+        CHOICE => .Choice { kind: word(b, 0), flags: word(b, 4), items: decode_items(b[8..], depth)? }
+        _ => .Other { kind, body: b.to_vec() }
+    })
+}
+
+/// Bodies packed back to back after one `size, type` header.
+priv fn decode_items(b: [u8], depth: u64) -> Option<Vec<Pod>> {
+    let size = std.bytes.load_u32_le(b, 0).to_u64()
+    let kind = std.bytes.load_u32_le(b, 4)
+    let items = []
+    // an empty array may say size 0, and so does one of `None`, which would never end
+    if size == 0 { return .Some(items) }
+    let at: u64 = 8
+    while b.len() - at >= size {
+        items.push(decode_body(kind, b[at..at + size], depth + 1)?)
+        at += size
+    }
+    .Some(items)
+}
+
+/// Appends the pod with its header and padding.
+pub fn Pod.encode(p: Pod, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(p.kind())
+    p.encode_body(mut out)
+    let size = out.len() - start - 8
+    out.put_u32_le(start, size.to_u32())
+    out.resize(start + 8 + padded(size), 0)
+}
+
+priv fn Pod.kind(p: Pod) -> u32 {
+    match p {
+        .None => NONE
+        .Bool { .. } => BOOL
+        .Id { .. } => ID
+        .Int { .. } => INT
+        .Long { .. } => LONG
+        .Float { .. } => FLOAT
+        .Double { .. } => DOUBLE
+        .Str { .. } => STRING
+        .Bytes { .. } => BYTES
+        .Rectangle { .. } => RECTANGLE
+        .Fraction { .. } => FRACTION
+        .Bitmap { .. } => BITMAP
+        .Array { .. } => ARRAY
+        .Struct { .. } => STRUCT
+        .Object { .. } => OBJECT
+        .Pointer { .. } => POINTER
+        .Fd { .. } => FD
+        .Choice { .. } => CHOICE
+        .Other { kind, .. } => kind
+    }
+}
+
+priv fn Pod.encode_body(p: Pod, mut out: std.bytes.Bytes) {
+    match p {
+        .None => {}
+        .Bool(v) => out.push_u32_le(if v { 1 } else { 0 })
+        .Id(v) => out.push_u32_le(v)
+        .Int(v) => out.push_u32_le(v.to_u32())
+        .Long(v) | .Fd(v) => out.push_u64_le(v.to_u64())
+        .Float(v) => out.push_u32_le(v.to_bits())
+        .Double(v) => out.push_u64_le(v.to_bits())
+        .Str(v) => { out.push_str(v); out.push_byte(0) }
+        .Bytes(v) | .Bitmap(v) => out.push_bytes(v)
+        .Rectangle { width: a, height: b } | .Fraction { num: a, denom: b } => { out.push_u32_le(a); out.push_u32_le(b) }
+        .Array(items) => encode_items(items, mut out)
+        .Struct(items) => for item in items { item.encode(mut out) }
+        .Object { kind, id, props } => {
+            out.push_u32_le(kind)
+            out.push_u32_le(id)
+            for prop in props {
+                out.push_u32_le(prop.key)
+                out.push_u32_le(prop.flags)
+                prop.value.encode(mut out)
+            }
+        }
+        .Pointer { kind, v } => { out.push_u32_le(kind); out.push_u32_le(0); out.push_u64_le(v) }
+        .Choice { kind, flags, items } => { out.push_u32_le(kind); out.push_u32_le(flags); encode_items(items, mut out) }
+        .Other { body, .. } => out.push_bytes(body)
+    }
+}
+
+priv fn encode_items(items: [Pod], mut out: std.bytes.Bytes) {
+    let header = out.len()
+    let kind = if items.is_empty() { NONE } else { items[0].kind() }
+    out.push_u32_le(0)
+    out.push_u32_le(kind)
+    let size: Option<u64> = .None
+    for item in items {
+        let start = out.len()
+        if item.kind() != kind { continue }
+        item.encode_body(mut out)
+        let len = out.len() - start
+        if len != (size ?? len) { out.truncate(start) } else { size = .Some(len) }
+    }
+    out.put_u32_le(header, (size ?? 0).to_u32())
+}
+
+priv fn padded(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+pub fn Pod.as_int(p: Pod) -> Option<i32> { if p is .Int(v) { .Some(v) } else { .None } }
+
+/// Ids and counts travel as `Int` but are unsigned.
+pub fn Pod.as_u32(p: Pod) -> Option<u32> { if p is .Id(v) { .Some(v) } else { p.as_int().map { move v => v.to_u32() } } }
+
+pub fn Pod.as_long(p: Pod) -> Option<i64> { if p is .Long(v) { .Some(v) } else { .None } }
+
+pub fn Pod.as_bool(p: Pod) -> Option<bool> { if p is .Bool(v) { .Some(v) } else { .None } }
+
+/// The value of `key` in an object.
+pub fn Pod.prop(p: Pod, key: u32) -> Option<view Pod> {
+    if p is .Object { props, .. } { for prop in props { if prop.key == key { return .Some(prop.value) } } }
+    .None
+}
+
+priv fn word(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }

@@ -1,0 +1,249 @@
+/// A small compositor for tests: it checks every request against the protocol, keeps the object
+/// table a real one would, and answers what the handshake needs.
+namespace wayland
+
+priv struct Request {
+    priv name: str
+    /// The arguments, in the letters `layout` uses.
+    priv args: str
+    /// What a new id argument becomes.
+    priv makes: Kind = .None
+    priv destroys: bool = false
+}
+
+priv fn request_named(kind: Kind, opcode: u32) -> Option<Request> {
+    let r: Request = match (kind, opcode) {
+        (.Display, 0) => .{ name: "sync", args: "n", makes: .Callback }
+        (.Display, 1) => .{ name: "get_registry", args: "n", makes: .Registry }
+        (.Compositor, 0) => .{ name: "create_surface", args: "n", makes: .Surface }
+        (.Compositor, 1) => .{ name: "create_region", args: "n", makes: .Region }
+        (.Region, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.Region, 1) => .{ name: "add", args: "iiii" }
+        (.Shm, 0) => .{ name: "create_pool", args: "nhi", makes: .ShmPool }
+        (.ShmPool, 0) => .{ name: "create_buffer", args: "niiiiu", makes: .Buffer }
+        (.ShmPool, 1) => .{ name: "destroy", args: "", destroys: true }
+        (.Buffer, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.Surface, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.Surface, 1) => .{ name: "attach", args: "oii" }
+        (.Surface, 3) => .{ name: "frame", args: "n", makes: .Callback }
+        (.Surface, 5) => .{ name: "set_input_region", args: "o" }
+        (.Surface, 6) => .{ name: "commit", args: "" }
+        (.Surface, 9) => .{ name: "damage_buffer", args: "iiii" }
+        (.Surface, 10) => .{ name: "offset", args: "ii" }
+        (.Seat, 0) => .{ name: "get_pointer", args: "n", makes: .Pointer }
+        (.Seat, 1) => .{ name: "get_keyboard", args: "n", makes: .Keyboard }
+        (.Seat, 3) => .{ name: "release", args: "", destroys: true }
+        (.Pointer, 1) => .{ name: "release", args: "", destroys: true }
+        (.Keyboard, 0) => .{ name: "release", args: "", destroys: true }
+        (.Output, 0) => .{ name: "release", args: "", destroys: true }
+        (.LayerShell, 0) => .{ name: "get_layer_surface", args: "noous", makes: .LayerSurface }
+        (.LayerSurface, 0) => .{ name: "set_size", args: "uu" }
+        (.LayerSurface, 1) => .{ name: "set_anchor", args: "u" }
+        (.LayerSurface, 2) => .{ name: "set_exclusive_zone", args: "i" }
+        (.LayerSurface, 3) => .{ name: "set_margin", args: "iiii" }
+        (.LayerSurface, 4) => .{ name: "set_keyboard_interactivity", args: "u" }
+        (.LayerSurface, 5) => .{ name: "get_popup", args: "o" }
+        (.LayerSurface, 6) => .{ name: "ack_configure", args: "u" }
+        (.LayerSurface, 7) => .{ name: "destroy", args: "", destroys: true }
+        (.LayerSurface, 8) => .{ name: "set_layer", args: "u" }
+        (.WmBase, 1) => .{ name: "create_positioner", args: "n", makes: .Positioner }
+        (.WmBase, 2) => .{ name: "get_xdg_surface", args: "no", makes: .XdgSurface }
+        (.WmBase, 3) => .{ name: "pong", args: "u" }
+        (.Positioner, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.Positioner, 1) => .{ name: "set_size", args: "ii" }
+        (.Positioner, 2) => .{ name: "set_anchor_rect", args: "iiii" }
+        (.Positioner, 3) => .{ name: "set_anchor", args: "u" }
+        (.Positioner, 4) => .{ name: "set_gravity", args: "u" }
+        (.Positioner, 5) => .{ name: "set_constraint_adjustment", args: "u" }
+        (.Positioner, 6) => .{ name: "set_offset", args: "ii" }
+        (.XdgSurface, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.XdgSurface, 2) => .{ name: "get_popup", args: "noo", makes: .Popup }
+        (.XdgSurface, 4) => .{ name: "ack_configure", args: "u" }
+        (.Popup, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.Popup, 1) => .{ name: "grab", args: "ou" }
+        (.Popup, 2) => .{ name: "reposition", args: "ou" }
+        (.Viewporter, 1) => .{ name: "get_viewport", args: "no", makes: .Viewport }
+        (.Viewport, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.Viewport, 2) => .{ name: "set_destination", args: "ii" }
+        (.FractionalManager, 1) => .{ name: "get_fractional_scale", args: "no", makes: .Fractional }
+        (.Fractional, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.CursorManager, 1) => .{ name: "get_pointer", args: "no", makes: .CursorDevice }
+        (.CursorDevice, 0) => .{ name: "destroy", args: "", destroys: true }
+        (.CursorDevice, 1) => .{ name: "set_shape", args: "uu" }
+        (.ShortcutManager, 0) => .{ name: "register_shortcut", args: "nssss", makes: .Shortcut }
+        (.DataManager, 0) => .{ name: "create_data_source", args: "n", makes: .DataSource }
+        (.DataManager, 1) => .{ name: "get_data_device", args: "no", makes: .DataDevice }
+        (.DataDevice, 0) => .{ name: "start_drag", args: "ooou" }
+        (.DataDevice, 2) => .{ name: "release", args: "", destroys: true }
+        (.DataSource, 0) => .{ name: "offer", args: "s" }
+        (.DataSource, 1) => .{ name: "destroy", args: "", destroys: true }
+        (.DataSource, 2) => .{ name: "set_actions", args: "u" }
+        (.DataOffer, 2) => .{ name: "destroy", args: "", destroys: true }
+        _ => return .None
+    }
+    .Some(r)
+}
+
+priv const GLOBALS: [(str, u32, Kind); 11] = [
+    ("wl_compositor", 6, .Compositor), ("wl_shm", 2, .Shm), ("wl_output", 4, .Output), ("wl_seat", 9, .Seat)
+    ("zwlr_layer_shell_v1", 5, .LayerShell), ("wp_viewporter", 1, .Viewporter), ("xdg_wm_base", 7, .WmBase)
+    ("wp_fractional_scale_manager_v1", 1, .FractionalManager), ("wp_cursor_shape_manager_v1", 2, .CursorManager)
+    ("hyprland_global_shortcuts_manager_v1", 1, .ShortcutManager), ("wl_data_device_manager", 3, .DataManager)
+]
+
+priv struct Fake {
+    /// What each client id is, `None` once destroyed.
+    priv kinds: Vec<Kind> = [.None, .Display]
+    /// Events for the client, and the descriptors that go with them.
+    priv out: std.bytes.Bytes
+    priv fds: Vec<i32> = []
+    /// Requests since the last `log`, as `Surface.attach 12 0 0`.
+    priv lines: Vec<str> = []
+    /// The last registry, where globals appear.
+    priv registry: u32 = 0
+    /// How many globals to offer.
+    priv offers: u64 = 11
+}
+
+priv fn event(mut f: Fake, object: u32, opcode: u32, args: [u32]) { request(mut f.out, object, opcode, args) }
+
+priv fn event_text(mut f: Fake, object: u32, opcode: u32, before: [u32], text: str, after: [u32]) {
+    let at = begin(mut f.out, object, opcode)
+    for a in before { f.out.push_u32_le(a) }
+    push_text(mut f.out, text)
+    for a in after { f.out.push_u32_le(a) }
+    finish(mut f.out, at)
+}
+
+/// The newest live object of a kind, 0 when there is none.
+priv fn newest(f: Fake, kind: Kind) -> u32 {
+    let last: u32 = 0
+    for i in 0..f.kinds.len() { if f.kinds[i] == kind { last = i.to_u32() } }
+    last
+}
+
+/// Reads the client's requests, failing on any a real compositor would refuse.
+priv fn serve(mut f: Fake, mut c: Client) needs { std.test.Asserts } {
+    c.settle()
+    let tx = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while at < tx.len() {
+        let id = std.bytes.load_u32_le(tx, at)
+        let word = std.bytes.load_u32_le(tx, at + 4)
+        let end = at + (word >> 16).to_u64()
+        let kind = if id >= SERVER_IDS { Kind.DataOffer } else { f.kinds[id.to_u64()] }
+        handle(mut f, id, kind, word & 0xffff, tx.view_range(at + 8, end))
+        at = end
+    }
+    // the fake takes the descriptors; the client still closes its own
+    c.tx_fds.clear()
+}
+
+priv fn handle(mut f: Fake, id: u32, kind: Kind, opcode: u32, body: [u8]) needs { std.test.Asserts } {
+    if kind is .Registry && opcode == 0 { return bound(mut f, body) }
+    let found = request_named(kind, opcode)
+    assert found is .Some(_)
+    let .Some(r) = found else { return }
+    assert fits(r.args, body)
+    let line = "${short(kind)}.${r.name}"
+    let a = Args { r: std.bytes.Reader.new(body) }
+    for k in std.bytes.of_str(r.args) {
+        match k {
+            'h' => {}
+            's' => line.push(" '${text(mut a)}'")
+            'n' => { let made = uint(mut a); made_by_client(mut f, made, r.makes); line.push(" $made") }
+            'u' | 'o' => line.push(" ${uint(mut a)}")
+            _ => line.push(" ${int(mut a)}")
+        }
+    }
+    f.lines.push(line)
+    if r.destroys && id < SERVER_IDS {
+        f.kinds[id.to_u64()] = .None
+        event(mut f, DISPLAY, 1, [id])
+    }
+    if kind is .Display && opcode == 0 { finish_callback(mut f, newest(f, .Callback), 0) }
+    if kind is .Display && opcode == 1 {
+        f.registry = newest(f, .Registry)
+        for i in 0..f.offers { event_text(mut f, f.registry, 0, [i.to_u32()], GLOBALS[i].0, [GLOBALS[i].1]) }
+    }
+}
+
+priv fn short(kind: Kind) -> str { "$kind".replace("wayland.", "").replace("Kind.", "") }
+
+priv fn made_by_client(mut f: Fake, id: u32, kind: Kind) needs { std.test.Asserts } {
+    // ids are dense: a new one is the next, or one that was given back
+    assert id.to_u64() <= f.kinds.len()
+    if id.to_u64() == f.kinds.len() { f.kinds.push(kind) } else {
+        assert f.kinds[id.to_u64()] is .None
+        f.kinds[id.to_u64()] = kind
+    }
+}
+
+priv fn finish_callback(mut f: Fake, id: u32, data: u32) {
+    event(mut f, id, 0, [data])
+    f.kinds[id.to_u64()] = .None
+    event(mut f, DISPLAY, 1, [id])
+}
+
+priv fn bound(mut f: Fake, body: [u8]) needs { std.test.Asserts } {
+    assert fits("usun", body)
+    let a = Args { r: std.bytes.Reader.new(body) }
+    let name = uint(mut a)
+    let interface = text(mut a)
+    let version = uint(mut a)
+    let id = uint(mut a)
+    // names above the table are outputs plugged in later
+    let global = GLOBALS[if name < 11 { name.to_u64() } else { 2 }]
+    assert interface == global.0 && version <= global.1
+    made_by_client(mut f, id, global.2)
+    if global.2 is .Output { describe(mut f, id, "DP-$name", 1920, 1080) }
+    if global.2 is .Seat { event(mut f, id, 0, [3]) }
+}
+
+priv fn describe(mut f: Fake, id: u32, name: str, width: u32, height: u32) {
+    let at = begin(mut f.out, id, 0)
+    for word in [0u32, 0, 600, 340, 0] { f.out.push_u32_le(word) }
+    push_text(mut f.out, "Acme")
+    push_text(mut f.out, "Screen")
+    f.out.push_u32_le(0)
+    finish(mut f.out, at)
+    event(mut f, id, 1, [0, 640, 480, 60000])
+    event(mut f, id, 1, [3, width, height, 144000])
+    event(mut f, id, 3, [1])
+    event_text(mut f, id, 4, [], name, [])
+    event_text(mut f, id, 5, [], "Acme Screen ($name)", [])
+    event(mut f, id, 2, [])
+}
+
+/// Carries bytes both ways until neither side has anything to say.
+priv fn talk(mut f: Fake, mut c: Client) needs { std.test.Asserts } {
+    loop {
+        serve(mut f, mut c)
+        if f.out.is_empty() { break }
+        let fds = std.mem.take(mut f.fds)
+        let out = std.mem.replace(mut f.out, std.bytes.Bytes.new())
+        c.receive(out, fds, 1000)
+        assert c.failed == .None
+    }
+}
+
+priv fn drain(mut c: Client) -> Vec<Event> needs { Xkb, sys.Host } {
+    let out: Vec<Event> = []
+    while c.next_event() is .Some(e) { out.push(e) }
+    out
+}
+
+/// The requests seen since the last call.
+priv fn log(mut f: Fake) -> Vec<str> { std.mem.take(mut f.lines) }
+
+/// A client past its handshake, its first events drained.
+priv fn ready(mut f: Fake) -> Client needs { std.test.Asserts, Xkb, sys.Host } {
+    let c = Client.new("C")
+    talk(mut f, mut c)
+    let events = drain(mut c)
+    assert events.len() == 2 && events[1] == .Ready
+    let _ = log(mut f)
+    c
+}
+
+priv fn fake() -> Fake { Fake { out: std.bytes.Bytes.new() } }

@@ -1,0 +1,54 @@
+/// Raw images as notifications and tray items send them.
+namespace services
+
+/// Straight (not premultiplied) RGBA, four bytes per pixel, rows packed.
+@derive(Eq, Show)
+pub struct Pixels { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
+
+/// More than any icon or album cover, and small enough that no product below overflows.
+priv const MAX_SIDE: i64 = 16384
+
+/// `width, height, rowstride, has_alpha, bits_per_sample, channels, data`: the `image-data` hint.
+pub fn Pixels.from_hint(v: dbus.Value) -> Option<Pixels> {
+    let (w, h, stride, channels) = (v.i64_at(0), v.i64_at(1), v.i64_at(2), v.i64_at(5))
+    let .Some(data) = v.at(6) else { return .None }
+    let src = data.as_bytes()
+    if w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE { return .None }
+    if v.i64_at(4) != 8 || !(channels == 3 || channels == 4) || stride < w * channels || stride > MAX_SIDE * 8 { return .None }
+    // the last row may come without its padding
+    if src.len().to_i64() < stride * (h - 1) + w * channels { return .None }
+    let out: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h.to_u64() {
+        let row = y * stride.to_u64()
+        if channels == 4 { out.push_bytes(src[row..row + w.to_u64() * 4]); continue }
+        for x in 0..w.to_u64() {
+            out.push_bytes(src[row + x * 3..row + x * 3 + 3])
+            out.push(255)
+        }
+    }
+    .Some(Pixels { w: w.to_u32(), h: h.to_u32(), rgba: out })
+}
+
+/// `width, height, data` with big endian ARGB: one size of a tray icon.
+pub fn Pixels.from_argb(v: dbus.Value) -> Option<Pixels> {
+    let (w, h) = (v.i64_at(0), v.i64_at(1))
+    let .Some(data) = v.at(2) else { return .None }
+    let src = data.as_bytes()
+    if w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || src.len().to_i64() < w * h * 4 { return .None }
+    let out: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for i in 0..(w * h).to_u64() {
+        out.push_bytes(src[i * 4 + 1..i * 4 + 4])
+        out.push(src[i * 4])
+    }
+    .Some(Pixels { w: w.to_u32(), h: h.to_u32(), rgba: out })
+}
+
+/// Which of `sizes` to scale to `side`: the smallest that is big enough, else the biggest.
+pub fn best_size(sizes: [Pixels], side: u32) -> Option<view Pixels> {
+    let best: u64 = 0
+    for i in 1..sizes.len() {
+        let (have, new) = (sizes[best].w, sizes[i].w)
+        if (new >= side && (have < side || new < have)) || (have < side && new > have) { best = i }
+    }
+    if sizes.is_empty() { .None } else { .Some(sizes[best]) }
+}

@@ -1,0 +1,6 @@
+/// `dbus`: a sans-IO D-Bus client. Feed it bytes, send its `tx`, read its messages.
+Package {
+    name: "dbus"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

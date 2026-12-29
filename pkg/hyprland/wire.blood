@@ -1,0 +1,82 @@
+/// What goes over Hyprland's request socket. Every request is its own connection: write it, read
+/// until the end of the stream.
+namespace hyprland
+
+/// Where a running Hyprland listens.
+@derive(Eq, Show)
+pub struct Paths {
+    /// one request per connection
+    pub request: str
+    /// a stream of event lines
+    pub events: str
+}
+
+pub fn Paths.of(runtime_dir: str, signature: str) -> Paths {
+    let dir = "$runtime_dir/hypr/$signature"
+    Paths { request: "$dir/.socket.sock", events: "$dir/.socket2.sock" }
+}
+
+/// `.None` outside a Hyprland session.
+pub fn Paths.from_env() -> Option<Paths> needs { std.sys.Env } {
+    let signature = std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE")?
+    let runtime_dir = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")?
+    .Some(Paths.of(runtime_dir, signature))
+}
+
+priv const BATCH: str = "[[BATCH]]"
+/// What Hyprland puts between the replies of a batch.
+priv const BATCH_SEPARATOR: str = "\n\n\n"
+
+/// Several requests in one, answered in order.
+pub fn batch(requests: Vec<str>) -> str {
+    let out = BATCH.clone()
+    for r in requests {
+        if out.len() > BATCH.len() { out.push(";") }
+        // hyprland splits at every `;` that has no backslash
+        out.push(r.replace("\\", r"\\").replace(";", r"\;"))
+    }
+    out
+}
+
+/// Runs a lua dispatcher expression, e.g. `hl.dsp.exit()`.
+pub fn dispatch(expression: str) -> str { "dispatch $expression" }
+
+/// Shows workspace `number` on `monitor`, pulling it over when another monitor has it.
+/// `focused` is the monitor that has the focus now.
+pub fn focus_workspace(number: u32, monitor: str, focused: str) -> str {
+    let show = dispatch("hl.dsp.focus({workspace = '$number', on_current_monitor = true})")
+    if monitor == focused || monitor.is_empty() { return show }
+    batch([dispatch("hl.dsp.focus({monitor = ${lua_quoted(monitor)}})"), show])
+}
+
+/// Opens the app the user's hyprland config has for workspace `number`.
+pub fn default_app(number: u32) -> str { dispatch("default_app($number)") }
+
+/// The first complaint in the reply to a dispatch, or `.None` when all went well.
+pub fn dispatch_error(reply: [u8]) -> Option<str> {
+    for part in std.text.from_utf8_lossy(reply).split(BATCH_SEPARATOR) {
+        if part.trim_view() != "ok" { return .Some(part.trim_view().to_owned()) }
+    }
+    .None
+}
+
+/// `s` as a lua string literal, so no name can end the string and run code.
+priv fn lua_quoted(s: str) -> str {
+    let out = "'"
+    for c in s.chars() {
+        if c == '\'' || c == '\\' {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if c < 0x20 || c == 0x7f {
+            // always three digits, or a digit that follows would join the escape
+            out.push("\\")
+            if c < 100 { out.push("0") }
+            if c < 10 { out.push("0") }
+            out.push_u64(c.to_u64())
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("'")
+    out
+}

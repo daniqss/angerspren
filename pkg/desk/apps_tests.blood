@@ -1,0 +1,111 @@
+namespace desk
+
+priv fn entry(id: str, name: str, exec: str) -> Entry {
+    Entry.parse(id, "", "[Desktop Entry]\nType=Application\nName=$name\nExec=$exec\n", Locale {}, []) ?? Entry { id: "?" }
+}
+
+priv fn ids(a: Apps, found: Vec<u64>) -> Vec<str> { found.map { i => a.entries[i].id.clone() } }
+
+/// The id `lookup` finds, or "".
+priv fn found(a: Apps, app_id: str, title: str) -> str {
+    match a.lookup(app_id, title) { .Some(i) => a.entries[i].id.clone(), .None => "" }
+}
+
+priv fn app(name: str) -> str { "[Desktop Entry]\nType=Application\nName=$name\nExec=x\n" }
+
+test "a file hides the ones with its id in later directories, wherever they are" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("XDG_DATA_DIRS", "/usr/share"), ("PATH", "/bin"), ("LANG", "es_ES.UTF-8")])?) } {
+        put("/home/u/.local/share/applications/a.desktop", app("Mine"))?
+        put("/home/u/.local/share/applications/gone.desktop", "[Desktop Entry]\nHidden=true\n")?
+        put("/home/u/.local/share/applications/broken.desktop", "")?
+        put("/usr/share/applications/a.desktop", app("Theirs"))?
+        put("/usr/share/applications/gone.desktop", app("Gone"))?
+        put("/usr/share/applications/broken.desktop", app("Works"))?
+        put("/usr/share/applications/kde/deep/k.desktop", app("Nested"))?
+        put("/usr/share/applications/mimeinfo.cache", "x")?
+        put("/usr/share/applications/try.desktop", "${app("Try")}TryExec=missing\n")?
+        put("/usr/share/applications/try2.desktop", "${app("Try too")}TryExec=there\n")?
+        put("/bin/there", "")?
+        let a = Apps.scan(Dirs.from_env())
+        assert a.entries.map { e => e.name.clone() } == ["Mine", "Nested", "Try", "Try too", "Works"]
+        assert a.entries.map { e => e.id.clone() } == ["a", "kde-deep-k", "try", "try2", "broken"]
+        assert a.entries.map { e => e.listed } == [true, true, false, true, true]
+    }
+}
+
+test "a window finds its entry by id, class, program, steam id and title, in that order" {
+    let files = entry("org.gnome.Files", "Files", "/usr/bin/nautilus --new-window")
+    let classy = entry("classy", "Classy", "wrapper classy")
+    classy.wm_class = "Odd Class"
+    let plain = entry("plain", "Plain", "wrapper")
+    let hidden = entry("handler", "Handler", "nautilus")
+    hidden.listed = false
+    let game = entry("Some Game", "Some Game", "steam steam://rungameid/730")
+    let a = Apps.of([hidden, files, classy, game, plain])
+    assert found(a, "org.gnome.files", "") == "org.gnome.Files"
+    assert found(a, "odd class", "") == "classy"
+    assert found(a, "nautilus", "") == "org.gnome.Files"
+    assert found(a, "wrapper", "") == "plain"
+    assert found(a, "steam_app_730", "") == "Some Game"
+    assert found(a, "cs2", "some game") == "Some Game"
+    assert found(a, "cs2", "other") == "" && found(a, "", "some game") == "" && found(a, "steam_app_", "") == ""
+}
+
+test "better matches of the name come first" {
+    let e = entry("org.app.Editor", "Visual Text-Editor", "e")
+    e.comment = "Edits files"
+    e.keywords = ["Write", "code"]
+    let expected: Vec<(str, u32)> = [
+        ("visual text-editor", 100), ("vis", 80), ("edi", 60), ("text", 60), ("ext-ed", 40), ("xt", 40),
+        ("write code", 20), ("app.ed", 20), ("vte", 10), ("etv", 0), ("", 1),
+    ]
+    for (query, score) in expected { assert match_score(e, query) == score }
+}
+
+test "equal matches are ordered by use and then by name, ignoring accents" {
+    let hidden = entry("h", "Aaa", "h")
+    hidden.listed = false
+    let a = Apps.of([entry("z", "zoo", "z"), entry("ae", "Ábaco", "a"), entry("b", "Banco", "b"), hidden])
+    let l = Launches {}
+    assert ids(a, a.search("", l)) == ["ae", "b", "z"]
+    l.add("z"); l.add("z"); l.add("b")
+    assert ids(a, a.search(" ", l)) == ["z", "b", "ae"]
+    assert ids(a, a.search("ÁBA", l)) == ["ae"]
+    assert a.search("nothing", l).is_empty()
+}
+
+test "an app starts in a scope of its own, inside a terminal when it wants one" {
+    let e = entry("top", "Top", "btop --utf")
+    e.cwd = "/srv"
+    let scope = ["systemd-run", "--user", "--scope", "--slice=app.slice", "--collect", "--quiet", "--"]
+    let plain = e.launch(["foot", "-e"])
+    assert plain.cwd == "/srv" && plain.argv.slice(0, 7) == scope && plain.argv.slice(7, plain.argv.len()) == ["btop", "--utf"]
+    e.terminal = true
+    let argv = e.launch(["foot", "-e"]).argv
+    assert argv.slice(7, argv.len()) == ["foot", "-e", "btop", "--utf"]
+}
+
+test "launch counts start from mandra's and are saved as ours" {
+    provide { std.sys.MemFs } {
+        let d = home()
+        assert Launches.load(d).count("a") == 0
+        put("${d.data}/quickshell/mandra/launches.json", "{\"counts\": {\"a \\\"b\": 3, \"bad\": \"x\", \"c\": -1}}")?
+        let l = Launches.load(d)
+        l.add("a \"b")
+        l.add("new")
+        l.save(d)?
+        let again = Launches.load(d)
+        assert again.count("a \"b") == 4 && again.count("new") == 1 && again.count("bad") == 0
+        assert std.sys.Fs.read_text("${d.data}/quickshell/mandra/launches.json")?.contains("3")
+    }
+}
+
+test "random queries and counts never trap" {
+    let a = Apps.of([entry("a", "Ábaco 日本", "a"), entry("b", "b-_.b", "b")])
+    verify.property(seed: 5, trials: 300) { mut t =>
+        let text = std.text.from_utf8_lossy(t.bytes(6))
+        let _ = a.search(text, Launches.parse(text))
+        let _ = a.lookup(text, text)
+        true
+    }
+}

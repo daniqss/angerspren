@@ -1,0 +1,137 @@
+/// Drawing decoded images: whole, cropped, as a mask, or as a shadow.
+namespace paint
+
+/// Where an image lands and which part of it shows.
+@derive(Copy, Eq, Show)
+priv struct Placing { shown: Rect, from: Rect }
+
+/// Fits a `w` by `h` image into `dst`. `None` when there's nothing to show.
+priv fn place(w: u32, h: u32, dst: Rect, mode: Fit) -> Option<Placing> {
+    let (x0, y0, x1, y1) = edges(dst)
+    let shown = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    let (iw, ih) = (w.to_f32(), h.to_f32())
+    if !(shown.w > 0.0 && shown.h > 0.0 && iw > 0.0 && ih > 0.0) { return .None }
+    let (kx, ky) = (shown.w / iw, shown.h / ih)
+    let whole = Rect { w: iw, h: ih }
+    .Some(match mode {
+        .Stretch => Placing { shown, from: whole }
+        .Cover => {
+            let k = kx.max(ky)
+            let (fw, fh) = ((shown.w / k).min(iw), (shown.h / k).min(ih))
+            Placing { shown, from: Rect { x: (iw - fw) / 2.0, y: (ih - fh) / 2.0, w: fw, h: fh } }
+        }
+        .Contain => {
+            let k = kx.min(ky)
+            let (sw, sh) = (iw * k, ih * k)
+            let (left, top) = ((shown.w - sw) / 2.0, (shown.h - sh) / 2.0)
+            // an image decoded for this box stays sharp when it can't be centred on whole pixels
+            let snap = (k - 1.0).abs() < 0.0001
+            let inside = Rect { x: x0 + (if snap { left.floor() } else { left }), y: y0 + (if snap { top.floor() } else { top }), w: sw, h: sh }
+            Placing { shown: inside, from: whole }
+        }
+    })
+}
+
+/// Steps through an image one canvas pixel at a time, in 48.16 fixed point.
+@derive(Copy)
+priv struct Sampler {
+    /// Source position of the centre of canvas pixel (0, 0), and the step per pixel.
+    x: i64, y: i64, dx: i64, dy: i64
+    /// Canvas and image pixels line up, so rows can be copied.
+    exact: bool
+}
+
+priv fn sampler(p: Placing) -> Sampler {
+    let (kx, ky) = (p.from.w / p.shown.w, p.from.h / p.shown.h)
+    let x = p.from.x + (0.5 - p.shown.x) * kx - 0.5
+    let y = p.from.y + (0.5 - p.shown.y) * ky - 0.5
+    if (kx - 1.0).abs() < 0.0001 && (ky - 1.0).abs() < 0.0001 && near_whole(x) && near_whole(y) {
+        return Sampler { x: fixed(x.round()), y: fixed(y.round()), dx: fixed(1.0), dy: fixed(1.0), exact: true }
+    }
+    Sampler { x: fixed(x), y: fixed(y), dx: fixed(kx), dy: fixed(ky), exact: false }
+}
+
+priv fn fixed(v: f32) -> i64 { (v.to_f64() * 65536.0).to_i64() }
+priv fn near_whole(v: f32) -> bool { (v - v.round()).abs() < 0.01 }
+
+/// The pixel at or before fixed point position `at`, the one after it, both kept inside `0..len`,
+/// and how far between them `at` is in 256ths.
+@inline
+priv fn between(at: i64, len: u64) -> (u64, u64, u32) {
+    let last = len.to_i64() - 1
+    let i = at >> 16
+    let frac = ((at >> 8) & 255).to_u32()
+    (std.num.clamp(i, 0, last).to_u64(), std.num.clamp(i + 1, 0, last).to_u64(), frac)
+}
+
+/// `a` towards `b` by `t`/256, per channel.
+@inline(always) @overflow(wrap)
+priv fn blend2(a: u32, b: u32, t: u32) -> u32 {
+    let u = 256 - t
+    let rb = (((a & LOW) * u + (b & LOW) * t + HALF) >> 8) & LOW
+    let ag = (((a >> 8) & LOW) * u + ((b >> 8) & LOW) * t + HALF) & HIGH
+    rb | ag
+}
+
+/// Fills columns `x0..x1` of `row` with what the image shows on canvas row `y`.
+priv fn sample_row(mut row: Vec<u32>, img: Image, s: Sampler, y: u64, x0: u64, x1: u64) {
+    let w = img.w.to_u64()
+    let (top, bottom, fy) = between(s.y + s.dy * y.to_i64(), img.h.to_u64())
+    let a = img.px.view_of()[top * w..top * w + w]
+    let from = s.x + s.dx * x0.to_i64()
+    if s.exact {
+        // rounding of the shape may show a column more than the image has
+        let first = std.num.min(std.num.max(from >> 16, 0).to_u64(), w)
+        let n = std.num.min(x1 - x0, w - first)
+        let out = row.slice_mut(x0, x0 + n)
+        out.copy_from(a[first..first + n])
+        fill_row(mut row.slice_mut(x0 + n, x1), 0)
+        return
+    }
+    let b = img.px.view_of()[bottom * w..bottom * w + w]
+    let at = from
+    let out = row.slice_mut(x0, x1)
+    for i in 0..out.len() {
+        let (l, r, fx) = between(at, w)
+        out[i] = blend2(blend2(a[l], a[r], fx), blend2(b[l], b[r], fx), fy)
+        at += s.dx
+    }
+}
+
+priv fn whole(img: Image) -> bool { img.px.len() == img.w.to_u64() * img.h.to_u64() }
+
+/// Draws `img` with rounded corners. An image of exactly the size of `dst` at a whole position is
+/// copied; others are interpolated, which is only smooth down to half size: `resample` those first.
+pub fn Canvas.draw_image(mut c: Canvas, img: Image, dst: Rect, radii: Radii, fit: Fit, opacity: f32) {
+    let .Some(p) = place(img.w, img.h, dst, fit) else { return }
+    if !whole(img) { return }
+    let shape = round(p.shown, radii)
+    let b = bounds(c, shape.x0, shape.y0, shape.x1, shape.y1)
+    let s = sampler(p)
+    let ink = Ink.Row(byte(unit(opacity)).to_u32())
+    for y in b.y0..b.y1 {
+        sample_row(mut c.row, img, s, y, b.x0, b.x1)
+        round_row(mut c, shape, y, b, ink)
+    }
+}
+
+/// Fills the silhouette of `img`, stretched to `dst`, with a paint.
+pub fn Canvas.tint_image(mut c: Canvas, img: Image, dst: Rect, p: Paint) {
+    let .Some(placing) = place(img.w, img.h, dst, .Stretch) else { return }
+    if !whole(img) { return }
+    let shape = round(placing.shown, Radii {})
+    let b = bounds(c, shape.x0, shape.y0, shape.x1, shape.y1)
+    let s = sampler(placing)
+    let ink = ink_of(mut c, p, b.x0, b.x1, 1.0)
+    for y in b.y0..b.y1 {
+        sample_row(mut c.texels, img, s, y, b.x0, b.x1)
+        for x in b.x0..b.x1 { c.mask[x] = byte((c.texels[x] >> 24).to_f32() / 255.0 * cover(shape, x, y)) }
+        masked_span(mut c, y, b.x0, b.x1, ink)
+    }
+}
+
+/// The hard black shadow tray icons have: draw it, then the image itself over it.
+pub fn Canvas.shadow_image(mut c: Canvas, img: Image, dst: Rect, offset: f32, opacity: f32) {
+    let below = Rect { x: dst.x + offset, y: dst.y + offset, ..dst }
+    c.tint_image(img, below, .Solid(Color { a: byte(unit(opacity)) }))
+}

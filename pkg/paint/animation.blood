@@ -1,0 +1,164 @@
+/// Animated GIF and WebP, one frame at a time: only the current frame is kept.
+namespace paint
+
+pub struct Animation {
+    priv file: Vec<u8>
+    priv kind: Kind
+    priv target: Target
+    /// The frame to show, already at the size asked for. Empty before the first `next`.
+    pub frame: Image = Image {}
+}
+
+priv enum Kind {
+    /// The file is broken past the point reached: nothing more comes.
+    Done
+    Gif { reader: image.GifReader }
+    Webp { reader: WebpReader }
+}
+
+/// Browsers and Qt take delays this short for "unset" and use a tenth of a second.
+priv const SHORTEST_MS: u32 = 10
+
+/// Opens a file for playing at `w` by `h` pixels, sized like `decode_image` does. `None` when it
+/// isn't a GIF or WebP with more than one frame: that's for `decode_image`.
+pub fn Animation.open(move file: Vec<u8>, w: u32, h: u32, fit: Fit) -> Option<Animation> {
+    let .Some(header) = image.probe(file, LIMITS) else { return .None }
+    let kind = match header.format {
+        .Gif => Kind.Gif(open_gif(file) ?? { return .None })
+        .Webp => Kind.Webp(open_webp(file) ?? { return .None })
+        _ => { return .None }
+    }
+    .Some(Animation { target: target(header.w, header.h, w, h, fit), file, kind })
+}
+
+priv fn open_gif(file: [u8]) -> Option<image.GifReader> {
+    let .Some(reader) = (try image.gif_open(file, LIMITS)).ok() else { return .None }
+    for _ in 0..2 { if gif_step(file, mut reader).is_none() { return .None } }
+    (try image.gif_open(file, LIMITS)).ok()
+}
+
+/// The next frame; damage ends the film like the last frame does.
+priv fn gif_step(file: [u8], mut reader: image.GifReader) -> Option<image.GifFrame> {
+    (try image.gif_next(file, mut reader)).ok() ?? .None
+}
+
+/// Decodes the next frame into `frame`, starting over after the last, and returns how many
+/// milliseconds it stays. `None` when the file turns out to be damaged: keep showing `frame`.
+pub fn Animation.next(mut a: Animation) -> Option<u32> {
+    let delay: u32 = 0
+    match move std.mem.replace(mut a.kind, Kind.Done) {
+        .Done => { return .None }
+        .Gif(reader) => {
+            let step = gif_step(a.file, mut reader)
+            if step.is_none() {
+                let .Some(again) = (try image.gif_open(a.file, LIMITS)).ok() else { return .None }
+                reader = move again
+                step = gif_step(a.file, mut reader)
+            }
+            let .Some(f) = step else { return .None }
+            a.frame = sized(reader.frame(), a.target)
+            delay = f.delay_ms
+            a.kind = .Gif(move reader)
+        }
+        .Webp(reader) => {
+            let .Some(stay) = webp_next(a.file, mut reader) else { return .None }
+            a.frame = crop(resample(reader.canvas, a.target.w, a.target.h), a.target.keep_w, a.target.keep_h)
+            delay = stay
+            a.kind = .Webp(move reader)
+        }
+    }
+    .Some(if delay <= SHORTEST_MS { 100 } else { delay })
+}
+
+/// Blood's `image` decodes the pictures in a WebP but doesn't play them, so this walks the container.
+priv struct WebpReader {
+    /// where each `ANMF` chunk's payload is
+    frames: Vec<Chunk>
+    at: u64 = 0
+    canvas: Image
+    /// what to erase before the next frame
+    erase: Rect = Rect {}
+}
+
+@derive(Copy)
+priv struct Chunk { name: u32, start: u64, end: u64 }
+
+priv const ANMF: u32 = 0x464d_4e41
+priv const ALPH: u32 = 0x4850_4c41
+
+/// The RIFF chunk at `at`, if it's all there.
+priv fn chunk(b: [u8], at: u64, end: u64) -> Option<Chunk> {
+    if end < 8 || at > end - 8 { return .None }
+    let len = std.bytes.load_u32_le(b, at + 4).to_u64()
+    if len > end - at - 8 { return .None }
+    .Some(Chunk { name: std.bytes.load_u32_le(b, at), start: at + 8, end: at + 8 + len })
+}
+
+/// Chunks are padded to even lengths.
+priv fn after(c: Chunk) -> u64 { c.end + (c.end - c.start) % 2 }
+
+priv fn open_webp(b: [u8]) -> Option<WebpReader> {
+    let .Some(header) = image.probe(b, LIMITS) else { return .None }
+    let frames: Vec<Chunk> = []
+    let at: u64 = 12
+    while chunk(b, at, b.len()) is .Some(c) {
+        if c.name == ANMF && c.end - c.start > 16 { frames.push(c) }
+        at = after(c)
+    }
+    if frames.len() < 2 { return .None }
+    let canvas = Image { w: header.w, h: header.h, px: Vec.filled(header.w.to_u64() * header.h.to_u64(), 0) }
+    .Some(WebpReader { frames, canvas })
+}
+
+/// Composes the next frame onto the canvas and returns its duration.
+priv fn webp_next(b: [u8], mut r: WebpReader) -> Option<u32> {
+    if r.at >= r.frames.len() {
+        r.at = 0
+        r.erase = Rect { w: r.canvas.w.to_f32(), h: r.canvas.h.to_f32() }
+    }
+    let f = r.frames[r.at]
+    let p = b[f.start..f.end]
+    let (x, y) = (std.bytes.load_u24_le(p, 0) * 2, std.bytes.load_u24_le(p, 3) * 2)
+    let flags = p[15]
+    let .Some(img) = (try image.decode(still_webp(p[16..p.len()]), LIMITS)).ok() else { return .None }
+    if x.to_u64() + img.w.to_u64() > r.canvas.w.to_u64() || y.to_u64() + img.h.to_u64() > r.canvas.h.to_u64() { return .None }
+
+    let c = Canvas { w: r.canvas.w, h: r.canvas.h, px: std.mem.take(mut r.canvas.px), clip: Rect { w: r.canvas.w.to_f32(), h: r.canvas.h.to_f32() } }
+    c.clear(r.erase)
+    let area = Rect { x: x.to_f32(), y: y.to_f32(), w: img.w.to_f32(), h: img.h.to_f32() }
+    // bit 1: replace what is there instead of blending with it
+    if flags & 2 != 0 { c.clear(area) }
+    c.composite(from_straight(img).into_canvas(), x.to_i32(), y.to_i32(), 1.0)
+    r.canvas.px = std.mem.take(mut c.px)
+    // bit 0: leave nothing of this frame for the next
+    r.erase = if flags & 1 != 0 { area } else { Rect {} }
+    r.at += 1
+    .Some(std.bytes.load_u24_le(p, 12))
+}
+
+/// A canvas holding the image's pixels.
+priv fn Image.into_canvas(move img: Image) -> Canvas {
+    Canvas { w: img.w, h: img.h, clip: Rect { w: img.w.to_f32(), h: img.h.to_f32() }, px: img.px }
+}
+
+/// The bitstream of one frame as a file of its own.
+priv fn still_webp(chunks: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(chunks.len() + 30)
+    out.push_str("RIFF")
+    out.push_u32_le(0)
+    out.push_str("WEBP")
+    if chunk(chunks, 0, chunks.len()) is .Some(first) {
+        let next = after(first)
+        if first.name == ALPH && chunk(chunks, next, chunks.len()) is .Some(vp8) && vp8.end - vp8.start >= 10 {
+            // alpha is only looked for in an extended file, whose header repeats the frame's size
+            let (w, h) = (std.bytes.load_u16_le(chunks, vp8.start + 6) & 0x3fff, std.bytes.load_u16_le(chunks, vp8.start + 8) & 0x3fff)
+            out.push_str("VP8X")
+            out.push_u32_le(10)
+            out.push_u32_le(0x10)
+            for side in [w, h] { out.push_u16_le(if side > 0 { side - 1 } else { 0 }); out.push_byte(0) }
+        }
+    }
+    out.push_bytes(chunks)
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    out.into_vec()
+}

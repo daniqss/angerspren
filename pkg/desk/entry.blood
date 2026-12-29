@@ -1,0 +1,245 @@
+/// Desktop entries: https://specifications.freedesktop.org/desktop-entry-spec/latest
+namespace desk
+
+/// One application of the menu.
+@derive(Eq, Show)
+pub struct Entry {
+    /// the file's path under `applications/` without `.desktop`, with `-` for `/`
+    pub id: str
+    pub name: str = ""
+    pub generic_name: str = ""
+    pub comment: str = ""
+    /// a name in the icon theme or a path
+    pub icon: str = ""
+    pub keywords: Vec<str> = []
+    /// `StartupWMClass`: the app id of its windows, when that isn't `id`
+    pub wm_class: str = ""
+    /// `Exec` without its field codes
+    pub command: Vec<str> = []
+    /// where to run it, or empty
+    pub cwd: str = ""
+    /// `command` needs a terminal around it
+    pub terminal: bool = false
+    /// whether the launcher lists it; windows and icons find it anyway
+    pub listed: bool = true
+    /// it removes entries with its id from the directories after it
+    priv hidden: bool = false
+    /// `listed` is also false when this program isn't there
+    priv try_exec: str = ""
+}
+
+/// The language of the user's messages, as in `es_ES.UTF-8@euro`.
+@derive(Eq, Show)
+pub struct Locale { pub language: str = "", pub country: str = "", pub modifier: str = "" }
+
+pub fn Locale.parse(text: view str) -> Locale {
+    let language = text.to_owned()
+    let modifier = cut_at(mut language, "@")
+    cut_at(mut language, ".")
+    let country = cut_at(mut language, "_")
+    // these mean no translation at all
+    if language == "C" || language == "POSIX" { return Locale {} }
+    Locale { language, country, modifier }
+}
+
+pub fn Locale.from_env() -> Locale needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { return Locale.parse(value) }
+    }
+    Locale {}
+}
+
+/// Cuts `text` at the first `mark` and returns what followed it.
+priv fn cut_at(mut text: str, mark: str) -> str {
+    let at = text.find_sub_in(0, text.len(), mark) ?? text.len()
+    let rest = if at == text.len() { "" } else { text[at + mark.len()..text.len()].clone() }
+    text = text[0..at].clone()
+    rest
+}
+
+/// How well a key's `[locale]` suits the user, by the order the spec gives; `.None` if not at all.
+priv fn Locale.rank(user: Locale, key: view str) -> Option<u32> {
+    let l = Locale.parse(key)
+    if l.language.is_empty() || l.language != user.language { return .None }
+    if !l.country.is_empty() && l.country != user.country { return .None }
+    if !l.modifier.is_empty() && l.modifier != user.modifier { return .None }
+    let country: u32 = if l.country.is_empty() { 0 } else { 2 }
+    let modifier: u32 = if l.modifier.is_empty() { 0 } else { 1 }
+    .Some(1 + country + modifier)
+}
+
+/// The best translation of one key so far.
+priv struct Translated { rank: u32 = 0, value: str = "" }
+
+priv fn Translated.offer(mut t: Translated, rank: u32, value: view str) {
+    if rank > t.rank || t.value.is_empty() { t = Translated { rank, value: value.to_owned() } }
+}
+
+/// Reads the file `path`, whose entry gets `id`. `desktops` is `$XDG_CURRENT_DESKTOP`, split.
+/// `.None` when it isn't an application with a name.
+pub fn Entry.parse(id: str, path: str, text: str, locale: Locale, desktops: Vec<str>) -> Option<Entry> {
+    let name = Translated {}
+    let generic_name = Translated {}
+    let comment = Translated {}
+    let icon = Translated {}
+    let keywords = Translated {}
+    let e = Entry { id: id.clone() }
+    let exec = ""
+    let application = false
+    let no_display = false
+    let shown = true
+    let inside = false
+    for line in text.lines_views() {
+        let line: view str = line.trim_view()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            // what follows are actions, with names and commands of their own
+            if inside { break }
+            inside = line == "[Desktop Entry]"
+            continue
+        }
+        if !inside { continue }
+        let eq = line.find_byte_in(0, line.len(), '=')
+        if eq == line.len() { continue }
+        let key: view str = line[0..eq].trim_end_view()
+        let value: view str = line[eq + 1..line.len()].trim_start_view()
+        let rank: u32 = 0
+        let bracket = key.find_byte_in(0, key.len(), '[')
+        if bracket < key.len() {
+            let close = key.find_byte_in(bracket, key.len(), ']')
+            let .Some(r) = locale.rank(key[bracket + 1..close]) else { continue }
+            rank = r
+        }
+        match key[0..bracket] {
+            "Name" => name.offer(rank, value)
+            "GenericName" => generic_name.offer(rank, value)
+            "Comment" => comment.offer(rank, value)
+            "Icon" => icon.offer(rank, value)
+            "Keywords" => keywords.offer(rank, value)
+            "Type" => { application = value == "Application" }
+            "Exec" => { exec = unescaped(value) }
+            "TryExec" => { e.try_exec = unescaped(value) }
+            "Path" => { e.cwd = unescaped(value) }
+            "StartupWMClass" => { e.wm_class = unescaped(value) }
+            "Terminal" => { e.terminal = value == "true" }
+            "NoDisplay" => { no_display = value == "true" }
+            "Hidden" => { e.hidden = value == "true" }
+            "OnlyShowIn" => { shown = shown && overlap(list(value), desktops) }
+            "NotShowIn" => { shown = shown && !overlap(list(value), desktops) }
+            _ => {}
+        }
+    }
+    e.name = unescaped(name.value)
+    e.generic_name = unescaped(generic_name.value)
+    e.comment = unescaped(comment.value)
+    e.icon = unescaped(icon.value)
+    e.keywords = list(keywords.value)
+    e.command = command(exec, e, path)
+    e.listed = shown && !no_display && !e.command.is_empty()
+    if e.hidden || application && !e.name.is_empty() { .Some(move e) } else { .None }
+}
+
+priv fn overlap(a: Vec<str>, b: Vec<str>) -> bool { a.find_index({ x => b.contains(x) }).is_some() }
+
+/// A value of type string: `\s`, `\n`, `\t`, `\r` and `\\` stand for others. Backslashes before
+/// anything else stay, since many files escape `Exec` once where the spec wants it twice.
+priv fn unescaped(value: str) -> str {
+    let out = ""
+    let escaped = false
+    for c in value.chars() {
+        if !escaped {
+            if c == '\\' { escaped = true } else { out.push_scalar(c) }
+            continue
+        }
+        escaped = false
+        match c {
+            's' => out.push(" ")
+            'n' => out.push("\n")
+            't' => out.push("\t")
+            'r' => out.push("\r")
+            '\\' => out.push("\\")
+            _ => {
+                out.push("\\")
+                out.push_scalar(c)
+            }
+        }
+    }
+    if escaped { out.push("\\") }
+    out
+}
+
+/// A `;` separated list, where `\;` is a semicolon of an item.
+priv fn list(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let item = ""
+    let escaped = false
+    for c in value.chars() {
+        if c == ';' && !escaped {
+            if !item.is_empty() { out.push(unescaped(item)) }
+            item = ""
+            continue
+        }
+        if c == ';' { item = item[0..item.len() - 1].clone() }
+        item.push_scalar(c)
+        escaped = c == '\\' && !escaped
+    }
+    if !item.is_empty() { out.push(unescaped(item)) }
+    out
+}
+
+/// Splits the `Exec` line of `e`, whose file is `path`, into arguments. Nothing is opened with the app, so the codes for files
+/// and urls vanish, with their argument when there's nothing else in it.
+priv fn command(exec: str, e: Entry, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arg = ""
+    // an argument that is there even if empty: `""`
+    let quoted = false
+    // the quote we are in; the spec only has double ones, but files use both
+    let quote: u64 = 0
+    let escaped = false
+    let percent = false
+    for c in exec.chars() {
+        if percent {
+            percent = false
+            match c {
+                '%' => arg.push("%")
+                'c' => arg.push(e.name)
+                'k' => arg.push(path)
+                'i' => {
+                    if !e.icon.is_empty() {
+                        if !arg.is_empty() { out.push(std.mem.take(mut arg)) }
+                        out.push("--icon")
+                        arg = e.icon.clone()
+                    }
+                }
+                // files, urls, and the codes that were deprecated
+                'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {}
+                _ => {
+                    arg.push("%")
+                    arg.push_scalar(c)
+                }
+            }
+        } else if escaped {
+            escaped = false
+            // in quotes only these need it
+            if quote != 0 && c != '"' && c != '`' && c != '$' && c != '\\' && c != quote { arg.push("\\") }
+            arg.push_scalar(c)
+        } else if c == '\\' {
+            escaped = true
+        } else if c == '%' {
+            percent = true
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { arg.push_scalar(c) }
+        } else if c == '"' || c == '\'' {
+            quote = c.to_u64()
+            quoted = true
+        } else if c == ' ' || c == '\t' || c == '\n' {
+            if !arg.is_empty() || quoted { out.push(std.mem.take(mut arg)) }
+            quoted = false
+        } else {
+            arg.push_scalar(c)
+        }
+    }
+    if !arg.is_empty() || quoted { out.push(move arg) }
+    out
+}

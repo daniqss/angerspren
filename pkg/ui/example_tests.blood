@@ -1,0 +1,74 @@
+/// The example of README.md, kept here so that it compiles and works.
+namespace ui.example
+
+enum Msg { Typed, Pick { row: u64 }, Point { row: u64 }, Volume, Close }
+
+struct State { apps: Vec<str>, search: ui.TextField, selected: u64, volume: f32, panel: ui.Reveal }
+
+/// Only reads the state: it may run more than once per frame.
+fn draw(s: State, t: ui.kit.Theme, mut v: ui.View<Msg>) {
+    let sliding = s.panel.slide(v.now(), .Bottom, 300.0)
+    v.moving(s.panel.moving(v.now()))
+    v.col("panel", ui.Box { w: .Px(400.0), h: .Px(300.0), pad: ui.Insets.all(12.0), gap: 12.0, bg: .Color(t.background), block: true }.slid(sliding)) { mut v =>
+        ui.kit.search_field(mut v, t, "search", s.search, "Search", "search", true, .Typed)
+        let list = ui.List { count: s.apps.len(), row: 56.0, gap: 2.0, focus: .Some(s.selected), scroll: ui.Scroll { bar: .Some(t.scroll_bar()) } }
+        v.list("list", ui.Box { w: .Fill, h: .Fill }, list) { mut v, i =>
+            ui.kit.list_row(mut v, t, "row", ui.kit.ListRow { title: s.apps[i], leading: .Symbol(.None), symbol: "apps", selected: i == s.selected })
+            v.on_click(.Pick(i))
+            v.on_enter(.Point(i))
+        }
+        ui.kit.volume_slider(mut v, t, "volume", ui.kit.Slider { value: s.volume }, .Volume)
+    }
+}
+
+fn update(mut s: State, move msg: Msg, info: ui.Info, now: u64) {
+    match msg {
+        .Typed => s.search.point(info)
+        .Pick(row) => { s.selected = row; s.panel.set(false, now) }
+        .Point(row) => s.selected = row
+        .Volume => s.volume = info.value
+        .Close => s.panel.set(false, now)
+    }
+}
+
+/// Keys go to the field first; what it ignores is the app's.
+fn key(mut s: State, key: ui.Key, mods: ui.Mods, now: u64) {
+    match s.search.key(key, mods) {
+        .Edited => s.selected = 0
+        .Ignored => match key {
+            .Down => s.selected = std.num.min(s.selected + 1, s.apps.len().saturating_sub(1))
+            .Up => s.selected = s.selected.saturating_sub(1)
+            .Escape => s.panel.set(false, now)
+            _ => {}
+        }
+        // Copy, Cut and Paste are for whoever owns the clipboard
+        _ => {}
+    }
+}
+
+test "the README's example picks a row and slides away" {
+    provide { paint.Fonts } {
+        let scene = ui.Scene.new<Msg>()
+        let canvas = paint.Canvas.new(0, 0)
+        let engine = paint.TextEngine.new(["monospace", "sans", "Material Symbols Rounded", "emoji"])
+        let images = ui.Images.new()
+        let t = ui.kit.Theme {}
+        let s = State { apps: ["Files", "Terminal", "Mail"], search: ui.TextField.new(), selected: 0, volume: 0.5, panel: ui.Reveal.new() }
+        s.panel.set(true, 0)
+        // one turn of the loop per time: input, events, frame
+        for now in [0u64, 300, 600, 900] {
+            if now == 300 { key(mut s, .Down, ui.Mods {}, now) }
+            if now == 600 {
+                scene.pointer_move(50.0, 130.0)
+                scene.pointer_button(.Left, true, now)
+                scene.pointer_button(.Left, false, now)
+            }
+            while scene.next_event() is .Some(e) { update(mut s, e.msg, e.info, now) }
+            let out = scene.render(mut canvas, mut engine, images, 1.0, 400.0, 300.0, now) { mut v => draw(s, t, mut v) }
+            // the panel is moving at 0 and 600
+            assert out.animating == (now % 600 == 0)
+        }
+        assert s.selected == 1 && !s.panel.active(900)
+        assert canvas.px[0] == 0
+    }
+}

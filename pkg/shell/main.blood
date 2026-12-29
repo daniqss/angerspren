@@ -1,0 +1,39 @@
+/// `angerspren` runs the shell; `angerspren ipc call TARGET FUNCTION [ARGS..]` talks to the running one.
+namespace shell
+
+priv const USAGE: str = "usage: angerspren                                   run the shell\n       angerspren ipc call TARGET FUNCTION [ARGS..]  control the running shell; try: ipc call menu help\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sys.Host, wayland.Xkb, wayland.Pixels, paint.Fonts } {
+        let args = std.os.args()
+        if args.is_empty() {
+            let .Some(h) = Host.open(std.os.current_euid() ?? 0) else { return 1 }
+            h.run()
+            return if h.quit { 0 } else { 1 }
+        }
+        if args.len() >= 4 && args[0] == "ipc" && args[1] == "call" { return call([args[i].clone() for i in 2..args.len()]) }
+        // what the shell runs to decode wallpapers
+        if args.len() == 5 && args[0] == "paint" { return paint_file(args[1..5]) }
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}
+
+/// Sends `words` to the running shell and prints its answer.
+priv fn call(words: Vec<str>) -> u8 needs { sys.Host, std.sys.Env, std.sys.Stdio } {
+    let path = ipc_path(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp")
+    let .Some(fd) = (try sys.connect(path)).ok() else { std.sys.Stdio.eprintln("angerspren isn't running"); return 1 }
+    let bytes = std.bytes.Bytes.new()
+    for w in words { bytes.push_str(w); bytes.push_byte(0) }
+    bytes.push_byte(0)
+    let _ = sys.send(fd, bytes, [])
+    let answer = std.bytes.Bytes.new()
+    loop {
+        let wait: Vec<sys.Poll> = [sys.Poll { fd, events: sys.POLLIN, revents: 0 }]
+        sys.poll(mut wait, 5000)
+        if wait[0].revents == 0 { std.sys.Stdio.eprintln("angerspren doesn't answer"); return 1 }
+        if sys.read(fd, mut answer) is .Closed { break } else { continue }
+    }
+    if !answer.is_empty() { let _ = try std.sys.Stdio.write_out("${std.text.from_utf8_lossy(answer)}\n") }
+    0
+}

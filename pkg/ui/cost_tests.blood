@@ -1,0 +1,28 @@
+namespace ui
+
+fn long_list(mut s: Stage, count: u64, hot: u64) -> Output needs { paint.Fonts } {
+    s.scene.render(mut s.canvas, mut s.engine, s.images, 1.0, 300.0, 400.0, 0) { mut v =>
+        v.list("list", Box { w: .Fill, h: .Fill }, List { count, row: 40.0, scroll: Scroll { bar: .Some(ScrollBar {}) } }) { mut v, i =>
+            let shade = v.animate_color("shade", if i == hot { paint.Color { r: 90, a: 255 } } else { paint.Color {} }, 0, .Linear)
+            v.row("row", Box { w: .Fill, h: .Fill, bg: .Color(shade), gap: 4.0 }) { mut v =>
+                v.icon("apps", Icon {})
+                v.text("a row of a list that is long", Text { w: .Fill })
+            }
+            v.on_click(.Row { n: i })
+        }
+    }
+}
+
+test "frames of a settled scene allocate nothing, and only the visible rows exist" {
+    provide { paint.Fonts } {
+        let s = stage()
+        for i in 0..4u64 { let _ = long_list(mut s, 100_000, i % 2) }
+        assert s.scene.v.t.nodes.len() < 60
+        let before = std.perf.heap_allocs()
+        for _ in 0..10u64 { let _ = long_list(mut s, 100_000, 1) }
+        assert std.perf.heap_allocs() == before
+        // a change costs the list of damage it returns
+        let out = long_list(mut s, 100_000, 2)
+        assert out.damage.len() == 1 && std.perf.heap_allocs() - before <= 4
+    }
+}

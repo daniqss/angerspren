@@ -1,0 +1,145 @@
+namespace wayland
+
+priv const LEFT: Rect = Rect { x: 0, y: 0, w: 1, h: 1 }
+priv const RIGHT: Rect = Rect { x: 1, y: 0, w: 1, h: 1 }
+
+test "damage is clipped, deduplicated and merged when there is too much" {
+    assert clip(Rect { x: -5, y: 2, w: 10, h: 100 }, 20, 10) == Rect { x: 0, y: 2, w: 5, h: 8 }
+    assert clip(Rect { x: std.i32.MAX, y: 0, w: std.i32.MAX, h: 1 }, 20, 10).is_empty()
+    assert clip(Rect { x: std.i32.MIN, y: 0, w: std.i32.MIN, h: 1 }, 20, 10).is_empty()
+    let set: Vec<Rect> = []
+    add_rect(mut set, Rect { x: 1, y: 1, w: 2, h: 2 })
+    add_rect(mut set, Rect { x: 1, y: 1, w: 1, h: 1 })
+    assert set.len() == 1
+    add_rect(mut set, Rect { x: 0, y: 0, w: 5, h: 5 })
+    assert set == [Rect { x: 0, y: 0, w: 5, h: 5 }]
+    for i in 0..MAX_RECTS { add_rect(mut set, Rect { x: 10 * i.to_i32(), y: 7, w: 1, h: 1 }) }
+    assert set == [Rect { x: 0, y: 0, w: 111, h: 8 }]
+}
+
+/// The application, the pool and the compositor sharing a surface of two tiles.
+@derive(Eq, Hash)
+priv struct Shared {
+    priv pool: Pool
+    /// Per slot, a bit for each tile that shows the newest frame.
+    priv fresh: [u8; 3]
+    /// Tiles the compositor shows out of date without having been told of damage.
+    priv untold: u8
+    /// The slot the compositor reads from, 3 when it copied it and let go.
+    priv shown: u64
+    /// Tiles that show the newest frame on screen.
+    priv screen: u8
+    /// The application still has to present the newest frame.
+    priv wants: bool
+    priv broken: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Turn {
+    /// The application draws a frame that differs in these tiles.
+    Draw { tiles: u8 }
+    /// It retries after a release told it to.
+    Retry
+    Commit
+    Release { slot: u64 }
+}
+
+@derive(Copy)
+priv struct Sharing { priv forgets_missed_damage: bool = false, priv writes_held: bool = false }
+
+priv fn tiles_of(rects: [Rect]) -> u8 {
+    let bits: u8 = 0
+    for r in rects { for x in r.x..r.x + r.w { bits |= 1u8 << x.to_u8() } }
+    bits
+}
+
+/// What `present` does with the pool, with the pixels reduced to "is this tile the newest".
+priv fn show(m: Sharing, mut s: Shared, tiles: u8) {
+    let damage: Vec<Rect> = []
+    if tiles & 1 != 0 { damage.push(LEFT) }
+    if tiles & 2 != 0 { damage.push(RIGHT) }
+    s.untold |= tiles
+    s.screen = s.screen & (3 ^ tiles)
+    for i in 0..3 { s.fresh[i] = s.fresh[i] & (3 ^ tiles) }
+    pool_damage(mut s.pool, 2, 1, damage)
+    if m.forgets_missed_damage { for slot in mut s.pool.slots { slot.stale = damage.clone() } }
+    if m.writes_held && s.shown < 3 { s.pool.slots[s.shown].hold = .Free }
+    let .Some(i) = pool_pick(mut s.pool) else { s.wants = true; return }
+    if s.shown == i { s.broken = true }
+    s.pool.slots[i].buffer = i.to_u32() + 1
+    s.fresh[i] = s.fresh[i] | tiles_of(s.pool.slots[i].stale)
+    s.untold = s.untold & (3 ^ tiles_of(s.pool.unshown))
+    pool_attached(mut s.pool, i)
+    s.wants = false
+}
+
+priv fn attached(s: Shared) -> Option<u64> { s.pool.slots.find_index { slot => slot.hold is .Attached } }
+
+impl verify.Model<Shared, Turn> for Sharing {
+    fn init(m: Self, mut out: Vec<Shared>) {
+        let s = Shared { pool: Pool {}, fresh: [0; 3], untold: 3, shown: 3, screen: 0, wants: false, broken: false }
+        show(m, mut s, 3)
+        out.push(s)
+    }
+    fn actions(_m: Self, s: Shared, mut out: Vec<Turn>) {
+        for tiles in 1u8..4 { out.push(.Draw { tiles }) }
+        if s.wants && !s.pool.starved { out.push(.Retry) }
+        if attached(s) is .Some(_) { out.push(.Commit) }
+        for slot in 0..s.pool.slots.len() {
+            // the compositor may keep the one it shows, but not the ones it replaced
+            if s.pool.slots[slot].hold is .Compositor { out.push(.Release { slot }) }
+        }
+    }
+    fn step(m: Self, before: Shared, a: Turn) -> Option<Shared> {
+        let s = before.clone()
+        match a {
+            .Draw { tiles } => show(m, mut s, tiles)
+            .Retry => show(m, mut s, 0)
+            .Commit => { s.shown = attached(s)?; s.screen = s.fresh[s.shown]; pool_committed(mut s.pool) }
+            .Release { slot } => {
+                if s.shown == slot { s.shown = 3 }
+                let _ = pool_released(mut s.pool, slot.to_u32() + 1)
+            }
+        }
+        .Some(s)
+    }
+    fn check(_m: Self, s: Shared, mut broken: Vec<verify.FailureId>) {
+        if s.broken { broken.push(verify.FailureId.invariant("wrote", verify.FailureKind.Custom("a held buffer"))) }
+        if attached(s) is .Some(i) && !s.wants && (s.fresh[i] != 3 || s.untold != 0) {
+            broken.push(verify.FailureId.invariant("showed", verify.FailureKind.Custom("old pixels")))
+        }
+        for i in 0..s.pool.slots.len() {
+            if s.fresh[i] | tiles_of(s.pool.slots[i].stale) != 3 {
+                broken.push(verify.FailureId.invariant("lost", verify.FailureKind.Custom("damage")))
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show) priv enum Hope { Newest }
+@derive(Copy, Eq, Hash, Show) priv enum Law { Commit, Release, Retry }
+
+impl verify.Temporal<Shared, Turn, Hope, Law> for Sharing {
+    fn holds(_m: Self, _p: Hope, s: Shared) -> bool { s.screen == 3 }
+    fn law(_m: Self, a: Turn) -> Option<Law> {
+        match a { .Commit => .Some(.Commit), .Release { .. } => .Some(.Release), .Retry => .Some(.Retry), .Draw { .. } => .None }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Commit => 0, .Release => 1, .Retry => 2 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.AlwaysEventually { pred: .Newest })
+        for law in [Law.Commit, .Release, .Retry] { fair.push(.Weak { law }) }
+    }
+}
+
+test "a held buffer is never written, no damage is lost and the newest frame always gets on screen" {
+    let sp = verify.spec<Sharing, Shared, Turn>(Sharing {})
+    let space = sp.explore(.{ name: "buffers", deadlock: true })
+    assert space.states_len() > 50
+    sp.liveness(space, .{ name: "buffers" })
+}
+
+test "the model notices a pool that forgets missed damage or writes a held buffer" {
+    let forgets = verify.spec<Sharing, Shared, Turn>(Sharing { forgets_missed_damage: true }).try_explore(.{ name: "buffers" }).verdict
+    let writes = verify.spec<Sharing, Shared, Turn>(Sharing { writes_held: true }).try_explore(.{ name: "buffers" }).verdict
+    assert forgets is .Violated { .. } && writes is .Violated { .. }
+}

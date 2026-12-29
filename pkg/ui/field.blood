@@ -1,0 +1,239 @@
+/// Editing one line of text: a value the app keeps, changes with keys, and shows with `View.field`.
+namespace ui
+
+/// Keys as an app sees them, whatever the keyboard layout made them from.
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Char { c: u32 }
+    Left, Right, Up, Down
+    Home, End, PageUp, PageDown
+    Backspace, Delete, Enter, Escape
+    /// shift+tab is `Tab` with `mods.shift`
+    Tab
+    Other
+}
+
+/// What a key did, and what the app still has to do about it.
+@derive(Eq, Show)
+pub enum Typed {
+    /// not an editing key: the app may use it
+    Ignored
+    /// the cursor or the selection changed
+    Moved
+    /// the text changed
+    Edited
+    /// put this on the clipboard
+    Copy { text: str }
+    /// the same, and the text changed
+    Cut { text: str }
+    /// ask for the clipboard and `insert` it
+    Paste
+}
+
+/// The cursor and the other end of the selection are always between two graphemes of the text.
+@derive(Eq, Show)
+pub struct TextField {
+    priv text: str = ""
+    priv cursor: u64 = 0
+    priv anchor: u64 = 0
+}
+
+pub fn TextField.new() -> TextField { TextField {} }
+
+pub fn TextField.text(f: TextField) -> view str { f.text }
+pub fn TextField.is_empty(f: TextField) -> bool { f.text.is_empty() }
+pub fn TextField.cursor(f: TextField) -> u64 { f.cursor }
+
+/// Byte range of the selection, empty at the cursor when nothing is selected.
+pub fn TextField.selection(f: TextField) -> (u64, u64) { (std.num.min(f.cursor, f.anchor), std.num.max(f.cursor, f.anchor)) }
+
+pub fn TextField.selected(f: TextField) -> view str {
+    let (from, to) = f.selection()
+    f.text[from..to]
+}
+
+/// Replaces everything, cursor at the end.
+pub fn TextField.set(mut f: TextField, text: str) {
+    f.clear()
+    f.insert(text)
+}
+
+pub fn TextField.clear(mut f: TextField) {
+    f.text.clear()
+    f.cursor = 0
+    f.anchor = 0
+}
+
+/// Types `text` over the selection. It's one line, so control characters become spaces.
+pub fn TextField.insert(mut f: TextField, text: str) {
+    let (from, to) = f.selection()
+    let all = std.text.with_capacity(f.text.len() + text.len())
+    let head: view str = f.text[0..from]
+    let tail: view str = f.text[to..f.text.len()]
+    all.push(head)
+    for c in text.chars() { if c < 32 || c == 127 { all.push(" ") } else { all.push_char(c) } }
+    let at = all.len()
+    all.push(tail)
+    f.text = move all
+    // what was typed may have joined the grapheme after it
+    f.cursor = f.snap(at)
+    f.anchor = f.cursor
+}
+
+/// The start of the grapheme `at` is in, or the end of the text.
+priv fn TextField.snap(f: TextField, at: u64) -> u64 {
+    if at >= f.text.len() { return f.text.len() }
+    let i: u64 = 0
+    while i < f.text.len() {
+        let next = f.text.next_grapheme(i)
+        if next > at { return i }
+        i = next
+    }
+    i
+}
+
+/// Puts the cursor at a byte offset, dragging the selection along with `extend`.
+pub fn TextField.move_to(mut f: TextField, at: u64, extend: bool = false) {
+    f.cursor = f.snap(at)
+    if !extend { f.anchor = f.cursor }
+}
+
+pub fn TextField.select_all(mut f: TextField) {
+    f.anchor = 0
+    f.cursor = f.text.len()
+}
+
+/// Selects the word at a byte offset.
+pub fn TextField.select_word(mut f: TextField, at: u64) {
+    let from = f.snap(at)
+    let to = from
+    let kind = if from < f.text.len() { f.kind(from) } else if from > 0 { f.kind(f.text.prev_grapheme(from)) } else { return }
+    while from > 0 && f.kind(f.text.prev_grapheme(from)) == kind { from = f.text.prev_grapheme(from) }
+    while to < f.text.len() && f.kind(to) == kind { to = f.text.next_grapheme(to) }
+    f.anchor = from
+    f.cursor = to
+}
+
+@derive(Copy, Eq)
+priv enum CharKind { Space, Word, Other }
+
+priv fn TextField.kind(f: TextField, at: u64) -> CharKind {
+    let c = f.text.decode_char(at).c
+    if std.text.is_whitespace(c) { .Space } else if std.text.is_alphanumeric(c) || c == '_' { .Word } else { .Other }
+}
+
+/// The start of the word before the cursor.
+priv fn TextField.word_before(f: TextField) -> u64 {
+    let i = f.cursor
+    while i > 0 && f.kind(f.text.prev_grapheme(i)) == .Space { i = f.text.prev_grapheme(i) }
+    if i == 0 { return 0 }
+    let kind = f.kind(f.text.prev_grapheme(i))
+    while i > 0 && f.kind(f.text.prev_grapheme(i)) == kind { i = f.text.prev_grapheme(i) }
+    i
+}
+
+/// The start of the word after the cursor.
+priv fn TextField.word_after(f: TextField) -> u64 {
+    let i = f.cursor
+    let n = f.text.len()
+    if i == n { return n }
+    let kind = f.kind(i)
+    while kind != .Space && i < n && f.kind(i) == kind { i = f.text.next_grapheme(i) }
+    while i < n && f.kind(i) == .Space { i = f.text.next_grapheme(i) }
+    i
+}
+
+/// Deletes the selection, or up to `other` when there is none.
+priv fn TextField.erase(mut f: TextField, other: u64) -> Typed {
+    if f.cursor == f.anchor { f.anchor = other }
+    if f.cursor == f.anchor { return .Moved }
+    f.insert("")
+    .Edited
+}
+
+/// Handles an editing key the way Qt's text inputs do. Enter, tab, up and down, and shortcuts that
+/// aren't about editing are `Ignored`.
+pub fn TextField.key(mut f: TextField, key: Key, mods: Mods) -> Typed {
+    if mods.alt || mods.logo { return .Ignored }
+    let n = f.text.len()
+    let (from, to) = f.selection()
+    let whole = from != to && !mods.shift
+    match key {
+        .Left => f.move_to(if mods.ctrl { f.word_before() } else if whole { from } else if f.cursor > 0 { f.text.prev_grapheme(f.cursor) } else { 0 }, mods.shift)
+        .Right => f.move_to(if mods.ctrl { f.word_after() } else if whole { to } else if f.cursor < n { f.text.next_grapheme(f.cursor) } else { n }, mods.shift)
+        .Home => f.move_to(0, mods.shift)
+        .End => f.move_to(n, mods.shift)
+        .Backspace => {
+            let other = if mods.ctrl { f.word_before() } else if f.cursor > 0 { f.text.prev_grapheme(f.cursor) } else { 0 }
+            return f.erase(other)
+        }
+        .Delete => {
+            if mods.shift { return .Ignored }
+            let other = if mods.ctrl { f.word_after() } else if f.cursor < n { f.text.next_grapheme(f.cursor) } else { n }
+            return f.erase(other)
+        }
+        .Char(c) => {
+            if !mods.ctrl {
+                let .Some(printable) = std.text.Char.check(c) else { return .Ignored }
+                if c < 32 || c == 127 { return .Ignored }
+                let typed = ""
+                typed.push_char(printable)
+                f.insert(typed)
+                return .Edited
+            }
+            match c {
+                'a' => f.select_all()
+                'v' => return .Paste
+                'c' => return if from == to { .Moved } else { .Copy(f.selected().to_owned()) }
+                'x' => {
+                    if from == to { return .Moved }
+                    let text = f.selected().to_owned()
+                    f.insert("")
+                    return .Cut(move text)
+                }
+                _ => return .Ignored
+            }
+        }
+        _ => return .Ignored
+    }
+    .Moved
+}
+
+/// Follows the pointer: the details of the event a `View.field` sent.
+pub fn TextField.point(mut f: TextField, info: Info) {
+    if info.what != .Caret { return }
+    match info.presses {
+        // still dragging
+        0 => f.move_to(info.index, true)
+        1 => f.move_to(info.index, info.mods.shift)
+        2 => f.select_word(info.index)
+        _ => f.select_all()
+    }
+}
+
+/// How a field looks. Give it a frame, padding and an icon by putting it into a `Box`.
+@derive(Copy, Eq, Show)
+pub struct FieldLook {
+    pub family: u32 = MONO
+    pub size: f32 = 14.0
+    pub weight: u32 = 400
+    pub w: Size = .Fill
+    /// draws the cursor
+    pub focused: bool = true
+    pub color: paint.Color = paint.Color { r: 255, g: 255, b: 255, a: 255 }
+    pub placeholder: paint.Color = paint.Color { r: 128, g: 128, b: 128, a: 255 }
+    pub selection: paint.Color = paint.Color { r: 80, g: 120, b: 255, a: 255 }
+    pub selected: paint.Color = paint.Color { r: 255, g: 255, b: 255, a: 255 }
+}
+
+@derive(Copy)
+priv struct FieldNode {
+    text: Span
+    placeholder: Span
+    from: u64
+    to: u64
+    cursor: u64
+    look: FieldLook
+    /// how far the text is scrolled sideways: the `from` of this scroll state
+    state: u64
+}

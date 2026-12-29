@@ -1,0 +1,8 @@
+/// `desk`: what the shell computes from files and from the output of programs.
+Package {
+    name: "desk"
+    // .Stdio is for `desk.probe`
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "time", source: .Blood, caps: [.Fs] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

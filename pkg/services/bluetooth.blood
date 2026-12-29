@@ -1,0 +1,249 @@
+/// Bluetooth adapters and devices through BlueZ.
+namespace services
+
+priv const BLUEZ: str = "org.bluez"
+priv const BLUEZ_ADAPTER: str = "org.bluez.Adapter1"
+priv const BLUEZ_DEVICE: str = "org.bluez.Device1"
+priv const BLUEZ_BATTERY: str = "org.bluez.Battery1"
+priv const BLUEZ_AGENT: str = "org.bluez.Agent1"
+priv const OBJECTS: str = "org.freedesktop.DBus.ObjectManager"
+priv const AGENT_PATH: str = "/org/angerspren/agent"
+
+@derive(Eq, Show)
+pub struct Adapter {
+    pub path: str
+    pub name: str = ""
+    pub powered: bool = false
+    pub discovering: bool = false
+}
+
+/// What we asked a device to do and it hasn't finished.
+@derive(Copy, Eq, Show)
+pub enum Busy { No, Connecting, Disconnecting, Pairing }
+
+@derive(Eq, Show)
+pub struct BtDevice {
+    pub path: str
+    pub adapter: str = ""
+    /// The name the user gave it, or its own, or its address with dashes.
+    pub name: str = ""
+    pub address: str = ""
+    /// A freedesktop icon name such as `audio-headset`.
+    pub icon: str = ""
+    pub paired: bool = false
+    pub trusted: bool = false
+    pub connected: bool = false
+    /// 0 to 100, when it reports one.
+    pub battery: Option<i64> = .None
+    pub busy: Busy = .No
+    /// The call behind `busy`.
+    priv call: u32 = 0
+}
+
+pub fn BtDevice.title(d: BtDevice) -> str { if d.name != "" { d.name.clone() } else { d.address.clone() } }
+
+pub fn BtDevice.state_text(d: BtDevice) -> str {
+    match d.busy {
+        .Connecting => "Connecting…"
+        .Disconnecting => "Disconnecting…"
+        .Pairing => "Pairing…"
+        .No => if d.connected { "Connected" } else if d.paired { "Paired" } else { d.address.clone() }
+    }
+}
+
+/// The Material symbol for its kind.
+pub fn BtDevice.symbol(d: BtDevice) -> str {
+    // the first match counts: `audio-headset` is a headset
+    let symbols = [
+        ("headset", "headphones"), ("headphone", "headphones"), ("audio", "speaker"), ("phone", "smartphone"), ("mouse", "mouse")
+        ("keyboard", "keyboard"), ("gaming", "sports_esports"), ("joystick", "sports_esports"), ("computer", "computer")
+    ]
+    for (word, symbol) in symbols { if d.icon.contains(word) { return symbol.clone() } }
+    "bluetooth"
+}
+
+pub struct Bluetooth {
+    pub adapters: Vec<Adapter>
+    pub devices: Vec<BtDevice>
+    priv listing: u32
+    /// Whether BlueZ knows our pairing agent.
+    priv agent: bool
+}
+
+pub fn Bluetooth.new() -> Bluetooth { Bluetooth { adapters: [], devices: [], listing: 0, agent: false } }
+
+/// The adapter everything below acts on.
+pub fn Bluetooth.adapter(b: Bluetooth) -> Option<view Adapter> { b.adapters.get_view(0) }
+
+pub fn Bluetooth.find(b: Bluetooth, path: str) -> Option<view BtDevice> {
+    for i in 0..b.devices.len() { if b.devices[i].path == path { return .Some(b.devices[i]) } }
+    .None
+}
+
+/// The adapter's devices as listed: connected, then paired, then found by the scan, each by name.
+pub fn Bluetooth.rows(b: Bluetooth) -> Vec<BtDevice> {
+    let .Some(adapter) = b.adapter() else { return [] }
+    let out = b.devices.filter { d => d.adapter == adapter.path }
+    out.sort_by { x, y =>
+        let by_rank = rank(x).cmp(rank(y))
+        if by_rank != .Equal { by_rank } else { x.name.lower().cmp(y.name.lower()) }
+    }
+    out
+}
+
+priv fn rank(d: BtDevice) -> u64 { if d.connected { 0 } else if d.paired { 1 } else { 2 } }
+
+/// The Material symbol in the bar.
+pub fn Bluetooth.bar_icon(b: Bluetooth) -> str {
+    if !(b.adapter() is .Some(a) && a.powered) { return "bluetooth_disabled" }
+    if b.devices.any({ d => d.connected }) { "bluetooth_connected" } else { "bluetooth" }
+}
+
+/// The names of what is connected.
+pub fn Bluetooth.bar_label(b: Bluetooth) -> str { std.text.join([d.name.clone() for d in b.devices if d.connected], ", ") }
+
+/// The line under the adapter's name.
+pub fn Bluetooth.summary(b: Bluetooth) -> str {
+    let .Some(a) = b.adapter() else { return "bluetooth is unavailable" }
+    if !a.powered { return "off" }
+    if a.discovering { "scanning for devices…" } else { "${b.rows().count { d => d.connected }} connected" }
+}
+
+pub fn Bluetooth.toggle_power(b: Bluetooth, mut bus: Bus) {
+    if b.adapter() is .Some(a) { bus.conn.set_property(BLUEZ, a.path, BLUEZ_ADAPTER, "Powered", .Bool(!a.powered)) }
+}
+
+pub fn Bluetooth.toggle_scan(b: Bluetooth, mut bus: Bus) {
+    if b.adapter() is .Some(a) {
+        bus.conn.tell(BLUEZ, a.path, BLUEZ_ADAPTER, if a.discovering { "StopDiscovery" } else { "StartDiscovery" }, [])
+    }
+}
+
+/// Unpairs a device and drops it from the list.
+pub fn Bluetooth.forget(b: Bluetooth, mut bus: Bus, path: str) {
+    if b.find(path) is .Some(d) { bus.conn.tell(BLUEZ, d.adapter, BLUEZ_ADAPTER, "RemoveDevice", [dbus.Value.path(path)]) }
+}
+
+/// A click on a device: disconnects it, connects it, or pairs it the first time.
+pub fn Bluetooth.activate(mut b: Bluetooth, mut bus: Bus, path: str) {
+    let .Some(found) = b.find(path) else { return }
+    let (connected, paired) = (found.connected, found.paired)
+    if connected { b.disconnect(mut bus, path) } else if paired { b.connect(mut bus, path) } else { b.pair(mut bus, path) }
+}
+
+pub fn Bluetooth.connect(mut b: Bluetooth, mut bus: Bus, path: str) { b.ask(mut bus, path, "Connect", .Connecting) }
+pub fn Bluetooth.disconnect(mut b: Bluetooth, mut bus: Bus, path: str) { b.ask(mut bus, path, "Disconnect", .Disconnecting) }
+
+/// Pairs a device, trusting it first so that it reconnects by itself later.
+pub fn Bluetooth.pair(mut b: Bluetooth, mut bus: Bus, path: str) {
+    if !(b.find(path) is .Some(d) && d.busy is .No) { return }
+    // only now, and never as the default agent: we speak for the pairings we start and no others
+    if !b.agent { bus.conn.tell(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", [dbus.Value.path(AGENT_PATH), dbus.Value.str("NoInputNoOutput")]) }
+    b.agent = true
+    bus.conn.set_property(BLUEZ, path, BLUEZ_DEVICE, "Trusted", .Bool(true))
+    b.ask(mut bus, path, "Pair", .Pairing)
+}
+
+priv fn Bluetooth.ask(mut b: Bluetooth, mut bus: Bus, path: str, member: str, busy: Busy) {
+    for d in mut b.devices {
+        if d.path != path || !(d.busy is .No) { continue }
+        d.call = bus.conn.call(BLUEZ, path, BLUEZ_DEVICE, member, [])
+        d.busy = busy
+        bus.raise(.BluetoothChanged)
+    }
+}
+
+pub fn Bluetooth.start(mut b: Bluetooth, mut bus: Bus) {
+    bus.conn.add_match("type='signal',sender='$BLUEZ',interface='$OBJECTS'")
+    for iface in [BLUEZ_ADAPTER, BLUEZ_DEVICE, BLUEZ_BATTERY] {
+        bus.conn.add_match("type='signal',sender='$BLUEZ',interface='${dbus.PROPERTIES}',arg0='$iface'")
+    }
+    b.load(mut bus)
+}
+
+pub fn Bluetooth.load(mut b: Bluetooth, mut bus: Bus) { b.listing = bus.conn.call(BLUEZ, "/", OBJECTS, "GetManagedObjects", []) }
+
+/// Forgets everything, as after BlueZ stopped.
+pub fn Bluetooth.clear(mut b: Bluetooth, mut bus: Bus) {
+    let empty = Bluetooth.new()
+    b = empty
+    bus.raise(.BluetoothChanged)
+}
+
+/// Answers BlueZ's questions while pairing; `false` when `m` isn't one.
+pub fn Bluetooth.serve(b: Bluetooth, mut bus: Bus, m: dbus.Message) -> bool {
+    if m.path != AGENT_PATH || m.iface != BLUEZ_AGENT { return false }
+    let known = b.find(m.str_at(0)) is .Some(d) && (d.trusted || d.busy is .Pairing)
+    match m.member {
+        "Release" | "Cancel" => bus.conn.reply(m, [])
+        "RequestAuthorization" | "RequestConfirmation" | "AuthorizeService" if known => bus.conn.reply(m, [])
+        _ => bus.conn.reply_error(m, "org.bluez.Error.Rejected", "no")
+    }
+    true
+}
+
+pub fn Bluetooth.handle(mut b: Bluetooth, mut bus: Bus, m: dbus.Message) {
+    if m.reply_to != 0 {
+        if m.reply_to == b.listing {
+            if answer(m).as_entries() is .Some(objects) {
+                for o in objects { b.add(mut bus, o.key.text(), o.value) }
+            }
+            return
+        }
+        for d in mut b.devices {
+            if d.call == m.reply_to { d.call = 0; d.busy = .No; bus.raise(.BluetoothChanged) }
+        }
+    } else if m.is_signal(OBJECTS, "InterfacesAdded") {
+        if m.arg(1) is .Some(ifaces) { b.add(mut bus, m.str_at(0), ifaces) }
+    } else if m.is_signal(OBJECTS, "InterfacesRemoved") {
+        let gone = if m.arg(1) is .Some(v) { v.to_strs() } else { [] }
+        let path = m.str_at(0)
+        if gone.contains(BLUEZ_ADAPTER) { b.adapters.retain { a => a.path != path } }
+        if gone.contains(BLUEZ_DEVICE) { b.devices.retain { d => d.path != path } }
+        if gone.contains(BLUEZ_BATTERY) { for d in mut b.devices { if d.path == path { d.battery = .None } } }
+        bus.raise(.BluetoothChanged)
+    } else if property_change(m) is .Some((iface, props)) {
+        b.describe(mut bus, m.path, iface, props)
+    }
+}
+
+/// Learns the interfaces of the object at `path`, new or not.
+priv fn Bluetooth.add(mut b: Bluetooth, mut bus: Bus, path: str, ifaces: dbus.Value) {
+    if !dbus.is_path(path) { return }
+    if ifaces.get(BLUEZ_ADAPTER).is_some() && !b.adapters.any({ a => a.path == path }) { b.adapters.push(Adapter { path: path.clone() }) }
+    if ifaces.get(BLUEZ_DEVICE).is_some() && b.find(path).is_none() { b.devices.push(BtDevice { path: path.clone() }) }
+    for iface in [BLUEZ_ADAPTER, BLUEZ_DEVICE, BLUEZ_BATTERY] {
+        if ifaces.get(iface) is .Some(props) { b.describe(mut bus, path, iface, props) }
+    }
+}
+
+priv fn Bluetooth.describe(mut b: Bluetooth, mut bus: Bus, path: str, iface: str, props: dbus.Value) {
+    for a in mut b.adapters {
+        if a.path != path || iface != BLUEZ_ADAPTER { continue }
+        let before = a.clone()
+        set_text(mut a.name, props, "Alias")
+        set_flag(mut a.powered, props, "Powered")
+        set_flag(mut a.discovering, props, "Discovering")
+        if before != a { bus.raise(.BluetoothChanged) }
+    }
+    for d in mut b.devices {
+        if d.path != path { continue }
+        let before = d.clone()
+        if iface == BLUEZ_DEVICE { d.describe(props) }
+        if iface == BLUEZ_BATTERY && props.get("Percentage") is .Some(v) { d.battery = v.as_i64() }
+        // a scan reports signal strength constantly, which nobody shows
+        if before != d { bus.raise(.BluetoothChanged) }
+    }
+}
+
+priv fn BtDevice.describe(mut d: BtDevice, props: dbus.Value) {
+    let before = d.connected
+    set_text(mut d.adapter, props, "Adapter")
+    set_text(mut d.name, props, "Alias")
+    set_text(mut d.address, props, "Address")
+    set_text(mut d.icon, props, "Icon")
+    set_flag(mut d.paired, props, "Paired")
+    set_flag(mut d.trusted, props, "Trusted")
+    set_flag(mut d.connected, props, "Connected")
+    if d.connected != before && d.busy is .Connecting | .Disconnecting { d.busy = .No; d.call = 0 }
+}

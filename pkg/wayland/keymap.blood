@@ -1,0 +1,130 @@
+/// Turning key codes into text with libxkbcommon, and repeating held keys.
+namespace wayland
+
+/// libxkbcommon. Its objects are opaque handles, 0 when it returned NULL.
+pub extern service Xkb {
+    priv fn context_new(flags: i32) -> u64 = "xkb_context_new"
+    priv fn keymap_new(context: u64, text: [u8], format: i32, flags: i32) -> u64 = "xkb_keymap_new_from_buffer"
+    priv fn keymap_unref(keymap: u64) -> () = "xkb_keymap_unref"
+    priv fn repeats(keymap: u64, code: u32) -> i32 = "xkb_keymap_key_repeats"
+    priv fn state_new(keymap: u64) -> u64 = "xkb_state_new"
+    priv fn state_unref(state: u64) -> () = "xkb_state_unref"
+    priv fn update(state: u64, depressed: u32, latched: u32, locked: u32, d: u32, l: u32, group: u32) -> i32 = "xkb_state_update_mask"
+    priv fn keysym(state: u64, code: u32) -> u32 = "xkb_state_key_get_one_sym"
+    priv fn utf8(state: u64, code: u32, mut into: [u8]) -> i32 = "xkb_state_key_get_utf8"
+    priv fn table_new(context: u64, locale: std.ffi.CStr, flags: i32) -> u64 = "xkb_compose_table_new_from_locale"
+    priv fn compose_new(table: u64, flags: i32) -> u64 = "xkb_compose_state_new"
+    priv fn feed(compose: u64, keysym: u32) -> i32 = "xkb_compose_state_feed"
+    priv fn status(compose: u64) -> i32 = "xkb_compose_state_get_status"
+    priv fn compose_keysym(compose: u64) -> u32 = "xkb_compose_state_get_one_sym"
+    priv fn compose_utf8(compose: u64, mut into: [u8]) -> i32 = "xkb_compose_state_get_utf8"
+}
+
+/// A keymap is about 60 KiB of text.
+priv const MAX_KEYMAP: u32 = 1 << 22
+
+@derive(Copy)
+priv struct Repeat { priv surface: SurfaceId, priv code: u32, priv at: u64 }
+
+priv struct Keyboard {
+    priv locale: str
+    priv context: u64 = 0
+    priv keymap: u64 = 0
+    priv state: u64 = 0
+    priv compose: u64 = 0
+    /// Milliseconds between repeats, 0 when they are off, and before the first.
+    priv interval: u64 = 40
+    priv delay: u64 = 600
+    priv repeat: Option<Repeat> = .None
+}
+
+/// The next thing that happened. Keys become text here, in the order they were typed.
+pub fn Client.next_event(mut c: Client) -> Option<Event> needs { Xkb, sys.Host } {
+    while c.steps.pop_front() is .Some(step) {
+        match move step {
+            .Emit { event } => return .Some(event)
+            .Keymap { fd, size } => {
+                load(mut c.keys, fd, size)
+                c.fds_to_close.push(fd)
+            }
+            .Locks { depressed, latched, locked, group } => {
+                if c.keys.state != 0 { let _ = Xkb.update(c.keys.state, depressed, latched, locked, 0, 0, group) }
+            }
+            .RepeatInfo { rate, delay } => {
+                c.keys.interval = if rate <= 0 { 0 } else { std.num.max(1000 / rate, 5).to_u64() }
+                c.keys.delay = std.num.clamp(delay, 0, 10000).to_u64()
+            }
+            .Key { surface, code, pressed, repeat, mods, now } => return .Some(key(mut c.keys, surface, code, pressed, repeat, mods, now))
+            .Unfocus { surface } => {
+                c.keys.repeat = .None
+                return .Some(.KeyboardLeave { surface })
+            }
+        }
+    }
+    .None
+}
+
+/// When `tick` must be called for the held key, on the clock given to `receive`. `None` when idle.
+/// Drain `next_event` first.
+pub fn Client.next_deadline(c: Client) -> Option<u64> { if c.keys.repeat is .Some(r) { .Some(r.at) } else { .None } }
+
+/// Repeats the held key if it is due. A late call repeats once, not once per missed deadline.
+pub fn Client.tick(mut c: Client, now_ms: u64) {
+    let .Some(r) = c.keys.repeat else { return }
+    if now_ms < r.at { return }
+    c.keys.repeat = .Some(Repeat { at: now_ms.saturating_add(c.keys.interval), ..r })
+    c.steps.push_back(.Key { surface: r.surface, code: r.code, pressed: true, repeat: true, mods: c.mods, now: now_ms })
+}
+
+priv fn key(mut k: Keyboard, surface: SurfaceId, code: u32, pressed: bool, repeat: bool, mods: Mods, now: u64) -> Event needs { Xkb } {
+    let keysym: u32 = if k.state == 0 { 0 } else { Xkb.keysym(k.state, code) }
+    let typed = ""
+    if pressed && k.state != 0 {
+        if !repeat && Xkb.repeats(k.keymap, code) == 1 {
+            k.repeat = if k.interval == 0 { .None } else { .Some(Repeat { surface, code, at: now.saturating_add(k.delay) }) }
+        }
+        // 0 is an ordinary key, 1 a dead key waiting, 2 a finished sequence, 3 a failed one
+        let composing = if repeat || k.compose == 0 || Xkb.feed(k.compose, keysym) == 0 { 0 } else { Xkb.status(k.compose) }
+        let bytes: [u8; 64] = [0; 64]
+        let len: i32 = match composing {
+            0 => Xkb.utf8(k.state, code, mut bytes)
+            2 => { keysym = Xkb.compose_keysym(k.compose); Xkb.compose_utf8(k.compose, mut bytes) }
+            _ => 0
+        }
+        typed = text_of(bytes, len)
+    } else if k.repeat is .Some(r) && r.code == code { k.repeat = .None }
+    .Key { surface, code, keysym, text: move typed, mods, pressed, repeat }
+}
+
+/// What libxkbcommon wrote, unless it is a control character such as Ctrl+C's.
+priv fn text_of(bytes: [u8], len: i32) -> str {
+    if len <= 0 || len.to_u64() >= bytes.len() || bytes[0] < 32 || bytes[0] == 127 { return "" }
+    std.bytes.to_str(bytes[0..len.to_u64()]) ?? ""
+}
+
+/// Replaces the keymap; one that can't be read or parsed leaves the old one.
+priv fn load(mut k: Keyboard, fd: i32, size: u32) needs { Xkb, sys.Host } {
+    if size == 0 || size > MAX_KEYMAP { return }
+    let text = sys.read_all_at(fd, size.to_u64()) catch { std.os.Errno { .. } => return }
+    if k.context == 0 {
+        k.context = Xkb.context_new(0)
+        if k.context == 0 { return }
+        k.compose = open_compose(k)
+    }
+    // the text ends at its NUL
+    let keymap = Xkb.keymap_new(k.context, text[0..std.bytes.find_byte(text, 0, text.len(), 0)], 1, 0)
+    if keymap == 0 { return }
+    if k.state != 0 { Xkb.state_unref(k.state) }
+    if k.keymap != 0 { Xkb.keymap_unref(k.keymap) }
+    k.keymap = keymap
+    k.state = Xkb.state_new(keymap)
+    k.repeat = .None
+}
+
+priv fn open_compose(k: Keyboard) -> u64 needs { Xkb } {
+    provide { std.mem.Arena } {
+        let locale = std.ffi.CStr.from_str(k.locale) catch { std.Malformed { .. } => c"C" }
+        let table = Xkb.table_new(k.context, locale, 0)
+        if table == 0 { 0 } else { Xkb.compose_new(table, 0) }
+    }
+}

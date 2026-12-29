@@ -1,0 +1,124 @@
+/// Turning files into premultiplied pixels of the size they're shown at.
+namespace paint
+
+priv fn from_straight(img: view image.Image) -> Image {
+    let out = Image { w: img.w, h: img.h, px: Vec.with_capacity(img.w.to_u64() * img.h.to_u64()) }
+    let bytes = img.pixels.view_of()
+    for i in 0..bytes.len() / 4 {
+        let p = std.bytes.load_u32_le(bytes, i * 4)
+        let rgb = ((p & 255) << 16) | (p & 0xff00) | ((p >> 16) & 255)
+        out.px.push(scale(rgb | 0xff00_0000, p >> 24))
+    }
+    out
+}
+
+priv fn to_straight(img: Image) -> image.Image {
+    let out = std.bytes.Bytes.with_capacity(img.px.len() * 4)
+    for p in img.px {
+        let a = p >> 24
+        for shift in [16u32, 8, 0] {
+            let v = (p >> shift) & 255
+            out.push_byte(if a == 0 { 0 } else { std.num.min((v * 255 + a / 2) / a, 255).to_u8() })
+        }
+        out.push_byte(a.to_u8())
+    }
+    image.Image { w: img.w, h: img.h, pixels: out.into_vec() }
+}
+
+/// `img` at another size, smoothly. A size of zero, or one too big to hold, gives an empty image.
+pub fn resample(img: Image, w: u32, h: u32) -> Image {
+    if !whole(img) || w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { return Image {} }
+    if w == img.w && h == img.h { return img.clone() }
+    let .Some(out) = (try image.resample(to_straight(img), w, h, .Bilinear)).ok() else { return Image {} }
+    from_straight(out)
+}
+
+/// A screen is 8 megapixels and the biggest wallpapers about 60; anything past this isn't decoded.
+priv const LIMITS: image.Caps = image.Caps { max_pixels: 64_000_000 }
+
+/// The size to scale a `w` by `h` picture to, and the size left of it after cropping.
+@derive(Copy, Eq, Show)
+priv struct Target { w: u32, h: u32, keep_w: u32, keep_h: u32 }
+
+/// Zero for a wanted side means whatever the other one, or the picture itself, says.
+priv fn target(w: u32, h: u32, want_w: u32, want_h: u32, mode: Fit) -> Target {
+    let (iw, ih) = (w.to_f32().max(1.0), h.to_f32().max(1.0))
+    let (bw, bh) = match (want_w, want_h) {
+        (0, 0) => (iw, ih)
+        (0, y) => (iw * y.to_f32() / ih, y.to_f32())
+        (x, 0) => (x.to_f32(), ih * x.to_f32() / iw)
+        (x, y) => (x.to_f32(), y.to_f32())
+    }
+    let (kx, ky) = (bw / iw, bh / ih)
+    let (sw, sh) = match mode {
+        .Stretch => (bw, bh)
+        .Cover => (iw * kx.max(ky), ih * kx.max(ky))
+        .Contain => (iw * kx.min(ky), ih * kx.min(ky))
+    }
+    let (rw, rh) = (side_of(sw), side_of(sh))
+    Target { w: rw, h: rh, keep_w: std.num.min(rw, side_of(bw)), keep_h: std.num.min(rh, side_of(bh)) }
+}
+
+priv fn side_of(v: f32) -> u32 { v.round().clamp(1.0, MAX_SIDE.to_f32()).to_u32() }
+
+/// The middle `w` by `h` of `img`.
+priv fn crop(move img: Image, w: u32, h: u32) -> Image {
+    if w >= img.w && h >= img.h { return img }
+    let (x, y) = (((img.w - w) / 2).to_u64(), ((img.h - h) / 2).to_u64())
+    let out = Image { w, h, px: Vec.with_capacity(w.to_u64() * h.to_u64()) }
+    for row in y..y + h.to_u64() {
+        let at = row * img.w.to_u64() + x
+        for p in img.px.view_of()[at..at + w.to_u64()] { out.px.push(p) }
+    }
+    out
+}
+
+priv fn sized(img: view image.Image, t: Target) -> Image {
+    if t.w == img.w && t.h == img.h { return crop(from_straight(img), t.keep_w, t.keep_h) }
+    let .Some(out) = (try image.resample(img, t.w, t.h, .Bilinear)).ok() else { return Image {} }
+    crop(from_straight(out), t.keep_w, t.keep_h)
+}
+
+/// Decodes a file for showing at `w` by `h` pixels: `Contain` gives the biggest image that fits,
+/// `Cover` one of exactly that size with the longer side cropped. 0 for a side leaves it to the
+/// other one, and 0 for both keeps the file's own size.
+pub fn decode_image(bytes: [u8], w: u32, h: u32, fit: Fit) -> Result<Image, str> {
+    if looks_like_svg(bytes) { return decode_svg(bytes, w, h, fit) }
+    let .Some(header) = image.probe(bytes, LIMITS) else { return .Err("not an image, or too big") }
+    let t = target(header.w, header.h, w, h, fit)
+    let decoded = try {
+        if header.format == .Jpeg {
+            // JPEG can skip detail that scaling down would throw away
+            let scale: u32 = 8
+            while scale > 1 && header.w * scale / 16 >= t.w && header.h * scale / 16 >= t.h { scale /= 2 }
+            image.jpeg_decode_with(bytes, LIMITS, image.JpegOptions { scale })?
+        } else { image.decode(bytes, LIMITS)? }
+    } catch {
+        image.Error.Malformed => { return .Err("damaged image") }
+        image.Error.Unsupported => { return .Err("unsupported kind of image") }
+        image.Error.PixelLimit { .. } => { return .Err("image too big") }
+    }
+    let out = sized(decoded, t)
+    if out.px.is_empty() { .Err("image too big") } else { .Ok(out) }
+}
+
+priv fn looks_like_svg(bytes: [u8]) -> bool {
+    let head = bytes[0..std.num.min(bytes.len(), 4096)]
+    let i: u64 = if head.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+    while i < head.len() && (head[i] == ' ' || head[i] == '\n' || head[i] == '\r' || head[i] == '\t') { i += 1 }
+    i < head.len() && head[i] == '<'
+}
+
+priv fn decode_svg(bytes: [u8], w: u32, h: u32, fit: Fit) -> Result<Image, str> {
+    let .Some(doc) = svg_icons.Doc.parse(bytes) else { return .Err("damaged SVG") }
+    let (nw, nh) = doc.size()
+    let t = target(side_of(nw), side_of(nh), w, h, fit)
+    let img = Image { w: t.w, h: t.h, px: doc.render(t.w, t.h) }
+    if whole(img) { .Ok(crop(move img, t.keep_w, t.keep_h)) } else { .Err("SVG too big") }
+}
+
+/// `img` as a PNG file; empty when it has no pixels.
+pub fn encode_png(img: Image) -> Vec<u8> {
+    if !whole(img) { return [] }
+    (try image.png_encode(to_straight(img))).ok() ?? []
+}

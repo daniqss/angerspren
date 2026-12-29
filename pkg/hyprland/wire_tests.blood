@@ -1,0 +1,45 @@
+namespace hyprland
+
+test "the sockets live under the runtime directory of the running instance" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HYPRLAND_INSTANCE_SIGNATURE", "abc_1_2"), ("XDG_RUNTIME_DIR", "/run/user/1")])?) } {
+        assert Paths.from_env() == .Some(Paths { request: "/run/user/1/hypr/abc_1_2/.socket.sock", events: "/run/user/1/hypr/abc_1_2/.socket2.sock" })
+    }
+    provide { std.sys.Env.Empty } { assert Paths.from_env() == .None }
+}
+
+test "a workspace is shown on the clicked monitor, focusing that monitor first" {
+    let show = "dispatch hl.dsp.focus({workspace = '3', on_current_monitor = true})"
+    assert focus_workspace(3, "DP-2", "DP-2") == show
+    assert focus_workspace(3, "DP-1", "DP-2") == "[[BATCH]]dispatch hl.dsp.focus({monitor = 'DP-1'});$show"
+    assert default_app(4) == "dispatch default_app(4)"
+}
+
+test "a name can't leave its lua string or its place in a batch" {
+    assert lua_quoted("a'b\\c\nd") == r"'a\'b\\c\010d'"
+    assert batch(["a;b", "c\\d"]) == r"[[BATCH]]a\;b;c\\d"
+}
+
+test "a dispatch that fails says why" {
+    assert dispatch_error(b"ok") == .None
+    assert dispatch_error(b"ok\n\n\nok") == .None
+    assert dispatch_error(b"ok\n\n\nerror: no such monitor\n") == .Some("error: no such monitor")
+}
+
+test "touchpad deltas add up to a notch, and the target stays among the workspaces" {
+    let w = Wheel.new()
+    assert w.turn(-50.0, 4, 9) == .None
+    assert w.turn(-50.0, 4, 9) == .None
+    assert w.turn(-50.0, 4, 9) == .Some(5)
+    assert w.turn(-90.0, 5, 9) == .Some(6)
+    assert w.turn(360.0, 6, 9) == .Some(3)
+    assert w.turn(120.0, 1, 9) == .None
+    assert w.turn(-1200.0, 5, 9) == .Some(9)
+}
+
+test "no delta traps the wheel or leaves the workspaces" {
+    let w = Wheel.new()
+    for d in [0.0f64 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 1.0e300, -999999.0] {
+        let target = w.turn(d, 1, 0) ?? 1
+        assert target == 1
+    }
+}

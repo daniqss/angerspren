@@ -1,0 +1,111 @@
+/// A shell with fake buses and audio, for the tests of the menu's pages.
+namespace shell
+
+fn page_app() -> App {
+    let dirs = desk.Dirs { home: "/home/u", config: "/c", data: "/d", cache: "/k", runtime: "/r", data_dirs: [] }
+    let icons = provide { std.sys.MemFs } { desk.Icons.load(dirs, "hicolor") }
+    App.new(dirs, desk.Now { hours: "12", minutes: "00", date: "28/12", day_month: "28 Dec" }, move icons, 1000)
+}
+
+fn plain_key(sym: u32) -> desk.Key { desk.Key { sym } }
+
+/// A page on a surface of its size, whose clicks and keys go to the app.
+struct Page {
+    app: App
+    page: desk.Page
+    art: Art
+    scene: ui.Scene<Msg>
+    canvas: paint.Canvas
+    engine: paint.TextEngine
+    images: ui.Images
+    now: u64 = 0
+}
+
+fn Page.open(move app: App, page: desk.Page) -> Page needs { paint.Fonts } {
+    let p = Page {
+        app, page, art: Art.new(), scene: ui.Scene.new<Msg>(), canvas: paint.Canvas.new(0, 0), engine: paint.TextEngine.new([]), images: ui.Images.new()
+    }
+    p.scene.boxes = true
+    p.app.menu.at.open(.Some(page))
+    match page {
+        .Sound => p.app.enter_sound(0)
+        .Bluetooth => p.app.enter_bluetooth(0)
+        _ => p.app.enter_power(0)
+    }
+    let _ = p.frame()
+    p
+}
+
+/// Paints until nothing moves, handing over what the frames report. True if anything moved.
+fn Page.frame(mut p: Page) -> bool needs { paint.Fonts } {
+    for turn in 0..60u64 {
+        let page = p.page
+        let out = p.scene.render(mut p.canvas, mut p.engine, p.images, 1.0, 688.0, 472.0, p.now) { mut v =>
+            v.stack("page", ui.Box { w: .Fill, h: if page == .Power { .Hug } else { .Fill } }) { mut v =>
+                match page {
+                    .Sound => draw_sound(mut v, p.app, mut p.art, 1.0)
+                    .Bluetooth => draw_bluetooth(mut v, p.app, mut p.art, 1.0)
+                    _ => draw_power(mut v, p.app, mut p.art, 1.0)
+                }
+            }
+        }
+        let busy = p.scene.needs_frame()
+        while p.scene.next_event() is .Some(e) { p.app.update(e.msg, e.info, p.now); busy = true }
+        if !out.animating && !busy { return turn > 0 }
+        p.now += 20
+    }
+    true
+}
+
+fn Page.press(mut p: Page, sym: u32) -> bool needs { paint.Fonts } {
+    let mine = match p.page {
+        .Sound => p.app.sound_key(plain_key(sym), "", p.now)
+        .Bluetooth => p.app.bluetooth_key(plain_key(sym), "", p.now)
+        _ => p.app.power_key(plain_key(sym), "", p.now)
+    }
+    let _ = p.frame()
+    mine
+}
+
+/// Where `path` is.
+fn Page.at(p: Page, path: str) -> paint.Rect { p.scene.rect(path) ?? paint.Rect {} }
+
+/// Clicks `part` of the way along `path`.
+fn Page.click(mut p: Page, path: str, part: f32 = 0.5) needs { paint.Fonts } {
+    let r = p.at(path)
+    p.scene.pointer_move(r.x + r.w * part, r.y + r.h / 2.0)
+    p.scene.pointer_button(.Left, true, p.now)
+    p.scene.pointer_button(.Left, false, p.now)
+    let _ = p.frame()
+}
+
+// ---- the other end of the system bus
+
+/// The calls queued since the last look.
+fn asked(mut a: App) -> Vec<dbus.Message> {
+    let out: Vec<dbus.Message> = []
+    let reader = dbus.Conn.new(0)
+    reader.receive(b"OK 00\r\n")
+    let raw = a.system.bus.conn.tx.view_of().to_vec()
+    a.system.bus.conn.tx.clear()
+    reader.receive(if std.bytes.starts_with(raw, b"BEGIN\r\n") { raw[7..] } else { raw[0..] })
+    while reader.next_message() is .Some(m) { out.push(m) }
+    out
+}
+
+/// "Member path" of each.
+fn asked_for(mut a: App) -> Vec<str> { ["${m.member} ${m.path}" for m in asked(mut a)] }
+
+/// An app whose system bus has accepted it.
+fn bus_app() -> App {
+    let a = page_app()
+    a.system.bus.conn.tx.clear()
+    a.system.receive(b"OK 00\r\n")
+    a.system.receive(dbus.Message { kind: .Reply, serial: 1, reply_to: 1, sender: dbus.BUS, body: [dbus.Value.str(":1.7")] }.to_bytes())
+    let _ = asked(mut a)
+    a
+}
+
+fn told(mut a: App, path: str, iface: str, member: str, move body: Vec<dbus.Value>) {
+    a.system.receive(dbus.Message { kind: .Signal, serial: 9, sender: ":1.5", path: path.clone(), iface: iface.clone(), member: member.clone(), body }.to_bytes())
+}

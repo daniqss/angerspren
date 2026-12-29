@@ -1,0 +1,225 @@
+/// Batteries through UPower: the laptop's own and those of headphones, mice and controllers.
+namespace services
+
+priv const UPOWER: str = "org.freedesktop.UPower"
+priv const UPOWER_PATH: str = "/org/freedesktop/UPower"
+priv const UPOWER_DEVICE: str = "org.freedesktop.UPower.Device"
+
+@derive(Copy, Eq, Show)
+pub enum PowerState { Unknown, Charging, Discharging, Empty, FullyCharged, PendingCharge, PendingDischarge }
+
+/// UPower's device types, by number.
+priv const POWER_KINDS: [str; 29] = [
+    "Unknown", "Line Power", "Battery", "Ups", "Monitor", "Mouse", "Keyboard", "Pda", "Phone", "Media Player", "Tablet"
+    "Computer", "Gaming Input", "Pen", "Touchpad", "Modem", "Network", "Headset", "Speakers", "Headphones", "Video"
+    "Other Audio", "Remote Control", "Printer", "Scanner", "Camera", "Wearable", "Toy", "Bluetooth Generic"
+]
+
+@derive(Eq, Show)
+pub struct PowerDevice {
+    pub path: str
+    /// An index into UPower's list of device types.
+    pub kind: i64 = 0
+    pub state: PowerState = .Unknown
+    /// 0 to 100.
+    pub percentage: f64 = 0.0
+    /// Seconds, 0 when unknown.
+    pub time_to_full: i64 = 0
+    pub time_to_empty: i64 = 0
+    pub model: str = ""
+    /// The kernel's name for it, or a bluetooth address.
+    pub native_path: str = ""
+    pub present: bool = false
+    /// It powers this computer, unlike a mouse's battery.
+    pub power_supply: bool = false
+    priv loading: u32 = 0
+}
+
+pub fn PowerDevice.kind_name(d: PowerDevice) -> str {
+    if d.kind >= 0 && d.kind < 29 { POWER_KINDS[d.kind.to_u64()].clone() } else { "Unknown" }
+}
+
+pub fn PowerDevice.is_laptop(d: PowerDevice) -> bool { d.kind == 2 && d.power_supply }
+pub fn PowerDevice.is_charging(d: PowerDevice) -> bool { d.state is .Charging }
+
+/// The percentage as shown.
+pub fn PowerDevice.level(d: PowerDevice) -> i64 { std.f64.round(d.percentage).to_i64() }
+
+/// Too low to go unnoticed: the bar shows it red with its number.
+pub fn PowerDevice.is_low(d: PowerDevice) -> bool { d.level() < 20 && !d.is_charging() }
+
+pub fn PowerDevice.name(d: PowerDevice) -> str {
+    if d.is_laptop() { "Laptop" } else if d.model != "" { d.model.clone() } else { d.kind_name() }
+}
+
+/// The Material symbol in the bar.
+pub fn PowerDevice.bar_icon(d: PowerDevice) -> str {
+    let level = d.level()
+    let (idle, charging) = if d.state is .FullyCharged || level >= 90 { ("battery_full", "battery_full") }
+        else if level >= 80 { ("battery_6_bar", "battery_charging_90") }
+        else if level >= 70 { ("battery_5_bar", "battery_charging_80") }
+        else if level >= 60 { ("battery_4_bar", "battery_charging_80") }
+        else if level >= 50 { ("battery_3_bar", "battery_charging_30") }
+        else if level >= 40 { ("battery_2_bar", "battery_charging_30") }
+        else if level >= 30 { ("battery_1_bar", "battery_charging_20") }
+        else if level >= 20 { ("battery_0_bar", "battery_charging_full") }
+        else { ("battery_alert", "battery_charging_full") }
+    if d.is_charging() { charging } else { idle }
+}
+
+/// The Material symbol in the list of batteries.
+pub fn PowerDevice.symbol(d: PowerDevice) -> str {
+    match d.kind_name() {
+        "Headset" | "Headphones" => "headphones"
+        "Mouse" => "mouse"
+        "Keyboard" => "keyboard"
+        "Gaming Input" => "sports_esports"
+        "Phone" => "smartphone"
+        "Speakers" => "speaker"
+        _ => if d.is_charging() { "battery_charging_full" } else { "battery_full" }
+    }
+}
+
+/// What it is doing and for how long, `""` when UPower doesn't know.
+pub fn PowerDevice.state_text(d: PowerDevice) -> str {
+    match d.state {
+        .Charging => if d.time_to_full > 0 { "charging, full in ${hours(d.time_to_full)}" } else { "charging" }
+        .Discharging => if d.time_to_empty > 0 { "${hours(d.time_to_empty)} left" } else { "discharging" }
+        .FullyCharged => "fully charged"
+        _ => ""
+    }
+}
+
+/// Rounded to minutes before splitting, so it never says "0h 60m" as mandra did.
+priv fn hours(seconds: i64) -> str {
+    let minutes = seconds / 60 + if seconds % 60 >= 30 { 1 } else { 0 }
+    "${minutes / 60}h ${minutes % 60}m"
+}
+
+/// Decides when a falling battery deserves a notification: once at 20%, once at 15%, and at every
+/// new low from 12% down. Charging arms them again.
+@derive(Copy, Eq, Hash, Show)
+pub struct LowBattery {
+    /// The level at the last change, `None` before the first.
+    priv last: Option<i64> = .None
+    /// The lowest level already notified.
+    priv notified: i64 = 100
+}
+
+/// Takes a changed level and answers the title and body to notify, if any.
+pub fn LowBattery.update(mut w: LowBattery, level: i64, charging: bool) -> Option<(str, str)> {
+    let last = w.last ?? level
+    w.last = .Some(level)
+    if charging { w.notified = 100; return .None }
+    if level >= last { return .None }
+    let title = if level == 20 && w.notified > 20 { "Battery Low" }
+        else if level == 15 && w.notified > 15 { "Battery Very Low" }
+        else if level <= 12 && level < w.notified { "Battery Critical" }
+        else { return .None }
+    w.notified = level
+    .Some((title, "Battery level is at $level%"))
+}
+
+pub struct Power {
+    /// UPower's summary of what powers the computer, which the bar shows when it `is_laptop`.
+    pub display: Option<PowerDevice>
+    pub devices: Vec<PowerDevice>
+    priv low: LowBattery
+    priv naming: u32
+    priv listing: u32
+}
+
+pub fn Power.new() -> Power { Power { display: .None, devices: [], low: .{}, naming: 0, listing: 0 } }
+
+/// The batteries worth listing, the laptop's first.
+pub fn Power.batteries(p: Power) -> Vec<PowerDevice> {
+    // 0 is unknown and 1 the charger
+    let shown = p.devices.filter { d => d.loading == 0 && d.present && d.kind > 1 }
+    let out = shown.filter { d => d.is_laptop() }
+    out.append_move(shown.filter { d => !d.is_laptop() })
+    out
+}
+
+pub fn Power.start(mut p: Power, mut bus: Bus) {
+    bus.conn.add_match("type='signal',sender='$UPOWER'")
+    p.load(mut bus)
+}
+
+pub fn Power.load(mut p: Power, mut bus: Bus) {
+    p.naming = bus.conn.call(UPOWER, UPOWER_PATH, UPOWER, "GetDisplayDevice", [])
+    p.listing = bus.conn.call(UPOWER, UPOWER_PATH, UPOWER, "EnumerateDevices", [])
+}
+
+/// Forgets every device, as after UPower stopped.
+pub fn Power.clear(mut p: Power, mut bus: Bus) {
+    p.display = .None
+    p.devices.clear()
+    bus.raise(.PowerChanged)
+}
+
+priv fn load_device(mut bus: Bus, path: str) -> PowerDevice {
+    PowerDevice { path: path.clone(), loading: bus.conn.get_all(UPOWER, path, UPOWER_DEVICE) }
+}
+
+priv fn Power.add(mut p: Power, mut bus: Bus, path: str) {
+    if dbus.is_path(path) && !p.devices.any({ d => d.path == path }) { p.devices.push(load_device(mut bus, path)) }
+}
+
+pub fn Power.handle(mut p: Power, mut bus: Bus, m: dbus.Message) {
+    if m.reply_to != 0 && m.reply_to == p.naming {
+        if m.kind is .Reply && dbus.is_path(m.str_at(0)) { p.display = .Some(load_device(mut bus, m.str_at(0))) }
+    } else if m.reply_to != 0 && m.reply_to == p.listing {
+        for path in answer(m).to_strs() { p.add(mut bus, path) }
+    } else if m.is_signal(UPOWER, "DeviceAdded") {
+        p.add(mut bus, m.str_at(0))
+    } else if m.is_signal(UPOWER, "DeviceRemoved") {
+        let path = m.str_at(0)
+        p.devices.retain { d => d.path != path }
+        bus.raise(.PowerChanged)
+    } else {
+        for d in mut p.devices { if d.take(m) { bus.raise(.PowerChanged) } }
+        if std.mem.take(mut p.display) is .Some(d) {
+            if d.take(m) {
+                bus.raise(.PowerChanged)
+                if p.low.last != .Some(d.level()) && p.low.update(d.level(), d.is_charging()) is .Some((title, body)) {
+                    bus.raise(.BatteryLow { title, body })
+                }
+            }
+            p.display = .Some(d)
+        }
+    }
+}
+
+/// Reads `m` if it is about this device; answers whether anything shown changed.
+priv fn PowerDevice.take(mut d: PowerDevice, m: dbus.Message) -> bool {
+    let before = d.clone()
+    if m.reply_to != 0 && m.reply_to == d.loading {
+        d.loading = 0
+        d.describe(answer(m))
+    } else if m.path == d.path && property_change(m) is .Some((iface, props)) && iface == UPOWER_DEVICE {
+        d.describe(props)
+    }
+    before != d
+}
+
+priv fn PowerDevice.describe(mut d: PowerDevice, props: dbus.Value) {
+    set_int(mut d.kind, props, "Type")
+    if props.get("State") is .Some(v) {
+        d.state = match v.int() {
+            1 => .Charging
+            2 => .Discharging
+            3 => .Empty
+            4 => .FullyCharged
+            5 => .PendingCharge
+            6 => .PendingDischarge
+            _ => .Unknown
+        }
+    }
+    if props.get("Percentage") is .Some(v) { d.percentage = std.num.clamp(v.as_f64() ?? 0.0, 0.0, 100.0) }
+    set_int(mut d.time_to_full, props, "TimeToFull")
+    set_int(mut d.time_to_empty, props, "TimeToEmpty")
+    set_text(mut d.model, props, "Model")
+    set_text(mut d.native_path, props, "NativePath")
+    set_flag(mut d.present, props, "IsPresent")
+    set_flag(mut d.power_supply, props, "PowerSupply")
+}

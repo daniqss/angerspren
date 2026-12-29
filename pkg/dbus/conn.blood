@@ -1,0 +1,159 @@
+/// One client connection to a message bus.
+namespace dbus
+
+/// Bus names the bus itself answers to.
+pub const BUS: str = "org.freedesktop.DBus"
+pub const BUS_PATH: str = "/org/freedesktop/DBus"
+pub const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+/// The longest line the bus may send while authenticating.
+priv const MAX_LINE: u64 = 16384
+
+/// A connection from the first byte on: authenticates, says hello, then carries messages.
+///
+/// The owner sends `tx` whenever it isn't empty (and clears what was sent), passes what it reads to
+/// `receive`, and takes messages out with `next_message`. Messages queued before the bus accepted us
+/// wait, so callers never care about the handshake.
+pub struct Conn {
+    pub tx: std.bytes.Bytes
+    /// Why the connection is useless; the owner drops it.
+    pub failed: Option<str>
+    /// Our unique name, `""` until the bus says hello.
+    pub name: str
+    priv rx: std.bytes.Bytes
+    /// What to send once authenticated.
+    priv held: std.bytes.Bytes
+    priv open: bool
+    priv serial: u32
+    priv hello: u32
+    priv inbox: std.VecDeque<Message>
+}
+
+/// Starts authenticating as user `uid`, which the kernel confirms to the bus.
+pub fn Conn.new(uid: u32) -> Conn {
+    let c = Conn {
+        tx: std.bytes.Bytes.new(), failed: .None, name: "", rx: std.bytes.Bytes.new(), held: std.bytes.Bytes.new()
+        open: false, serial: 0, hello: 0, inbox: std.VecDeque.new()
+    }
+    c.tx.push_byte(0)
+    c.tx.push_str("AUTH EXTERNAL ${std.enc.hex_str(std.bytes.of_str("$uid"))}\r\n")
+    c.hello = c.call(BUS, BUS_PATH, BUS, "Hello", [])
+    c
+}
+
+/// Takes what the socket gave, however it was split.
+pub fn Conn.receive(mut c: Conn, bytes: [u8]) {
+    if c.failed.is_some() { return }
+    c.rx.push_bytes(bytes)
+    if !c.open { c.authenticate() }
+    if !c.open { return }
+    let at: u64 = 0
+    while c.failed.is_none() {
+        let frame: Frame = read_frame(c.rx.view_range(at, c.rx.len())) catch {
+            Malformed { why } => { c.failed = .Some(why); .Partial }
+        }
+        match move frame {
+            .Partial => break
+            .Unknown { len } => { at += len }
+            .Whole { len, message, broken } => { at += len; c.accept(move message, broken) }
+        }
+    }
+    c.rx.consume(at)
+}
+
+priv fn Conn.authenticate(mut c: Conn) {
+    let len = c.rx.len()
+    let end = std.bytes.find(c.rx, 0, len, b"\r\n")
+    if end == len {
+        if len > MAX_LINE { c.failed = .Some("the bus sent no answer to authentication") }
+        return
+    }
+    if !std.bytes.starts_with(c.rx, b"OK ") {
+        c.failed = .Some("the bus rejected us")
+        return
+    }
+    c.rx.consume(end + 2)
+    c.tx.push_str("BEGIN\r\n")
+    c.tx.push_bytes(c.held)
+    c.held.clear()
+    c.open = true
+}
+
+priv fn Conn.accept(mut c: Conn, move m: Message, broken: Option<str>) {
+    if broken is .Some(why) {
+        if m.kind is .Call { c.reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", why) }
+        if !(m.kind is .Reply) { return }
+        // whoever waits for this reply still has to hear that it won't get one
+        m.kind = .Error
+        m.error = "org.freedesktop.DBus.Error.InconsistentMessage"
+    }
+    if m.reply_to != 0 && m.reply_to == c.hello {
+        if m.kind is .Error { c.failed = .Some("the bus refused our hello") } else { c.name = m.str_at(0) }
+        return
+    }
+    if m.is_call("org.freedesktop.DBus.Peer", "Ping") {
+        c.reply(m, [])
+        return
+    }
+    c.inbox.push_back(move m)
+}
+
+/// The next message for us, in order. Unhandled calls should get `reply_error`.
+pub fn Conn.next_message(mut c: Conn) -> Option<Message> { c.inbox.pop_front() }
+
+/// Queues `m` under a new serial and returns it. One with an invalid path or destination is dropped:
+/// peers choose those, and the bus would disconnect us for passing them on.
+pub fn Conn.send(mut c: Conn, move m: Message) -> u32 {
+    c.serial = if c.serial == std.u32.MAX { 1 } else { c.serial + 1 }
+    m.serial = c.serial
+    let needs_path = m.kind is .Call | .Signal
+    if (needs_path && !is_path(m.path)) || (m.dest != "" && !is_bus_name(m.dest)) { return c.serial }
+    if c.open { c.tx.push_bytes(m.to_bytes()) } else { c.held.push_bytes(m.to_bytes()) }
+    c.serial
+}
+
+/// Calls a method; the reply or error has the returned serial in `reply_to`.
+pub fn Conn.call(mut c: Conn, dest: str, path: str, iface: str, member: str, move args: Vec<Value>) -> u32 {
+    c.send(Message { kind: .Call, dest: dest.clone(), path: path.clone(), iface: iface.clone(), member: member.clone(), body: args })
+}
+
+/// Calls a method whose result nobody waits for, not even its failure.
+pub fn Conn.tell(mut c: Conn, dest: str, path: str, iface: str, member: str, move args: Vec<Value>) {
+    let _ = c.send(Message {
+        kind: .Call, no_reply: true, dest: dest.clone(), path: path.clone(), iface: iface.clone(), member: member.clone(), body: args
+    })
+}
+
+/// Answers `call`, unless it asked not to be answered.
+pub fn Conn.reply(mut c: Conn, call: Message, move args: Vec<Value>) {
+    if call.no_reply { return }
+    let _ = c.send(Message { kind: .Reply, dest: call.sender.clone(), reply_to: call.serial, body: args })
+}
+
+pub fn Conn.reply_error(mut c: Conn, call: Message, name: str, text: str) {
+    if call.no_reply { return }
+    let _ = c.send(Message { kind: .Error, dest: call.sender.clone(), reply_to: call.serial, error: name.clone(), body: [Value.str(text)] })
+}
+
+/// Broadcasts a signal.
+pub fn Conn.signal(mut c: Conn, path: str, iface: str, member: str, move args: Vec<Value>) {
+    let _ = c.send(Message { kind: .Signal, path: path.clone(), iface: iface.clone(), member: member.clone(), body: args })
+}
+
+/// Asks for the signals `rule` matches.
+pub fn Conn.add_match(mut c: Conn, rule: str) { c.tell(BUS, BUS_PATH, BUS, "AddMatch", [Value.str(rule)]) }
+pub fn Conn.remove_match(mut c: Conn, rule: str) { c.tell(BUS, BUS_PATH, BUS, "RemoveMatch", [Value.str(rule)]) }
+
+/// Asks for a well-known name, waiting in line when it's taken: `NameAcquired` tells when it's ours.
+pub fn Conn.request_name(mut c: Conn, name: str) -> u32 {
+    c.call(BUS, BUS_PATH, BUS, "RequestName", [Value.str(name), .U32(0)])
+}
+
+/// Asks for every property of an interface; the reply holds an `a{sv}`.
+pub fn Conn.get_all(mut c: Conn, dest: str, path: str, iface: str) -> u32 {
+    c.call(dest, path, PROPERTIES, "GetAll", [Value.str(iface)])
+}
+
+pub fn Conn.set_property(mut c: Conn, dest: str, path: str, iface: str, name: str, move value: Value) {
+    c.tell(dest, path, PROPERTIES, "Set", [Value.str(iface), Value.str(name), Value.variant(move value)])
+}

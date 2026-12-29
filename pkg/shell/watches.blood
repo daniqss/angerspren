@@ -1,0 +1,37 @@
+/// Directories watched for changes to the files in them. Watching the directory and not the file also
+/// sees files that are replaced, or don't exist yet.
+namespace shell
+
+@derive(Eq)
+priv struct Watched { dir: str, wd: i32 }
+
+pub struct Watches { pub fd: i32, priv dirs: Vec<Watched> = [] }
+
+priv const CHANGES: u32 = sys.IN_CLOSE_WRITE | sys.IN_MOVED_TO | sys.IN_MOVED_FROM | sys.IN_CREATE | sys.IN_DELETE
+
+pub fn Watches.new() -> Watches needs { sys.Host } { Watches { fd: sys.inotify() catch { std.os.Errno { .. } => -1 } } }
+
+/// Watches those of `dirs` that exist and aren't watched yet, and forgets the others.
+/// Asking for a watched one again would be an event of its own on file systems without stable inodes,
+/// and so go on for ever.
+pub fn Watches.set(mut w: Watches, dirs: Vec<str>) needs { sys.Host } {
+    if w.fd < 0 { return }
+    let next: Vec<Watched> = []
+    for dir in dirs {
+        if next.any({ n => n.dir == dir }) { continue }
+        if w.dirs.find_index({ d => d.dir == dir }) is .Some(i) { next.push(Watched { dir: dir.clone(), wd: w.dirs[i].wd }); continue }
+        if sys.watch(w.fd, dir, CHANGES) is .Some(wd) { next.push(Watched { dir: dir.clone(), wd }) }
+    }
+    for old in w.dirs { if !next.any({ n => n.wd == old.wd }) { sys.unwatch(w.fd, old.wd) } }
+    w.dirs = move next
+}
+
+/// The kernel stopped watching directories that are gone; they may come back.
+pub fn Watches.drop_gone(mut w: Watches, changes: Vec<sys.Change>) {
+    w.dirs.retain { d => !changes.any({ c => c.wd == d.wd && c.mask & sys.IN_IGNORED != 0 }) }
+}
+
+/// Whether `change` happened to the file `path`.
+pub fn Watches.is(w: Watches, change: sys.Change, path: str) -> bool {
+    w.dirs.any({ d => d.wd == change.wd && path == "${d.dir}/${change.name}" })
+}

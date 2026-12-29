@@ -1,0 +1,340 @@
+/// The builder a draw closure describes its frame with.
+namespace ui
+
+/// Containers take a key, a `Box` and a body. A key names the container for everything that outlives a
+/// frame (hover, animations, scrolling) and opens a scope: keys only have to be unique inside it, and
+/// a path like `"menu/list"` reaches in from outside. An empty key is fine for plain grouping.
+///
+/// `on_*` attach to the node declared just before: a leaf, or a container whose body has just ended.
+pub struct View<Msg> { priv t: Tree, priv msgs: Vec<Msg> }
+
+/// Current time in ms, for `Reveal`, `Morph` and `Countdown`.
+pub fn View.now<Msg>(v: View<Msg>) -> u64 { v.t.now }
+/// Size of the surface.
+pub fn View.width<Msg>(v: View<Msg>) -> f32 { v.t.w }
+pub fn View.height<Msg>(v: View<Msg>) -> f32 { v.t.h }
+
+// ---- containers
+
+/// Children from left to right.
+@inline
+pub fn View.row<Msg>(mut v: View<Msg>, key: str, box: Box, body: (mut View<Msg>) -> ()) {
+    let i = v.t.enter(key, box, .Row)
+    defer v.t.close(i)
+    body(mut v)
+}
+
+/// Children from top to bottom.
+@inline
+pub fn View.col<Msg>(mut v: View<Msg>, key: str, box: Box, body: (mut View<Msg>) -> ()) {
+    let i = v.t.enter(key, box, .Col)
+    defer v.t.close(i)
+    body(mut v)
+}
+
+/// Children over each other.
+@inline
+pub fn View.stack<Msg>(mut v: View<Msg>, key: str, box: Box, body: (mut View<Msg>) -> ()) {
+    let i = v.t.enter(key, box, .Stack)
+    defer v.t.close(i)
+    body(mut v)
+}
+
+/// A column whose content scrolls when it's taller than the box. Needs a key.
+@inline
+pub fn View.scroll<Msg>(mut v: View<Msg>, key: str, box: Box, scroll: Scroll, body: (mut View<Msg>) -> ()) {
+    let state = v.t.open_scroll(key, scroll)
+    let i = v.t.enter(key, room_for(box, scroll), .Scroll { state })
+    defer v.t.close(i)
+    body(mut v)
+}
+
+/// The box with the bar's gap added to its padding.
+priv fn room_for(box: Box, scroll: Scroll) -> Box {
+    let gap = if scroll.bar is .Some(bar) { bar.gap } else { 0.0 }
+    Box { pad: Insets { r: box.pad.r + gap, ..box.pad }, ..box }
+}
+
+/// Finds a scroll container's memory and applies what its options ask for.
+fn Tree.open_scroll(mut t: Tree, key: str, scroll: Scroll) -> u64 {
+    let i = t.scrolled(t.child(key))
+    let new = t.scrolls[i].seen == 0
+    t.scrolls[i].seen = t.tracks.pass
+    t.scrolls[i].bar = scroll.bar
+    t.scrolls[i].smooth = scroll.smooth
+    t.scrolls[i].listed = false
+    if t.scrolls[i].rewind != scroll.rewind {
+        t.scrolls[i].rewind = scroll.rewind
+        if !new { t.scrolls[i].go(0.0, t.now, false) }
+    }
+    i
+}
+
+/// A scrolling list of equally high rows, of which only the visible ones are built: `body` gets the
+/// view and the index of a row, whose children lie in a stack as big as the row. Rows are keyed by
+/// their index, so the third one of `"list"` is `"list/2"`.
+@inline
+pub fn View.list<Msg>(mut v: View<Msg>, key: str, box: Box, list: List, body: (mut View<Msg>, u64) -> ()) {
+    let shown = v.t.open_list(key, box, list)
+    defer v.t.close(shown.node)
+    for i in shown.first..shown.last {
+        let row = v.t.open_row(i, shown)
+        body(mut v, i)
+        v.t.close(row)
+    }
+}
+
+/// `list` for rows of different heights, which `height` tells. It's asked for every row in every
+/// frame, so it should be cheap and there shouldn't be more than a few thousand.
+@inline
+pub fn View.list_by<Msg>(mut v: View<Msg>, key: str, box: Box, list: List, height: u64 -> f32, body: (mut View<Msg>, u64) -> ()) {
+    v.t.tops.clear()
+    let y: f32 = 0.0
+    for i in 0..list.count { v.t.tops.push(y); y += tame(height(i)).max(0.0) + tame(list.gap).max(0.0) }
+    v.t.tops.push(y)
+    let shown = v.t.open_list_by(key, box, list)
+    defer v.t.close(shown.node)
+    for i in shown.first..shown.last {
+        let row = v.t.open_row(i, shown)
+        body(mut v, i)
+        v.t.close(row)
+    }
+}
+
+/// The visible rows of a list. Those of `list_by` can't be found from `step`: they wait in `Tree.spots`
+/// from `spots` on.
+@derive(Copy)
+struct Shown { node: u32, first: u64, last: u64, step: f32, row: f32, spots: Option<u64> }
+
+/// Opens the container and the tall box the rows hang in; closing the first closes both.
+fn Tree.open_rows(mut t: Tree, key: str, box: Box, list: List, state: u64, total: f32) -> u32 {
+    t.scrolls[state].listed = true
+    let node = t.enter(key, room_for(box, list.scroll), .Scroll { state })
+    let _ = t.enter("", Box { w: .Fill, h: .Px(total) }, .Stack)
+    node
+}
+
+fn Tree.open_list(mut t: Tree, key: str, box: Box, list: List) -> Shown {
+    let row = tame(list.row).max(1.0)
+    let step = row + tame(list.gap).max(0.0)
+    let count = std.num.min(list.count, (HUGE / step).to_u64())
+    let total = (count.to_f32() * step - (step - row)).max(0.0)
+    let state = t.open_scroll(key, list.scroll)
+    t.aim(state, list, total) { row_at => (row_at.to_f32() * step, row) }
+    let offset = t.scrolls[state].offset(t.now)
+    let first = std.num.min((offset / step).to_u64(), count)
+    let last = std.num.min(((offset + t.scrolls[state].assumed) / step).ceil().to_u64(), count)
+    t.scrolls[state].top_row = first
+    let node = t.open_rows(key, box, list, state, total)
+    Shown { node, first, last, step, row, spots: .None }
+}
+
+/// The same from the starts in `Tree.tops`.
+fn Tree.open_list_by(mut t: Tree, key: str, box: Box, list: List) -> Shown {
+    let gap = tame(list.gap).max(0.0)
+    let tops = std.mem.take(mut t.tops)
+    let count = tops.len() - 1
+    let total = (tops[count] - gap).max(0.0)
+    let state = t.open_scroll(key, list.scroll)
+    t.aim(state, list, total) { row => (tops[row], tops[row + 1] - tops[row] - gap) }
+    let offset = t.scrolls[state].offset(t.now)
+    let bottom = offset + t.scrolls[state].assumed
+    let first: u64 = 0
+    while first < count && tops[first + 1] <= offset { first += 1 }
+    t.scrolls[state].top_row = first
+    let node = t.open_rows(key, box, list, state, total)
+    let spots = t.spots.len()
+    let last = first
+    while last < count && tops[last] < bottom {
+        t.spots.push((tops[last], tops[last + 1] - tops[last] - gap))
+        last += 1
+    }
+    t.tops = move tops
+    Shown { node, first, last, step: 0.0, row: 0.0, spots: .Some(spots) }
+}
+
+fn Tree.open_row(mut t: Tree, i: u64, s: Shown) -> u32 {
+    let (y, h) = if s.spots is .Some(from) { t.spots[from + i - s.first] } else { (i.to_f32() * s.step, s.row) }
+    t.enter("$i", Box { w: .Fill, h: .Px(h), float: .Some(Float { y }) }, .Stack)
+}
+
+/// Scrolls a list to the row it should show before its rows are chosen. `spot` has the top and height of
+/// a row.
+fn Tree.aim(mut t: Tree, state: u64, list: List, total: f32, spot: u64 -> (f32, f32)) {
+    // the first frame doesn't know the height yet: it builds as much as the surface could show
+    if !(t.scrolls[state].view > 0.0) { t.scrolls[state].view = t.h }
+    t.scrolls[state].assumed = t.scrolls[state].view.min(MOST_VIEW)
+    t.scrolls[state].content = total
+    if t.scrolls[state].focus != list.focus {
+        t.scrolls[state].focus = list.focus
+        if list.focus is .Some(row) { t.scrolls[state].goal = .Some(RowGoal { row, top: false }) }
+    }
+    if t.scrolls[state].jump != list.jump {
+        t.scrolls[state].jump = list.jump
+        if list.jump is .Some(jump) { t.scrolls[state].goal = .Some(RowGoal { row: jump.row, top: true }) }
+    }
+    if t.scrolls[state].goal is .Some(goal) && list.count > 0 {
+        let (y, h) = spot(std.num.min(goal.row, list.count - 1))
+        let smooth = t.scrolls[state].smooth
+        if goal.top { t.scrolls[state].go(y, t.now, smooth) } else { t.scrolls[state].contain(y, h, t.now, smooth) }
+    }
+    t.scrolls[state].limit()
+}
+
+/// common/MorphStack.qml: a box that changes size with a `Morph` while its pages fade. `body` draws one
+/// page, whose keys are inside the page's number: `"menu/0/search"`. A page's size is its content's.
+@inline
+pub fn View.morph<Msg>(mut v: View<Msg>, key: str, m: Morph, box: Box, body: (mut View<Msg>, u32) -> ()) {
+    let from = m.leaving(v.t.now)
+    let node = v.t.enter(key, box, .Morph { t: m.progress(v.t.now), moving: m.moving(v.t.now) })
+    defer v.t.close(node)
+    if m.moving(v.t.now) { v.t.tracks.moving = true }
+    for page in [from, m.page] {
+        // both are the same once nothing moves
+        if page == from && !v.t.nodes[node.to_u64()].is_leaf() { continue }
+        let i = v.t.enter("$page", Box { opacity: m.opacity(page, v.t.now) }, .Stack)
+        body(mut v, page)
+        v.t.close(i)
+    }
+}
+
+// ---- leaves
+
+/// A box with nothing in it.
+pub fn View.rect<Msg>(mut v: View<Msg>, key: str, box: Box) { let _ = v.t.add(key, box, .Group(.Stack)) }
+
+/// Takes the free room between its siblings.
+pub fn View.space<Msg>(mut v: View<Msg>) { v.rect("", Box { w: .Fill, h: .Fill }) }
+
+pub fn View.text<Msg>(mut v: View<Msg>, text: str, style: Text) {
+    let span = v.t.span(text)
+    let box = Box { w: style.w, max_w: style.max_w, own: style.own, float: style.float, opacity: style.opacity }
+    let _ = v.t.add("", box, .Text { span, style })
+}
+
+/// A Material Symbol by name.
+pub fn View.icon<Msg>(mut v: View<Msg>, name: str, icon: Icon) {
+    v.text(name, Text {
+        family: ICONS, size: icon.size, weight: icon.weight, fill: icon.fill, turn: icon.turn, color: icon.color
+        w: icon.w, align: icon.align, own: icon.own, float: icon.float, opacity: icon.opacity
+    })
+}
+
+pub fn View.image<Msg>(mut v: View<Msg>, id: ImageId, look: Picture) {
+    let box = Box { w: look.w, h: look.h, own: look.own, float: look.float, opacity: look.opacity }
+    let _ = v.t.add("", box, .Image { id, look })
+}
+
+/// An outline that follows the size of its node: see `Seg`.
+pub fn View.shape<Msg>(mut v: View<Msg>, segs: [Seg], look: Shape) {
+    let from = v.t.segs.len()
+    for s in segs { v.t.segs.push(s) }
+    let box = Box { w: look.w, h: look.h, own: look.own, float: look.float, opacity: look.opacity }
+    let _ = v.t.add("", box, .Shape { from, to: v.t.segs.len(), look })
+}
+
+/// Shows a `TextField`. When the pointer picks a place in it `msg` arrives: hand its `Info` to
+/// `TextField.point`. Keys are the app's to route, to `TextField.key`.
+pub fn View.field<Msg>(mut v: View<Msg>, key: str, f: TextField, placeholder: str, look: FieldLook, move msg: Msg) {
+    let (from, to) = f.selection()
+    let state = v.t.scrolled(mix(v.t.child(key), FIELD))
+    v.t.scrolls[state].seen = v.t.tracks.pass
+    let node = FieldNode { text: v.t.span(f.text), placeholder: v.t.span(placeholder), from, to, cursor: f.cursor, look, state }
+    v.t.fields.push(node)
+    let _ = v.t.add(key, Box { w: look.w, cursor: .Text }, .Field(v.t.fields.len() - 1))
+    v.attach(.Caret, move msg)
+}
+
+/// Turns a field's id into that of its sideways scrolling.
+priv const FIELD: u64 = 0xf1e1d
+
+// ---- reactions
+
+priv fn View.attach<Msg>(mut v: View<Msg>, on: On, move msg: Msg) {
+    v.t.handlers.push(Handler { node: v.t.last, on })
+    v.msgs.push(move msg)
+}
+
+/// Pressed and released here with the left button.
+pub fn View.on_click<Msg>(mut v: View<Msg>, move msg: Msg) { v.attach(.Click(.Left), move msg) }
+/// The same with any button.
+pub fn View.on_click_of<Msg>(mut v: View<Msg>, button: Button, move msg: Msg) { v.attach(.Click(button), move msg) }
+/// The second press of two quick ones. The first still clicks.
+pub fn View.on_double_click<Msg>(mut v: View<Msg>, move msg: Msg) { v.attach(.DoubleClick, move msg) }
+pub fn View.on_press<Msg>(mut v: View<Msg>, button: Button, move msg: Msg) { v.attach(.Press(button), move msg) }
+
+/// Sends `DragStart`, `Drag`s and `DragEnd` while the left button is held, wherever the pointer goes,
+/// once it has moved `slack` pixels. A drag with slack is no click anymore.
+pub fn View.on_drag<Msg>(mut v: View<Msg>, slack: f32, move msg: Msg) { v.attach(.Drag { slack: tame(slack).max(0.0) }, move msg) }
+
+/// Makes the node a slider over 0..=1: presses, drags and the wheel (5% a notch, from `value`) send
+/// `msg` with the new value in `Info.value`. Vertical ones grow upwards.
+pub fn View.on_slide<Msg>(mut v: View<Msg>, value: f32, vertical: bool, move msg: Msg) { v.attach(.Slide { value: tame(value), vertical }, move msg) }
+
+pub fn View.on_enter<Msg>(mut v: View<Msg>, move msg: Msg) { v.attach(.Enter, move msg) }
+/// Also sent when the node goes away under the pointer.
+pub fn View.on_leave<Msg>(mut v: View<Msg>, move msg: Msg) { v.attach(.Leave, move msg) }
+/// Sent when the node appears, such as a row scrolled into view: to load what it shows. Needs a key that
+/// names what is shown and not just its place.
+pub fn View.on_shown<Msg>(mut v: View<Msg>, move msg: Msg) { v.attach(.Shown, move msg) }
+/// `Info.delta` is what the wheel moved in 120ths, `Info.steps` the notches that have added up.
+pub fn View.on_wheel<Msg>(mut v: View<Msg>, move msg: Msg) { v.attach(.Wheel, move msg) }
+
+/// Scrolls the containers around the node declared last so that it can be seen, each time `on`
+/// becomes true.
+pub fn View.show_when<Msg>(mut v: View<Msg>, on: bool) {
+    let i = v.t.last
+    if v.t.tracks.rose(mix(v.t.nodes[i.to_u64()].id, SHOW), on) { v.t.shows.push(i) }
+}
+
+priv const SHOW: u64 = 0x5403
+
+// ---- questions about the last layout
+
+/// Whether the pointer is over the node with this key, or over something inside it. Nodes on top
+/// only get in the way when they `block`. Works before the node is declared.
+pub fn View.hovered<Msg>(mut v: View<Msg>, key: str) -> bool {
+    v.t.asked = true
+    v.t.hovered.contains(v.t.child(key))
+}
+
+/// Whether a button went down on the node and is still held.
+pub fn View.pressed<Msg>(v: View<Msg>, key: str) -> bool { v.t.pressed == v.t.child(key) }
+
+/// Where the node at this path from here was in the last frame, on the surface.
+pub fn View.last_rect<Msg>(v: View<Msg>, path: str) -> Option<paint.Rect> { v.t.place(path_from(v.t.scope(), path)) }
+
+/// First visible row of a list.
+pub fn View.top_row<Msg>(mut v: View<Msg>, key: str) -> u64 {
+    let i = v.t.scrolled(v.t.child(key))
+    v.t.scrolls[i].told = .Some(v.t.scrolls[i].top_row)
+    v.t.scrolls[i].top_row
+}
+
+// ---- animation
+
+/// QML's `Behavior on`: the value on its way to `target`. A new target starts over from wherever it is,
+/// a new key starts at its target.
+pub fn View.animate<Msg>(mut v: View<Msg>, key: str, target: f32, ms: u64, easing: Easing) -> f32 {
+    v.t.tracks.value(mix(v.t.child(key), VALUE), target, v.t.now, ms, easing)
+}
+
+pub fn View.animate_color<Msg>(mut v: View<Msg>, key: str, target: paint.Color, ms: u64, easing: Easing) -> paint.Color {
+    v.t.tracks.color(mix(v.t.child(key), VALUE), target, v.t.now, ms, easing)
+}
+
+/// The phase, 0 to 1, of something that repeats every `period` ms while `on`. When turned off it
+/// finishes the round it's in, then rests at 0.
+pub fn View.cycle<Msg>(mut v: View<Msg>, key: str, on: bool, period: u64) -> f32 {
+    v.t.tracks.cycle(mix(v.t.child(key), VALUE), on, v.t.now, period)
+}
+
+priv const VALUE: u64 = 0xa17
+
+/// There and back: 1 at both ends of a `cycle` and `low` in the middle.
+pub fn pulse(phase: f32, low: f32, easing: Easing) -> f32 {
+    if phase < 0.5 { lerp(1.0, low, easing.at(phase * 2.0)) } else { lerp(low, 1.0, easing.at(phase * 2.0 - 1.0)) }
+}
+
+/// Asks for another frame. For movement the view doesn't know about: `v.moving(reveal.moving(v.now()))`.
+pub fn View.moving<Msg>(mut v: View<Msg>, on: bool) { if on { v.t.tracks.moving = true } }

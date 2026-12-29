@@ -1,0 +1,156 @@
+/// State machines for things that move, kept by the app and read with the current time. None of them
+/// holds a timer: ask `moving` or `deadline` when to look again.
+namespace ui
+
+/// common/Reveal.qml: something shown or hidden with a slide. It decelerates coming in and
+/// accelerates going out, and stays `active` until it's completely gone.
+@derive(Copy, Eq, Hash, Show)
+pub struct Reveal {
+    pub shown: bool = false
+    pub duration: u64 = 280
+    priv from: f32 = 0.0
+    priv start: u64 = 0
+    priv settled: bool = true
+}
+
+/// Hidden and at rest.
+pub fn Reveal.new() -> Reveal { Reveal {} }
+
+/// Starts moving towards shown or hidden from wherever it is now. Asking again changes nothing.
+pub fn Reveal.set(mut r: Reveal, shown: bool, now: u64) {
+    if r.shown == shown { return }
+    r.from = r.progress(now)
+    r.start = now
+    r.settled = false
+    r.shown = shown
+}
+
+pub fn Reveal.toggle(mut r: Reveal, now: u64) { r.set(!r.shown, now) }
+
+/// Jumps to the end.
+pub fn Reveal.finish(mut r: Reveal) { r.settled = true }
+
+/// 0 hidden, 1 shown.
+pub fn Reveal.progress(r: Reveal, now: u64) -> f32 {
+    let target: f32 = if r.shown { 1.0 } else { 0.0 }
+    if r.settled { return target }
+    lerp(r.from, target, progress(r.start, r.duration, now, if r.shown { .OutCubic } else { .InCubic }))
+}
+
+/// Whether there is anything to draw: false once a hide has finished.
+pub fn Reveal.active(r: Reveal, now: u64) -> bool { r.shown || r.progress(now) > 0.0 }
+
+pub fn Reveal.moving(r: Reveal, now: u64) -> bool { !r.settled && now < r.start.saturating_add(r.duration) }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Edge { Left, Right, Top, Bottom }
+
+/// How a sliding thing is displaced and faded: put it into its `Box` with `Box.slid`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Slide { pub dx: f32 = 0.0, pub dy: f32 = 0.0, pub opacity: f32 = 1.0 }
+
+/// common/EdgeSlide.qml: comes in from `edge` over `distance`, fading faster than it moves.
+pub fn Reveal.slide(r: Reveal, now: u64, edge: Edge, distance: f32) -> Slide {
+    let p = r.progress(now)
+    let away = ((1.0 - p) * distance).round()
+    let opacity = (p * 1.6).min(1.0)
+    match edge {
+        .Left => Slide { dx: -away, opacity }
+        .Right => Slide { dx: away, opacity }
+        .Top => Slide { dy: -away, opacity }
+        .Bottom => Slide { dy: away, opacity }
+    }
+}
+
+/// common/MorphStack.qml: switches between numbered pages, the old one fading out, then the size
+/// changing, then the new one fading in.
+@derive(Copy, Eq, Hash, Show)
+pub struct Morph {
+    /// the page shown, or being switched to
+    pub page: u32 = 0
+    pub duration: u64 = 220
+    /// fraction of the morph each page spends fading
+    pub fade: f32 = 0.3
+    priv from: u32 = 0
+    priv start: u64 = 0
+}
+
+/// At rest on `page`.
+pub fn Morph.new(page: u32) -> Morph { Morph { page, from: page } }
+
+/// Switches to `page`. Mid morph it starts from the page that's most of what is on screen.
+pub fn Morph.go(mut m: Morph, page: u32, now: u64) {
+    if page == m.page { return }
+    m.from = if m.moving(now) && m.progress(now) < 0.5 { m.from } else { m.page }
+    m.page = page
+    m.start = now
+}
+
+/// Jumps to the end, for switches nobody was there to see.
+pub fn Morph.finish(mut m: Morph) { m.from = m.page }
+
+pub fn Morph.moving(m: Morph, now: u64) -> bool { m.from != m.page && now < m.start.saturating_add(m.duration) }
+
+/// The page being left, or `page` once nothing is moving.
+pub fn Morph.leaving(m: Morph, now: u64) -> u32 { if m.moving(now) { m.from } else { m.page } }
+
+pub fn Morph.progress(m: Morph, now: u64) -> f32 {
+    if m.moving(now) { progress(m.start, m.duration, now, .InOutCubic) } else { 1.0 }
+}
+
+pub fn Morph.opacity(m: Morph, page: u32, now: u64) -> f32 {
+    let from = m.leaving(now)
+    if from == m.page { return if page == m.page { 1.0 } else { 0.0 } }
+    let p = m.progress(now)
+    let fade = m.fade.max(0.001)
+    if page == m.page { ((p - (1.0 - fade)) / fade).max(0.0) }
+    else if page == from { (1.0 - p / fade).max(0.0) }
+    else { 0.0 }
+}
+
+/// A length on its way from the old page's to the new one's.
+pub fn Morph.between(m: Morph, from: f32, to: f32, now: u64) -> f32 { lerp(from, to, m.progress(now)) }
+
+/// common/MorphPanel.qml's `morph` for stacks of two pages: 0 is all page 0, 1 is all page 1.
+pub fn Morph.balance(m: Morph, now: u64) -> f32 {
+    if !m.moving(now) { return if m.page == 0 { 0.0 } else { 1.0 } }
+    if m.page == 0 { 1.0 - m.progress(now) } else { m.progress(now) }
+}
+
+/// The time a notification has left, which stops while the pointer is over it.
+@derive(Copy, Eq, Hash, Show)
+pub struct Countdown {
+    pub duration: u64
+    /// ms already used up when it last started
+    priv spent: u64 = 0
+    priv start: Option<u64> = .None
+}
+
+pub fn Countdown.new(duration: u64, now: u64) -> Countdown { Countdown { duration, start: .Some(now) } }
+
+priv fn Countdown.elapsed(c: Countdown, now: u64) -> u64 {
+    let running = if c.start is .Some(at) { now.saturating_sub(at) } else { 0 }
+    std.num.min(c.spent.saturating_add(running), c.duration)
+}
+
+pub fn Countdown.pause(mut c: Countdown, now: u64) {
+    c.spent = c.elapsed(now)
+    c.start = .None
+}
+
+pub fn Countdown.resume(mut c: Countdown, now: u64) { if c.start is .None { c.start = .Some(now) } }
+
+pub fn Countdown.paused(c: Countdown) -> bool { c.start is .None }
+
+/// 1 when it starts, 0 when it's over.
+pub fn Countdown.remaining(c: Countdown, now: u64) -> f32 {
+    if c.duration == 0 { return 0.0 }
+    1.0 - (c.elapsed(now).to_f64() / c.duration.to_f64()).to_f32()
+}
+
+pub fn Countdown.done(c: Countdown, now: u64) -> bool { c.elapsed(now) >= c.duration }
+
+/// When it will be over, unless it's paused.
+pub fn Countdown.deadline(c: Countdown) -> Option<u64> {
+    if c.start is .Some(at) { .Some(at.saturating_add(c.duration - std.num.min(c.spent, c.duration))) } else { .None }
+}
