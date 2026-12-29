@@ -13,6 +13,9 @@ in {
       pkgs.pkg-config
       self.packages.${system}.vm-run
       pkgs.python3
+      # tests/bench-host.sh
+      pkgs.jq
+      pkgs.libnotify
     ];
     buildInputs = [pkgs.freetype pkgs.harfbuzz pkgs.fontconfig pkgs.libxkbcommon];
     BLOOD_CC = "${llvm.clang}/bin/clang";
