@@ -12,8 +12,9 @@ if [ -z "${ANGB_INNER:-}" ]; then
   out=$(mkdir -p "$1" && realpath "$1")
   host=${WAYLAND_DISPLAY:?host-session: needs a running Wayland session}
   case $host in /*) ;; *) host=$XDG_RUNTIME_DIR/$host ;; esac
-  # short, because a unix socket path has to fit in 108 bytes
-  run=$(mktemp -d "/run/user/$(id -u)/angb.XXXXXX")
+  # short, because a unix socket path has to fit in 108 bytes with its nul: hyprland puts
+  # hypr/<40 hex>_<10 digits>_<up to 10 digits>/.socket2.sock in it, 105 bytes from here
+  run=$(mktemp -d "/run/user/$(id -u)/ag.XXXXX")
   shift
   # a bus that starts no services on demand: portals, gvfs and the like would mount things and outlive the session
   cat > "$run/bus.conf" << C
@@ -98,6 +99,9 @@ for _ in $(seq 300); do
   sleep 0.1
 done
 [ -n "$ready" ] || { echo "host-session: hyprland never came up" >&2; exit 99; }
+# without its event socket a shell never hears of workspaces, and a benchmark measures its redialling
+for _ in $(seq 50); do [ -S "$run/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock" ] && break; sleep 0.1; done
+[ -S "$run/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock" ] || { echo "host-session: hyprland made no event socket" >&2; exit 99; }
 hyprctl output create headless BENCH > /dev/null
 for _ in $(seq 100); do hyprctl monitors 2> /dev/null | grep -q 'Monitor BENCH' && break; sleep 0.1; done
 socks=("$run"/wayland-[0-9])

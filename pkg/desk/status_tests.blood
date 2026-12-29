@@ -5,6 +5,27 @@ test "the vpn is any wireguard interface ip knows" {
     for none in ["", "[]", "{}", "[", "null"] { assert parse_vpn(none).is_empty() }
 }
 
+// captured from `ip monitor link`: a wifi card scanning while unconnected, and wireguard coming and going
+test "a scanning wifi card doesn't make the vpn worth asking about again" {
+    let wifi = "3: wlp5s0: <BROADCAST,MULTICAST> mtu 1500 qdisc noqueue state DOWN group default \n    link/ether 52:3e:b0:fa:c5:20 brd ff:ff:ff:ff:ff:ff permaddr ec:3a:56:b6:17:4a\n    altname wlxec3a56b6174a\n"
+    let carrier = "3: wlp5s0: <NO-CARRIER,BROADCAST,MULTICAST,UP> \n    link/ether \n"
+    assert !vpn_may_have_changed(wifi) && !vpn_may_have_changed(carrier)
+    let both = wifi.clone()
+    both.push(carrier)
+    assert !vpn_may_have_changed(both)
+}
+
+test "wireguard coming, going, or a cut message makes the vpn worth asking about" {
+    let up = "2: wg-test: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN group default \n    link/none \n"
+    let gone = "Deleted 2: wg-test: <POINTOPOINT,NOARP> mtu 1420 qdisc noop state DOWN group default \n    link/none \n"
+    let wifi = "3: wlp5s0: <NO-CARRIER,BROADCAST,MULTICAST,UP> \n    link/ether \n"
+    assert vpn_may_have_changed(up) && vpn_may_have_changed(gone)
+    let mixed = wifi
+    mixed.push(gone)
+    assert vpn_may_have_changed(mixed)
+    for cut in ["2: wg-test: <POINTOPOINT,NOARP> mtu 1420\n", "    link/no", "", "\n", "garbage\n"] { assert vpn_may_have_changed(cut) }
+}
+
 test "dictation is off without its file" {
     provide { std.sys.MemFs } {
         let d = home()

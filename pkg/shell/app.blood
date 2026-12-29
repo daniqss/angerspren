@@ -167,7 +167,7 @@ pub fn App.job_done(mut a: App, job: Job, code: Option<i32>, output: [u8], now: 
     match job {
         .Cover(url) => if url == a.osd.cover_url && code == .Some(0) { a.osd.cover = std.bytes.to_str(output) ?? "" }
         .Vpn => a.vpn = desk.parse_vpn(std.text.from_utf8_lossy(output))
-        .VpnWatch => if code.is_none() { a.run(.Vpn, [x.clone() for x in desk.VPN_QUERY]) }
+        .VpnWatch => if code.is_none() && desk.vpn_may_have_changed(std.text.from_utf8_lossy(output)) { a.run(.Vpn, [x.clone() for x in desk.VPN_QUERY]) }
         .Cava => if code.is_none() { let _ = a.cava.receive(output) } else { a.cava = desk.Cava.new() }
         .ClipList | .ClipDecode(_) | .Paste => a.menu_job(job, code, output, now)
     }

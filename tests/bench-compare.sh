@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Benchmarks angerspren against another shell in the test VM and prints a table.
+# Benchmarks angerspren against another shell in the test VM and prints a table, angerspren as the reference.
 #   tests/bench-compare.sh OTHER_NAME OTHER_COMMAND OTHER_BAR_NAMESPACE SETTINGS_JSON [RUNS]
 # Needs vm-run in PATH (nix develop) and an idle machine: both shells render on the CPU in there.
 set -euo pipefail
@@ -21,4 +21,4 @@ for r in $(seq "$runs"); do
   one angerspren "$ours" quickshell:bar "$r"
   one "$name" "$command" "$bar" "$r"
 done
-"$here/bench-table.sh" "$name" "$work"
+"$here/bench-table.sh" "$work" angerspren "$name"

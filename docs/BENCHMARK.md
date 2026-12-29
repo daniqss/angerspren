@@ -101,7 +101,7 @@ in `bench-results/fixed/`, the profile of the menu in `bench-results/fixed/profi
 
 With a fixed clock angerspren is cheaper at the menu too (8.7 against 12.6 ms); the 12.8 ms of the first pass came with the
 desktop busy and the clock free, and isn't explained. angerspren's idle wakeups are two groups, 7-9 in two runs and 62 in
-three: something ticks about once a second in some sessions. RAPL counts the whole machine; its package figures for blocks
+three: the shell redialling a missing Hyprland event socket once a second, see "Idle wakeups" below. RAPL counts the whole machine; its package figures for blocks
 of a few seconds are not usable (mandra's volume block came out below the idle floor of the same machine), the core figures
 are steadier and are the ones given.
 
@@ -110,3 +110,78 @@ it is angerspren's code, 37% the kernel, 10% libc. The menu is a full-screen sur
 when it closes, so every opening rebuilds 1920x1080 pixels: `Canvas.resize` filling the new canvas one `Vec.push` at a time
 (25%), zeroing it again in `Display.paint` (5.5%) and in `resize` (3.2%), and `pwrite` into fresh shared memory pages (7.4%
 copying plus the kernel's page allocation).
+
+### Idle wakeups, explained (2026-12-29)
+
+The 62 of the second pass came from the shell dialling Hyprland's event socket once a second in sessions where the socket
+doesn't exist. `tests/host-session.sh` made the runtime dir `/run/user/1000/angb.XXXXXX`. When the last part of
+Hyprland's instance signature has ten digits, which happened in about half the sessions, `.socket2.sock` would be 108
+bytes. That leaves no room for the nul in `sun_path`, so Hyprland logs `[Socket2::UnixImpl] path is too long` and makes
+no socket. The shell now backs off, from 1 s up to one dial a minute (`Backoff`, `pkg/shell/host.blood`). It also no
+longer asks `ip` about wireguard for every `ip monitor link` message of a scanning wifi card
+(`desk.vpn_may_have_changed`). The harness now makes `ag.XXXXX`, three bytes shorter, and stops when Hyprland has no
+event socket, so the benchmarks before this date measured that bug in about half of angerspren's idle minutes.
+
+Wakeups of the shell's tree in an idle minute, `tests/host-session.sh` sessions, CPU not fixed:
+
+| | sessions | median | range | without the event socket |
+|---|---|---|---|---|
+| before | 12 | 8.5 | 2-77 | 66, 67, 77 |
+| after | 14 | 7 | 4-35 | 4, 4, 7, 7, 7, 25, 35 |
+
+The sources of what's left, from strace of the idle shell:
+- the clock once a minute: a poll timeout, a frame and its done event (2-3)
+- SIGCHLD on the signal fd after a child ends
+- a dial a minute while a peer stays away
+- the host's own events: the nested session shares the host's system bus and network, so NetworkManager signals and
+  `ip monitor link` messages from a scanning wifi card reach the shell
+
+The runs above 9 had 3-13 of those host link messages.
+
+## Comparing implementations
+
+`tests/compare-all.sh` builds angerspren with the CPU painter (`../optimize-cpu-painter-angerspren`), angerspren on
+Blood's GPU `ui` (`../use-blood-wgpu-ui-angerspren`; either falls back to `../main-angerspren` when missing, and
+`machine` says so) and mandra (`../mandra`), runs `tests/bench-host.sh` on the three interleaved and `tests/loc.sh` on
+the three trees, and writes `bench-results/compare-DATE/{table.md,loc.md,machine}` next to the raw runs. Other trees:
+`-c`, `-g`, `-m`; `-r RUNS` (default 5, about 9 minutes per run and shell), `-o DIR`, `-s SETTINGS_JSON` (default
+`~/.config/mandra/settings.json`, only read). It prints the commands for a pass with the clock fixed and never runs them:
+
+```sh
+sudo bench-cpu fixed
+nix develop -c tests/compare-all.sh -r 5
+sudo bench-cpu auto
+```
+
+The pieces on their own:
+
+```sh
+# any number of shells, NAME=COMMAND=BAR_NAMESPACE; flake:REF builds REF and runs its main program
+tests/bench-host.sh -r 5 -o bench-results/x \
+  cpu=flake:../optimize-cpu-painter-angerspren#angerspren=quickshell:bar \
+  mandra=/nix/store/kfpn53vyklnswhmq66v4vm891p4jc7w8-mandra-0.1.0/bin/mandra=quickshell
+tests/bench-table.sh bench-results/x            # the table again, from the raw runs
+tests/loc.sh ../main-angerspren ../mandra       # code size, one column per tree
+```
+
+The first shell is the reference: the table's last columns are each other shell divided by it. Cells are the median
+over runs and the range when runs differ. A second table gives the idle wakeups per process of each shell's tree;
+`NAME-N/out/idle-threads` has them per thread (pid, process, tid, thread, wakeups, cpu ms).
+
+What `tests/bench.sh` measures beyond CPU time, where the machine allows it (neither exists in the test VM, and those
+rows are left out):
+
+- **Cycles and instructions** per block, of the shell's tree and of the compositor: `perf stat -e cycles,instructions
+  -p PIDS` around each block, attached 0.3 s before it starts. Needs `perf` and `perf_event_paranoid` at 1 or lower;
+  `BENCH_PERF=0` turns it off. They don't depend on the clock, so they compare runs with the clock free.
+- **First opening of the menu**, open and close once after the start, kept apart from the 20 warm ones.
+- **Energy** from RAPL, package and cores, over blocks of 30 s (`BENCH_ENERGY_S`) that repeat one action (toggling the
+  menu, switching pages, 10 volume changes and a pause, a notification a second) with an idle block of the same length
+  just before, the shell running. The table gives the extra energy over the action block, its energy minus the idle
+  block's power times its length, in J, and the extra mean power in W. RAPL counts the whole machine: anything else
+  that runs lands in it, so read it over several runs. They add about 4 minutes per run.
+
+`tests/loc.sh` counts what git tracks (and untracked files it doesn't ignore), without blank and comment-only lines,
+Blood's package cache `.blood/`, `build/`, `research_notes/`, `reports/`, `node_modules/`, `vendor/`, `third_party/`,
+directories holding a `VENDORED` file and whatever `-x GLOB` names. A port that copies a third-party package into its
+tree needs one of the last two to be counted fairly.

@@ -1,0 +1,22 @@
+namespace shell
+
+// a nested session's hyprland had no event socket in about half the runs, and dialling it every second was 60 of the
+// 62 wakeups of an idle minute
+test "a peer that stays away is dialled less and less often, at most once a minute" {
+    let b = Backoff {}
+    let waits: Vec<u64> = []
+    for _ in 0..9 { waits.push(b.next()) }
+    assert waits == [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000]
+    let dials: u64 = 0
+    let spent: u64 = 0
+    let c = Backoff {}
+    while spent < 600000 { spent += c.next(); dials += 1 }
+    assert dials <= 16
+}
+
+test "a new outage is dialled again after a second" {
+    let b = Backoff {}
+    for _ in 0..20 { let _ = b.next() }
+    b.reset()
+    assert b.next() == 1000 && b.next() == 2000
+}

@@ -5,7 +5,18 @@ on:
   pull_request:
 
 jobs:
+  # builds once what every check shares: blood, the shell, its probes and the microVM (vm-run's closure
+  # holds the runner and the whole guest system). magic-nix-cache keeps what it built in the actions cache
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+      - run: nix build -L --no-link .#angerspren .#angerspren.probes .#vm-run
+
   check:
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -13,15 +24,16 @@ jobs:
         # tests: check, lint, unit, property and model tests. The others run in a microVM with Hyprland
         check: [tests, wayland, pipewire, services, bar, menu, osd, pages, wallpaper]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Allow /dev/kvm
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
         with:
           extra_nix_config: |
             system-features = nixos-test benchmark big-parallel kvm
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
       # --keep-failed leaves what a failed run saw
       - run: nix build -L --keep-failed .#checks.x86_64-linux.${{ matrix.check }}

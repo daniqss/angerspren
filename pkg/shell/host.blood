@@ -45,8 +45,10 @@ pub struct Host {
     ending: Vec<i32> = []
     ipc_fd: i32 = -1
     callers: Vec<Caller> = []
-    /// when to dial what is down again, and when the clock's text changes
+    /// when to ask hyprland for its state again, to dial what is down again, and when the clock's text changes
     retry_at: u64 = 0
+    dial_at: u64 = 0
+    redial: Backoff = Backoff {}
     clock_at: u64 = 0
     shortcuts: Vec<u32> = []
     drag: str = ""
@@ -59,6 +61,24 @@ bundle Outside = { sys.Host, wayland.Xkb, wayland.Pixels, paint.Fonts, std.sys.E
 pub fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
 
 priv const RETRY_MS: u64 = 1000
+priv const RETRY_MOST_MS: u64 = 60000
+
+/// How long to wait before dialling what is down again: a second at first, twice as long after every dial that
+/// leaves something down, at most a minute. A peer that never comes costs a wakeup a minute, not one a second:
+/// hyprland makes no event socket at all when its path would fill sun_path, as it does under a runtime dir of 26
+/// bytes whenever the last part of the instance signature has ten digits.
+@derive(Copy, Eq, Show)
+pub struct Backoff { pub delay: u64 = RETRY_MS }
+
+/// The wait before the next dial, and a longer one for the dial after it.
+pub fn Backoff.next(mut b: Backoff) -> u64 {
+    let wait = b.delay
+    b.delay = std.num.min(wait.saturating_mul(2), RETRY_MOST_MS)
+    wait
+}
+
+/// Something new went down, or everything is up: the next outage starts again from a second.
+pub fn Backoff.reset(mut b: Backoff) { b.delay = RETRY_MS }
 
 priv fn warn(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("angerspren: $line") }
 
@@ -160,7 +180,8 @@ fn Host.timeout(h: Host, now: u64) -> i32 {
     let at: Option<u64> = .Some(h.clock_at)
     at = earliest(at, h.app.next_deadline())
     at = earliest(at, h.way.next_deadline())
-    if h.down() || h.app.hypr.needs_refresh() { at = earliest(at, .Some(h.retry_at)) }
+    if h.down() { at = earliest(at, .Some(h.dial_at)) }
+    if h.app.hypr.needs_refresh() { at = earliest(at, .Some(h.retry_at)) }
     if h.surfaces.any({ s => s.wants_paint() }) { return 0 }
     match at { .Some(t) => std.num.min(t.saturating_sub(now), 60000).to_i32(), .None => -1 }
 }
@@ -200,7 +221,7 @@ fn Host.wait(mut h: Host) needs { Outside } {
         if text != h.app.now { h.app.now = move text; h.touch() }
         h.clock_at = now + h.clock.next_change(wall)
     }
-    if h.down() && now >= h.retry_at { h.dial(now) }
+    if h.down() && now >= h.dial_at { h.dial(now) }
     if earliest(h.app.next_deadline(), .None) is .Some(at) { if now >= at { h.touch() } }
 }
 
@@ -277,6 +298,8 @@ fn Host.hang_up(mut h: Host, source: Peer, now: u64) needs { sys.Host } {
         .Audio => { sys.close(h.audio_fd); h.audio_fd = -1; h.app.audio = pipewire.Client.new("angerspren") }
         _ => { sys.close(h.events_fd); h.events_fd = -1 }
     }
+    h.redial.reset()
+    h.dial_at = now + RETRY_MS
     h.retry_at = now + RETRY_MS
     h.touch()
 }
@@ -298,6 +321,7 @@ fn Host.dial(mut h: Host, now: u64) needs { sys.Host, std.sys.Env } {
         // whatever happened meanwhile went unheard
         if h.events_fd >= 0 { h.events = hyprland.Events.new(); h.app.hypr = hyprland.State.new() }
     }
+    if h.down() { h.dial_at = now + h.redial.next() } else { h.redial.reset() }
 }
 
 priv fn dial_any(paths: Vec<str>) -> i32 needs { sys.Host } {

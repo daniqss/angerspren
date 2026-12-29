@@ -5,6 +5,22 @@ namespace desk
 pub const VPN_QUERY: [str; 6] = ["ip", "-j", "link", "show", "type", "wireguard"]
 pub const VPN_WATCH: [str; 3] = ["ip", "monitor", "link"]
 
+/// Whether what `VPN_WATCH` printed may concern a wireguard interface, so that `VPN_QUERY` is worth running.
+/// A wireguard link always prints `link/none`; a wifi card that scans prints `link/ether` every few seconds, and
+/// asking `ip` again for each of those woke the idle shell five times a message. Anything not plainly about another
+/// kind of link, such as a line cut in two, counts as a change.
+pub fn vpn_may_have_changed(printed: str) -> bool {
+    if !printed.ends_with("\n") { return true }
+    let kinds: u64 = 0
+    for line in printed.split("\n") {
+        let words = line.trim()
+        if !words.starts_with("link/") { continue }
+        if words.starts_with("link/none") { return true }
+        kinds += 1
+    }
+    kinds == 0
+}
+
 /// The wireguard interfaces in the output of `VPN_QUERY`; wg-quick names them after their config.
 pub fn parse_vpn(output: str) -> Vec<str> {
     let names: Vec<str> = []

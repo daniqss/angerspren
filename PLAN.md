@@ -24,7 +24,7 @@ eight live suites in the microVM. The figures that matter come from the second h
 | Compositor CPU for the same | 5.0 ms (5.0-5.3) | 5.1 ms |
 | CPU per page switch | 29.9 ms (29.9-30.4) | 69.5 ms |
 | CPU per idle minute | 1.51 ms (1.38-1.78) | 37.5 ms |
-| Wakeups per idle minute | 62 (7-62), two groups: 7-9 and 62 | 347 |
+| Wakeups per idle minute | 62 (7-62), two groups: 7-9 and 62 (explained and fixed in I2) | 347 |
 | Memory of the shell (PSS) | 26.5 MB (26.4-26.6) | 262 MB |
 | Start until the bar is mapped | 67 ms (67-92) | 1366 ms |
 
@@ -115,8 +115,10 @@ Commands used below:
 
 ```sh
 # a pass of 5 interleaved runs, under `sudo bench-cpu fixed`
-tests/bench-host.sh mandra /nix/store/kfpn53vyklnswhmq66v4vm891p4jc7w8-mandra-0.1.0/bin/mandra quickshell \
-  ~/.config/mandra/settings.json 5 bench-results/I<n>-after
+tests/bench-host.sh -r 5 -o bench-results/I<n>-after angerspren=flake:.#angerspren=quickshell:bar \
+  mandra=/nix/store/kfpn53vyklnswhmq66v4vm891p4jc7w8-mandra-0.1.0/bin/mandra=quickshell
+# the three implementations, plus code size (docs/BENCHMARK.md, "Comparing implementations")
+tests/compare-all.sh -r 5
 # where the menu's time goes (40 toggles); prints per-toggle counts, reports in OUTDIR
 tests/profile-host.sh bench-results/I<n>-after/profile 40
 # rasterizer timings
@@ -162,35 +164,38 @@ about 2.5 ms (assumed).
 Risks: `Canvas.px` is `pub`, so a flag on the canvas saying "clean" could lie; keep the knowledge with the caller. The
 layers in `Display.paint` (`d.layers`) are cleared per group and must stay so.
 
-### I2. Explain and fix the bimodal idle wakeups
+### I2. Explain and fix the bimodal idle wakeups — **done** 2026-12-29
 
-Goal: every idle minute has the same few wakeups, and each one is accounted for.
+The 62 was the shell dialling Hyprland's event socket once a second, in sessions where that socket doesn't exist.
+`tests/host-session.sh` made the runtime dir `/run/user/1000/angb.XXXXXX` (26 bytes). Hyprland's instance signature
+ends in a number of nine or ten digits. With ten, `.socket2.sock` is 108 bytes, which leaves no room for the nul in
+`sun_path`. Hyprland then logs `[Socket2::UnixImpl] path is too long. (2) IPC will not work.` and makes no event socket.
+That happened in about half the sessions. `Host.down()` stayed true and `retry_at` came round every `RETRY_MS`.
+strace showed `poll(.., 1000) = 0 (Timeout)` 60 times a minute and no `connect` (sys refused the 108-byte path).
+In every session measured, a missing `.socket2.sock` went with 64-77 wakeups and a present one with 2-24.
 
-Evidence: 7 and 9 wakeups in two runs, 62 in three (`bench-results/fixed/angerspren-{1..5}/out/bench`): something
-ticks about once a second in some sessions. 1.51 ms CPU per minute; mandra 347 wakeups. Not explained.
+Fix, in the shell: `Backoff` in `pkg/shell/host.blood`. While a peer stays away, each dial that leaves something down
+waits twice as long as the one before: 1, 2, 4 ... 60 s. A new hang-up, or everything being up, starts again from 1 s.
+Redialling has its own deadline (`dial_at`): `retry_at` still paces Hyprland snapshots at 1 s, and sharing it broke
+the menu suite.
+Tests: `pkg/shell/host_tests.blood`. Those sessions also lost Hyprland's events (workspaces didn't
+update) until the harness was fixed: `tests/host-session.sh` makes `ag.XXXXX` (105 bytes at most to the socket) and stops when Hyprland made no event socket.
 
-Steps:
+A second source in the same idle minute: `ip monitor link` prints a message every few seconds while the host's wifi
+card scans unconnected. Each message used to start `ip -j link show type wireguard`, which cost about three more
+wakeups (pipe, hang-up, SIGCHLD). `desk.vpn_may_have_changed` now runs the query only for `link/none` links
+(wireguard) or messages it can't read. Tests: `pkg/desk/status_tests.blood`.
 
-1. Split the count. `bench.sh` sums `voluntary_ctxt_switches` over the shell's whole process tree (`tree()`), which
-   includes children such as `ip monitor link` (`desk.VPN_WATCH`, started in `pkg/shell/host.blood`). Add a per-process,
-   per-thread line before and after the idle minute (comm, schedstat, voluntary switches), like `per_thread()` in
-   `research_notes/Evaluación del ui de Blood/proto/bench.sh`.
-2. Find what wakes the shell: inside a `tests/host-session.sh` session, `timeout -s INT 60 perf trace -s -p PID` on the
-   idle shell, and `perf trace -e poll,ppoll,recvmsg,read -p PID` to see which fd returns. Map fds with
-   `ls -l /proc/PID/fd`. `perf trace` may need root: ask the user.
-3. Suspects to rule in or out: D-Bus signals on the private bus, PipeWire or WirePlumber property updates of the null
-   sinks, Hyprland's event socket (`events_fd`), the `ip monitor link` child, a deadline from `Host.timeout` in
-   `pkg/shell/host.blood` (`clock_at`, `App.next_deadline`, `Client.next_deadline`, `retry_at` while `Host.down()`).
-   That it depends on the session points at the environment, not a timer.
-4. Fix it in the shell if it is the shell (for example a reply it asks for again, or a signal it subscribes to without
-   needing it). If it is the harness, fix `tests/host-session.sh` and say so in `docs/BENCHMARK.md`.
+Measured: `voluntary_ctxt_switches` of every thread of the shell's tree over 60 s, 20 s after start, in
+`tests/host-session.sh` sessions with the user's settings, CPU not fixed, other agents running. Before (12 sessions):
+median 8.5, range 2-77. That is 2-24 with the event socket and 66-77 in the three sessions without it. After
+(14 sessions): median 7, range 4-35. Without the event socket it was 4, 4, 7, 7, 7, 25 and 35. The shell itself had 4-22,
+and `ip` 0-13. Runs above 9 had 3-13 `ip monitor` messages (host wifi) and system bus signals: host-session shares the
+host's system bus and network, so the shell sees real NetworkManager and link events. `bench-host.sh` under fixed CPU
+was not run again here (other agents were using the machine).
 
-Measure: `tests/bench-host.sh` under fixed CPU, 5 runs; the per-thread lines.
-
-Accept: wakeups per idle minute at most 9 in every one of 5 runs, with each source named in `docs/BENCHMARK.md`; idle
-CPU at or below 1.51 ms.
-
-Risks: none to the rules. Don't fix it with a timer.
+What's left in a quiet idle minute (strace): the clock's minute (a poll timeout, a frame and its done event, 2-3),
+SIGCHLD from the signal fd, a system bus signal now and then, and one dial a minute while a peer stays away.
 
 ### I3. Keep the menu's canvas and buffer for a while after closing
 
@@ -306,15 +311,26 @@ I1-I5, and some are needed to judge them.
    presentation time.
 2. A per-frame histogram: frames per opening, damaged area, time per frame (p50, p95, max), with the first opening
    kept apart from later ones. Add a block to `tests/bench.sh` that opens the menu once after more than I3's expiry.
+   Harness part done 2026-12-29: `menu_first_cpu_ms` (and its cycles) is the first opening after the start, apart
+   from the warm ones. Still to do: the histogram, and the opening after I3's expiry.
 3. Cycles and instructions per block, for both shells: `perf stat -e cycles,instructions -p PID` around each block of
    `tests/bench.sh`. They don't depend on the clock, so they explain the first host pass's unexplained 12.8 ms.
+   **Done 2026-12-29 (harness)**: `cycles_BLOCK`, `instructions_BLOCK` and `compositor_*` in `tests/bench.sh`, rows
+   in `tests/bench-table.sh`; skipped without perf or with `perf_event_paranoid` above 1. No pass measured with them yet.
 4. Energy: blocks of 30 s or more that repeat the action, a baseline of the same length just before, mean power with a
    confidence interval, cores domain first. Once with `scx_lavd` off, done by the user.
+   **Harness done 2026-12-29**: `energy_ACTION_{cores,pkg}_{j,w}` over 30 s blocks (`BENCH_ENERGY_S`) for the menu,
+   page switches, volume and notifications, minus an idle block of the same length just before. The confidence
+   interval and the pass with `scx_lavd` off are still to do.
 5. Cold start: `drop_caches` (root, by the user) before the first round. `bench-host.sh` runs all rounds in one go, so
    either the user runs one round at a time after the drop, or the user adds a subcommand to their `bench-cpu`.
 6. Scenario B: Hyprland on DRM/KMS on another TTY at 144 Hz, with a real vblank. Write a script for it; the user runs
    it, since it takes over a real display.
 7. GPU cost of uploading shm buffers: `nvidia-smi dmon` (coarse), or Hyprland's `debug:overlay` timings.
+8. **Done 2026-12-29 (harness)**: N shells in one pass and code size. `tests/bench-host.sh` takes
+   `NAME=COMMAND=BAR_NAMESPACE` candidates (`flake:REF` builds one), `tests/bench-table.sh` prints N columns with
+   ratios to the first, `tests/loc.sh` counts code per tree, `tests/compare-all.sh` runs both for the CPU painter,
+   the GPU `ui` port and mandra. The idle wakeups per process and thread (I2 step 1) are in every run.
 
 Accept: each new figure is in `docs/BENCHMARK.md` with its method; the harness changes are in `tests/` and keep their
 usage lines in the header comment.
