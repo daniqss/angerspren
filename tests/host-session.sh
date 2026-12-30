@@ -10,8 +10,16 @@
 set -u
 if [ -z "${ANGB_INNER:-}" ]; then
   out=$(mkdir -p "$1" && realpath "$1")
-  host=${WAYLAND_DISPLAY:?host-session: needs a running Wayland session}
-  case $host in /*) ;; *) host=$XDG_RUNTIME_DIR/$host ;; esac
+  rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  host=${WAYLAND_DISPLAY:-}
+  # a terminal that lost the variable (tmux, a resumed session) still runs inside the session: take its socket
+  if [ -z "$host" ]; then
+    for s in "$rt"/wayland-[0-9]*; do [ -S "$s" ] && { host=$s; break; }; done
+    [ -n "$host" ] && echo "host-session: no WAYLAND_DISPLAY, using $host" >&2
+  fi
+  [ -n "$host" ] || { echo "host-session: needs a running Wayland session (no WAYLAND_DISPLAY, no socket in $rt)" >&2; exit 2; }
+  case $host in /*) ;; *) host=$rt/$host ;; esac
+  [ -S "$host" ] || { echo "host-session: $host is not a Wayland socket" >&2; exit 2; }
   # short, because a unix socket path has to fit in 108 bytes with its nul: hyprland puts
   # hypr/<40 hex>_<10 digits>_<up to 10 digits>/.socket2.sock in it, 105 bytes from here
   run=$(mktemp -d "/run/user/$(id -u)/ag.XXXXX")
