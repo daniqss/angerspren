@@ -78,7 +78,8 @@ cat > "$cfg/hypr/hyprland.lua" << C
 hl.monitor({ output = "BENCH", mode = "${HOST_MODE:-1920x1080@60}", position = "0x0", scale = ${HOST_SCALE:-1} })
 hl.monitor({ output = "WAYLAND-1", disabled = true })
 hl.config({
-  misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
+  -- no notice for being started without start-hyprland: it would sit in screenshots and cost the compositor
+  misc = { disable_hyprland_logo = true, disable_splash_rendering = true, disable_watchdog_warning = true },
   animations = { enabled = false },
   decoration = { blur = { enabled = false }, shadow = { enabled = false } },
   xwayland = { enabled = false },
